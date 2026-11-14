@@ -9905,6 +9905,36 @@ static void thunk_test(void)
         X86LINT_THUNK_NONE);
     x86lint_thunk_destroy(t);
 
+    // A paravirt site: `call *pv_ops+N(%rip)` with its displacement marked,
+    // next to the same encoding unmarked. Only the marked one leaves the bare
+    // count, and the verdict is judged on what remains.
+    static const uint8_t pv[] = {
+        0xff, 0x15, 0x00, 0x00, 0x00, 0x00,  // call *0x0(%rip): pv_ops
+        0xff, 0x15, 0x00, 0x00, 0x00, 0x00,  // call *0x0(%rip): other
+    };
+    uint8_t pv_marks[sizeof(pv)] = {0};
+    pv_marks[2] = X86LINT_THUNK_MARK_PARAVIRT;  // the relocated disp32
+    t = x86lint_thunk_create();
+    assert(t != NULL);
+    x86lint_thunk_scan(t, pv, sizeof(pv), pv_marks);
+    assert(x86lint_thunk_count(t, X86LINT_THUNK_INDIRECT_PARAVIRT) == 1);
+    assert(x86lint_thunk_count(t, X86LINT_THUNK_INDIRECT_BARE) == 1);
+    x86lint_thunk_set_evidence(t, 0, 1, false, false);
+    assert(x86lint_thunk_verdict(t, X86LINT_THUNK_INDIRECT) ==
+        X86LINT_THUNK_PARTIAL);
+    x86lint_thunk_destroy(t);
+    pv_marks[8] = X86LINT_THUNK_MARK_PARAVIRT;
+    t = x86lint_thunk_create();
+    assert(t != NULL);
+    x86lint_thunk_scan(t, pv, sizeof(pv), pv_marks);
+    assert(x86lint_thunk_count(t, X86LINT_THUNK_INDIRECT_PARAVIRT) == 2);
+    assert(x86lint_thunk_count(t, X86LINT_THUNK_INDIRECT_BARE) == 0);
+    x86lint_thunk_set_evidence(t, 0, 1, false, false);
+    assert(x86lint_thunk_verdict(t, X86LINT_THUNK_INDIRECT) ==
+        X86LINT_THUNK_ROUTED);
+    assert(x86lint_thunk_findings(t) == 0);
+    x86lint_thunk_destroy(t);
+
     // An undecodable byte resyncs and is tallied, as everywhere else.
     t = x86lint_thunk_create();
     assert(t != NULL);

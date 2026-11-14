@@ -599,8 +599,8 @@ static void find_named_symbols(FILE *f, const Elf64_Ehdr *ehdr, uint64_t shnum,
     }
 }
 
-// One byte per byte of section `shndx`, nonzero inside the body of a thunk
-// the image defines there, for x86lint_thunk_scan. Required rather than
+// One byte per byte of section `shndx`, X86LINT_THUNK_MARK_BODY inside the
+// body of a thunk the image defines there, for x86lint_thunk_scan. Required rather than
 // optional: a thunk contains the instruction it replaces, so without this an
 // image that defines its own thunks reports them as the hole (see the header).
 // NULL when the section defines none, which is the common case -- a
@@ -669,20 +669,41 @@ static uint8_t *thunk_body_map(const struct func_sym *syms, size_t nsyms,
                 }
             }
         }
-        memset(map + start, 1, end - start);
+        memset(map + start, X86LINT_THUNK_MARK_BODY, end - start);
     }
     free(starts);
     free(spans);
     return map;
 }
 
+// Whether a symbol is the kernel's paravirt call table: pv_ops since 5.0,
+// and before it the per-area tables (pv_cpu_ops, pv_irq_ops, pv_mmu_ops,
+// pv_lock_ops, pv_time_ops, pv_init_ops) it replaced. An indirect branch
+// through one is rewritten into a direct call at boot; see
+// X86LINT_THUNK_MARK_PARAVIRT.
+static bool is_paravirt_table(const char *name)
+{
+    size_t n = strlen(name);
+    return strncmp(name, "pv_", 3) == 0 && n >= 6 &&
+        strcmp(name + n - 3, "ops") == 0 &&
+        (n == 6 || name[n - 4] == '_');
+}
+
 // Count the branches that a relocation routes to a thunk, over every RELA
 // section targeting section `shndx`. Exact while the object is relocatable;
 // a linked image resolved these into ordinary direct branches and reports
 // zero here, which is why the presence of the symbol carries its verdict.
+//
+// The same walk marks, in `*marks` (allocated on first use, one byte per byte
+// of the section's `sec_size`), every field a relocation fills from the
+// paravirt call table, so the scan can tell `call *pv_ops+N(%rip)` from a
+// bare indirect branch. Only a relocatable object carries that evidence: in a
+// linked kernel image the operand is a resolved address and those sites read
+// as bare.
 static void count_thunk_relocations(FILE *f, const Elf64_Shdr *shdrs,
                                     uint64_t shnum, const struct rela_index *ix,
                                     uint64_t shndx, uint64_t file_size,
+                                    uint64_t sec_size, uint8_t **marks,
                                     size_t *returns, size_t *indirects)
 {
     for (uint32_t i = ix->head[shndx]; i != RELA_NONE; i = ix->next[i]) {
@@ -714,7 +735,8 @@ static void count_thunk_relocations(FILE *f, const Elf64_Shdr *shdrs,
                 if (sym.st_name == 0 || sym.st_name >= strh->sh_size) {
                     continue;
                 }
-                switch (thunk_family(str + sym.st_name)) {
+                const char *name = str + sym.st_name;
+                switch (thunk_family(name)) {
                 case 1:
                     ++*returns;
                     break;
@@ -723,6 +745,15 @@ static void count_thunk_relocations(FILE *f, const Elf64_Shdr *shdrs,
                     break;
                 default:
                     break;
+                }
+                if (rela.r_offset < sec_size && is_paravirt_table(name)) {
+                    if (*marks == NULL) {
+                        *marks = calloc(sec_size, 1);
+                    }
+                    if (*marks != NULL) {
+                        (*marks)[rela.r_offset] |=
+                            X86LINT_THUNK_MARK_PARAVIRT;
+                    }
                 }
             }
         }
@@ -3311,12 +3342,12 @@ int main(int argc, char **argv)
             size_t count;
             size_t first = funcs_in_section(all_syms, nall_syms, &shdr, i,
                 by_shndx, &count);
-            uint8_t *bodies = thunk_body_map(all_syms + first, count, &shdr,
+            uint8_t *marks = thunk_body_map(all_syms + first, count, &shdr,
                 by_shndx);
-            x86lint_thunk_scan(thunk_data, buf, shdr.sh_size, bodies);
-            free(bodies);
             count_thunk_relocations(f, shdrs, shnum, &rela, i, file_size,
-                &thunk_ret_relocs, &thunk_ind_relocs);
+                shdr.sh_size, &marks, &thunk_ret_relocs, &thunk_ind_relocs);
+            x86lint_thunk_scan(thunk_data, buf, shdr.sh_size, marks);
+            free(marks);
         }
 
         // The glue was loaded for the audit alone; nothing else looks at it.

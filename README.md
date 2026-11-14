@@ -1346,6 +1346,29 @@ modules, 59 report `routed` and one has no returns at all to judge. Not one
 reports a hole, which is the calibration -- a verdict that fired spuriously on
 real input would be useless for the audit it exists for.
 
+That sample happened to contain no paravirt calls, and a wider one did. A
+module that reads an MSR or touches a page table calls through the kernel's
+paravirt table, `call *pv_ops+N(%rip)`, which is an indirect branch in the
+bytes and is not routed through any thunk. It is not a hole either: the kernel
+patches every such site into a direct call at boot, and its source marks each
+one `ANNOTATE_RETPOLINE_SAFE` for objtool. Across all 4,850 modules of Fedora's
+7.2 kernel there are 2,187 of them in 168 modules, and before they were
+recognized they called kvm.ko, i915.ko, xfs.ko, mac80211.ko and amdgpu.ko
+`INCOMPLETE`. The audit now recognizes one by the relocation that fills its
+displacement from `pv_ops` (or the pre-5.0 per-area tables, `pv_cpu_ops` and
+the rest), counts it apart, and leaves it out of the verdict:
+
+```console
+$ xzcat /lib/modules/$(uname -r)/kernel/arch/x86/kvm/kvm.ko.xz > kvm.ko
+$ ./x86lint -s kvm.ko | sed -n 3p
+  indirect branches: 0 bare, 479 routed through a thunk, 125 through pv_ops (patched to direct calls at boot) -- routed (the image names an indirect thunk and holds no other indirect CALL or JMP)
+```
+
+The symbol decides and not the encoding: an indirect call through any other
+table, in the same instruction form, is still bare. That evidence exists only
+while the object is relocatable; in a linked kernel image the operand is a
+resolved address and a paravirt site reads as bare.
+
 **The one thing reported as a finding is a hole, not an absence.** A bare `RET`
 in an image that names a return thunk means the build asked for the mitigation
 and something escaped it -- hand-written assembly the conversion missed is

@@ -6446,7 +6446,7 @@ void x86lint_thunk_destroy(x86lint_thunk *thunk)
 }
 
 void x86lint_thunk_scan(x86lint_thunk *thunk, const uint8_t *inst, size_t len,
-                        const uint8_t *thunk_bodies)
+                        const uint8_t *marks)
 {
     if (thunk == NULL) {
         return;
@@ -6462,7 +6462,8 @@ void x86lint_thunk_scan(x86lint_thunk *thunk, const uint8_t *inst, size_t len,
         // A thunk's own body holds the instruction it replaces, so counting
         // one there would report the mitigation as the hole in itself. Still
         // decoded, so the instruction total describes the whole image.
-        if (thunk_bodies == NULL || thunk_bodies[i] == 0) {
+        size_t n = xed_decoded_inst_get_length(&xedd);
+        if (marks == NULL || (marks[i] & X86LINT_THUNK_MARK_BODY) == 0) {
             switch (xed_decoded_inst_get_category(&xedd)) {
             case XED_CATEGORY_RET:
                 thunk->count[X86LINT_THUNK_RET_BARE]++;
@@ -6476,16 +6477,28 @@ void x86lint_thunk_scan(x86lint_thunk *thunk, const uint8_t *inst, size_t len,
                 // counted here at all: the bytes cannot say where it goes,
                 // and the container names it (x86lint_thunk_set_evidence).
                 if (xed_decoded_inst_get_branch_displacement_width_bits(&xedd)
-                        == 0) {
-                    thunk->count[X86LINT_THUNK_INDIRECT_BARE]++;
+                        != 0) {
+                    break;
                 }
+                // A paravirt site carries its mark on the displacement the
+                // relocation fills, not on the opcode, so any byte of the
+                // instruction counts.
+                bool paravirt = false;
+                for (size_t k = 0; marks != NULL && k < n; ++k) {
+                    if (marks[i + k] & X86LINT_THUNK_MARK_PARAVIRT) {
+                        paravirt = true;
+                        break;
+                    }
+                }
+                thunk->count[paravirt ? X86LINT_THUNK_INDIRECT_PARAVIRT
+                                      : X86LINT_THUNK_INDIRECT_BARE]++;
                 break;
             default:
                 break;
             }
         }
         thunk->instructions++;
-        i += xed_decoded_inst_get_length(&xedd);
+        i += n;
     }
 }
 
@@ -6560,16 +6573,24 @@ static void thunk_print_axis(const x86lint_thunk *thunk,
     size_t routed = thunk->count[returns
         ? X86LINT_THUNK_RET_ROUTED : X86LINT_THUNK_INDIRECT_ROUTED];
 
+    size_t paravirt = returns
+        ? 0 : thunk->count[X86LINT_THUNK_INDIRECT_PARAVIRT];
+
     printf("  %s: %zu bare", returns ? "returns" : "indirect branches", bare);
     if (routed != 0) {
         printf(", %zu routed through a thunk", routed);
+    }
+    if (paravirt != 0) {
+        printf(", %zu through pv_ops (patched to direct calls at boot)",
+            paravirt);
     }
     printf(" -- ");
     switch (x86lint_thunk_verdict(thunk, axis)) {
     case X86LINT_THUNK_ROUTED:
         printf("routed (the image names %s and holds no %s)\n",
             returns ? "a return thunk" : "an indirect thunk",
-            returns ? "RET" : "indirect CALL or JMP");
+            returns ? "RET" : paravirt != 0 ? "other indirect CALL or JMP"
+                                            : "indirect CALL or JMP");
         break;
     case X86LINT_THUNK_PARTIAL:
         printf("INCOMPLETE: the image names %s, so the build asked for this "

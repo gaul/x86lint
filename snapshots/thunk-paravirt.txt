@@ -1,0 +1,5 @@
+speculation thunk audit: 5 instructions, 0 undecodable bytes skipped
+  returns: 0 bare, 1 routed through a thunk -- routed (the image names a return thunk and holds no RET)
+  indirect branches: 1 bare, 1 routed through a thunk, 2 through pv_ops (patched to direct calls at boot) -- INCOMPLETE: the image names an indirect thunk, so the build asked for this and 1 indirect branches escaped it
+  counted as a finding: a hole in a mitigation this build asked for
+exit status: 1

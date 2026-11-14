@@ -845,6 +845,31 @@ __x86_return_thunk:                     # no .size, as GCC leaves it
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# thunkpv: a routed kernel object with paravirt calls in it, the shape every
+# Fedora module that touches an MSR or a page table has. `call *pv_ops+N(%rip)`
+# is an indirect branch in the bytes, but the kernel rewrites each one into a
+# direct call at boot, so it is counted apart and is not a hole. The second
+# indirect call reads an ordinary function-pointer table through the same
+# instruction form and stays bare: the relocation's symbol decides, not the
+# encoding, and the audit must still report it.
+cat >"$dir/thunkpv.s" <<'EOF'
+    .text
+    .globl _start
+    .type _start, @function
+_start:
+    call *pv_ops+0x9c(%rip)             # paravirt: patched at boot
+    jmp *pv_cpu_ops+0x10(%rip)          # the pre-5.0 table, same treatment
+    .size _start, . - _start
+    .globl fn2
+    .type fn2, @function
+fn2:
+    call *other_ops+0x9c(%rip)          # not paravirt: a hole
+    jmp __x86_indirect_thunk_rax        # routed
+    jmp __x86_return_thunk              # routed
+    .size fn2, . - fn2
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # Relocation fixtures, a matched pair. Both assemble to byte-identical .text;
 # the only difference is whether a relocation covers the two placeholder
 # fields, so the scan's disagreement between them is entirely the exclusion
@@ -980,6 +1005,7 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
    ! cc -c -o "$dir/thunkfull.o" "$dir/thunkfull.s" ||
    ! cc -c -o "$dir/thunkhole.o" "$dir/thunkhole.s" ||
    ! cc -c -o "$dir/thunklocal.o" "$dir/thunklocal.s" ||
+   ! cc -c -o "$dir/thunkpv.o" "$dir/thunkpv.s" ||
    ! cc -c -o "$dir/noreloc.o" "$dir/noreloc.s" ||
    ! cc -c -o "$dir/finding.o" "$dir/finding.s"; then
     echo "driver_test.sh: fixture build failed" >&2
@@ -1529,6 +1555,12 @@ expect '^  returns: 0 bare -- routed \(the image names a return thunk'
 reject 'routed through a thunk' "a routed count where no relocation exists"
 reject 'INCOMPLETE' "the trampoline's own RET counted against it"
 
+# Paravirt calls are counted apart and never a hole; an indirect call through
+# any other table, in the same image and the same encoding, still is one.
+run 1 -s "$dir/thunkpv.o"
+expect '^  indirect branches: 1 bare, 1 routed through a thunk, 2 through pv_ops \(patched to direct calls at boot\) -- INCOMPLETE'
+expect '^  returns: 0 bare, 1 routed through a thunk -- routed '
+
 # A build that never opted in is described, not judged: there is no -t value
 # that would change it, because what decides is what the binary is.
 run 0 -s "$dir/census"
@@ -1677,6 +1709,7 @@ snapshot canary-none -p "$dir/clean"
 snapshot thunk-routed -s "$dir/thunkfull.o"
 snapshot thunk-hole -s "$dir/thunkhole.o"
 snapshot thunk-local -s "$dir/thunklocal.o"
+snapshot thunk-paravirt -s "$dir/thunkpv.o"
 snapshot thunk-none -s -v "$dir/census"
 snapshot dead-compare -v "$dir/deadcmp"
 snapshot relocatable -v "$dir/finding.o"

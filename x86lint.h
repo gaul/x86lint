@@ -1075,9 +1075,23 @@ enum x86lint_thunk_kind {
     X86LINT_THUNK_RET_ROUTED,       // a branch relocated against a return thunk
     X86LINT_THUNK_INDIRECT_BARE,    // an indirect CALL or JMP
     X86LINT_THUNK_INDIRECT_ROUTED,  // a branch relocated against an indirect thunk
+    X86LINT_THUNK_INDIRECT_PARAVIRT, // an indirect CALL or JMP through pv_ops
 };
 
-#define X86LINT_THUNK_KINDS (X86LINT_THUNK_INDIRECT_ROUTED + 1)
+#define X86LINT_THUNK_KINDS (X86LINT_THUNK_INDIRECT_PARAVIRT + 1)
+
+// Values of the per-byte map x86lint_thunk_scan takes, as bit flags.
+enum x86lint_thunk_mark {
+    // Inside a thunk's own code.
+    X86LINT_THUNK_MARK_BODY = 1u << 0,
+    // A field a relocation fills from the kernel's paravirt call table,
+    // pv_ops. An indirect branch through it -- `call *pv_ops+N(%rip)` -- is
+    // not left for the predictor: the kernel's boot-time patching (paravirt
+    // alternatives, apply_paravirt before 6.8) rewrites every such site into
+    // a direct call to the entry, and the source annotates each one
+    // ANNOTATE_RETPOLINE_SAFE for objtool. Counted apart, and never a hole.
+    X86LINT_THUNK_MARK_PARAVIRT = 1u << 1,
+};
 
 // The two independent halves: a build can route its indirect branches and not
 // its returns, which is what -mindirect-branch=thunk alone produces.
@@ -1100,16 +1114,18 @@ void x86lint_thunk_destroy(x86lint_thunk *thunk);
 // CALLs and JMPs -- the instructions a routed build does not contain. An
 // undecodable byte is skipped and the sweep resyncs.
 //
-// `thunk_bodies`, when non-NULL, is one byte per byte of `inst`, nonzero
-// inside a thunk's own code, and instructions there are decoded but not
-// counted. That exclusion is not a refinement, it is required for the audit
-// to mean anything: a thunk necessarily contains the instruction it exists to
-// replace -- a retpoline ends in `jmp *%rax`, and a return trampoline in a
-// RET -- so an image that defines its thunks rather than importing them would
-// otherwise always report a hole, and the one it reported would be the
-// mitigation itself. Only the container can say where they are.
+// `marks`, when non-NULL, is one byte per byte of `inst` holding
+// enum x86lint_thunk_mark flags. Instructions starting on a BODY byte are
+// decoded but not counted. That exclusion is not a refinement, it is required
+// for the audit to mean anything: a thunk necessarily contains the
+// instruction it exists to replace -- a retpoline ends in `jmp *%rax`, and a
+// return trampoline in a RET -- so an image that defines its thunks rather
+// than importing them would otherwise always report a hole, and the one it
+// reported would be the mitigation itself. An indirect branch with a
+// PARAVIRT byte anywhere in its encoding counts as INDIRECT_PARAVIRT rather
+// than INDIRECT_BARE. Only the container can say where either is.
 void x86lint_thunk_scan(x86lint_thunk *thunk, const uint8_t *inst, size_t len,
-                        const uint8_t *thunk_bodies);
+                        const uint8_t *marks);
 
 // The evidence the bytes cannot carry, since a thunk is named rather than
 // spelled: how many branches a relocation routes to each family, and whether

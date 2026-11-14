@@ -6466,7 +6466,14 @@ void x86lint_thunk_scan(x86lint_thunk *thunk, const uint8_t *inst, size_t len,
         if (marks == NULL || (marks[i] & X86LINT_THUNK_MARK_BODY) == 0) {
             switch (xed_decoded_inst_get_category(&xedd)) {
             case XED_CATEGORY_RET:
-                thunk->count[X86LINT_THUNK_RET_BARE]++;
+                // Only a near RET is what a return thunk replaces. XED files
+                // IRET and far RET in the same category, and the kernel's
+                // sync_core() serializes with an IRET to itself, which no
+                // -mfunction-return build converts or could: counting it
+                // called sgi-gru's gru.ko a hole over five `48 cf`.
+                if (xed_decoded_inst_get_iclass(&xedd) == XED_ICLASS_RET_NEAR) {
+                    thunk->count[X86LINT_THUNK_RET_BARE]++;
+                }
                 break;
             case XED_CATEGORY_CALL:
             case XED_CATEGORY_UNCOND_BR:

@@ -1369,6 +1369,13 @@ table, in the same instruction form, is still bare. That evidence exists only
 while the object is relocatable; in a linked kernel image the operand is a
 resolved address and a paravirt site reads as bare.
 
+The same sweep found one more module, sgi-gru's gru.ko, reported as a hole
+over five returns that were `iretq` (`48 cf`): the kernel's `sync_core()`
+serializes the pipeline with an IRET to itself. XED files IRET and far RET in
+the RET category, but a return thunk replaces only a near `RET`, so only those
+are counted. With both fixes every one of the 4,850 modules reports `routed`,
+or `none` where it has no transfer of the kind.
+
 **The one thing reported as a finding is a hole, not an absence.** A bare `RET`
 in an image that names a return thunk means the build asked for the mitigation
 and something escaped it -- hand-written assembly the conversion missed is

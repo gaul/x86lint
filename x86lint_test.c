@@ -9935,6 +9935,22 @@ static void thunk_test(void)
     assert(x86lint_thunk_findings(t) == 0);
     x86lint_thunk_destroy(t);
 
+    // IRETQ, IRETD, far RET and RET imm16: only the near forms are what a
+    // return thunk replaces, so the interrupt and far returns are not
+    // counted, while `ret $8` is.
+    static const uint8_t rets[] = {
+        0x48, 0xcf,         // iretq
+        0xcf,               // iretd
+        0xcb,               // lret
+        0xc2, 0x08, 0x00,   // ret $8
+    };
+    t = x86lint_thunk_create();
+    assert(t != NULL);
+    x86lint_thunk_scan(t, rets, sizeof(rets), NULL);
+    assert(x86lint_thunk_instructions(t) == 4);
+    assert(x86lint_thunk_count(t, X86LINT_THUNK_RET_BARE) == 1);
+    x86lint_thunk_destroy(t);
+
     // An undecodable byte resyncs and is tallied, as everywhere else.
     t = x86lint_thunk_create();
     assert(t != NULL);

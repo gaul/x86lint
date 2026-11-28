@@ -395,6 +395,29 @@ static bool endbr_push(struct endbr_targets *t, uint64_t va, uint32_t sym,
     return true;
 }
 
+// Code ranges being collected: the census's code evidence (see "code
+// evidence for the census" below), and the function entries the ENDBR64
+// pass counts.
+struct evidence_build {
+    x86lint_evidence_range *r;
+    size_t n;
+    size_t cap;
+};
+
+static size_t parse_eh_frame(const uint8_t *buf, uint64_t size,
+                             uint64_t sec_vaddr, struct evidence_build *b);
+
+// The startup entries: the entry point, DT_INIT/DT_FINI and the array
+// slots. On a distribution these come mostly from the C runtime's own
+// prebuilt objects (_start from crt1.o, _init and _fini from crti.o,
+// frame_dummy and __do_global_dtors_aux in crtbegin.o's array slots), which
+// carry ENDBR64 whenever the distribution builds its toolchain with CET --
+// however the program linked against them was compiled.
+static bool endbr_kind_is_startup(uint8_t kind)
+{
+    return kind == ENDBR_ENTRY || kind == ENDBR_INIT || kind == ENDBR_ARRAY;
+}
+
 static int endbr_target_cmp(const void *a, const void *b)
 {
     const struct endbr_target *ta = a, *tb = b;
@@ -968,16 +991,17 @@ static const char *endbr_sym_name(const Elf64_Sym *dynsym, size_t ndynsym,
 
 // Verify that every indirect branch target the ELF metadata evidences begins
 // with ENDBR64 (see check_endbr64_target), and reconcile the result with the
-// binary's IBT property note. Four verdicts: IBT declared and all targets
+// binary's IBT property note. Five verdicts: IBT declared and all targets
 // pad -- clean; IBT declared with misses -- each is a #CP fault once IBT is
 // enforced, so every miss is printed regardless of verbosity; IBT not
 // declared but landing pads present -- the compiler emitted CET which the
 // link then lost (the property is ANDed across inputs, so one non-CET
 // object silently disarms the whole binary; Fedora's libzstd ships this
 // way, fully padded with the declaration eaten by its hand-written
-// assembly), one finding, with the per-target detail behind -v; no
-// declaration and no pads -- not an IBT binary, no findings. Returns the
-// finding count, or -1 on tool failure.
+// assembly), one finding, with the per-target detail behind -v; IBT not
+// declared and the only pads the C runtime's startup entries -- not built
+// with IBT, no findings; no declaration and no pads -- not an IBT binary,
+// no findings. Returns the finding count, or -1 on tool failure.
 static int check_elf_endbr64(FILE *f, const char *path,
                              const Elf64_Ehdr *ehdr, uint64_t shnum,
                              uint64_t file_size, const char *shstrtab,
@@ -1282,8 +1306,44 @@ static int check_elf_endbr64(FILE *f, const char *path,
         }
     }
 
+    // Function entries as .eh_frame records them, and how many begin with
+    // ENDBR64: code-level evidence of how the binary's own code was
+    // compiled, which the target evidence alone cannot give -- a stripped
+    // executable evidences little beyond its startup entries. Consulted
+    // only to grant the not-built-with-IBT verdict below.
+    size_t nfde = 0;
+    size_t fde_pads = 0;
+    for (uint64_t i = 0; i < shnum; ++i) {
+        const char *nm = shstrtab != NULL && sh[i].sh_name < shstrtab_size
+            ? shstrtab + sh[i].sh_name : "";
+        if (sh[i].sh_type != SHT_PROGBITS || strcmp(nm, ".eh_frame") != 0) {
+            continue;
+        }
+        uint8_t *frame = load_section(f, &sh[i], file_size);
+        if (frame == NULL) {
+            continue;
+        }
+        struct evidence_build fdes = {NULL, 0, 0};
+        parse_eh_frame(frame, sh[i].sh_size, sh[i].sh_addr, &fdes);
+        free(frame);
+        for (size_t r = 0; r < fdes.n; ++r) {
+            uint64_t va = fdes.r[r].start;
+            for (uint64_t j = 0; j < shnum; ++j) {
+                if (exec_bufs[j] != NULL && va >= sh[j].sh_addr &&
+                    va - sh[j].sh_addr < sh[j].sh_size) {
+                    ++nfde;
+                    fde_pads += check_endbr64_target(exec_bufs[j],
+                        sh[j].sh_size, va - sh[j].sh_addr);
+                    break;
+                }
+            }
+        }
+        free(fdes.r);
+    }
+
     size_t checked = 0;
     size_t misses = 0;
+    size_t own_pads = 0;    // padded targets that are not startup entries
     uint64_t prev_va = 0;
     bool have_prev = false;
     for (size_t t = 0; t < targets.n; ++t) {
@@ -1313,6 +1373,7 @@ static int check_elf_endbr64(FILE *f, const char *path,
         ++checked;
         if (check_endbr64_target(exec_bufs[sec], sh[sec].sh_size,
                                  va - sh[sec].sh_addr)) {
+            own_pads += !endbr_kind_is_startup(targets.v[t].kind);
             continue;
         }
         ++misses;
@@ -1325,6 +1386,11 @@ static int check_elf_endbr64(FILE *f, const char *path,
                 endbr_kind_name[targets.v[t].kind]);
         }
     }
+
+    // Every pad sits on a startup entry, some target is bare, and fewer
+    // than 5% of the function entries begin with ENDBR64 (see the verdict).
+    bool crt_pads_only = misses > 0 && misses < checked && own_pads == 0 &&
+        nfde != 0 && fde_pads * 20 < nfde;
 
     if (checked == 0) {
         printf("ENDBR64: no indirect branch targets evidenced; "
@@ -1340,6 +1406,27 @@ static int check_elf_endbr64(FILE *f, const char *path,
                 "enforced)\n", misses, checked);
         }
         rc = (int) misses;
+    } else if (crt_pads_only) {
+        // Every pad sits on a startup entry, some target is bare, and
+        // fewer than 5% of the function entries begin with ENDBR64: the C
+        // runtime's prebuilt objects brought their pads to a binary whose
+        // own code has none. Both tests are needed. A stripped executable
+        // can evidence little beyond its startup entries, so the targets
+        // alone cannot tell this from a lost marker -- GRUB's tools pad
+        // 61-76% of their entries and lose the marker to one bare
+        // object, busybox pads 59% -- and the entries alone ignore the
+        // targets. Calibrated on 9,021 Fedora 45 and Ubuntu 26.10 ELF
+        // files, the share is bimodal: 0-1.9% for Rust, Go and the
+        // browser builds that land here, 11.5% and up for every binary
+        // built with -fcf-protection. Without .eh_frame the verdict stays
+        // annotation-lost. No finding: the binary never claimed IBT and
+        // its code is consistent with that.
+        printf("ENDBR64: no IBT in the property note; only startup "
+            "entries carry ENDBR64 (%zu of %zu indirect branch targets, "
+            "%zu of %zu .eh_frame function entries): the C runtime's pads "
+            "in a binary not built with IBT\n", checked - misses,
+            checked, fde_pads, nfde);
+        rc = 0;
     } else if (misses < checked) {
         printf("ENDBR64: no IBT in the property note, but %zu of %zu "
             "indirect branch targets begin with ENDBR64 (IBT annotation "
@@ -1380,7 +1467,7 @@ static int check_elf_endbr64(FILE *f, const char *path,
     } else if (shstk) {
         printf("SHSTK: shadow stack declared without IBT (SHSTK-only asm "
             "in the link, or return-only -fcf-protection?)\n");
-    } else if (checked != 0 && misses < checked) {
+    } else if (checked != 0 && misses < checked && !crt_pads_only) {
         printf("SHSTK: no shadow stack in the property note\n");
     }
 
@@ -1469,12 +1556,6 @@ static long count_ifuncs(FILE *f, const char *path, const Elf64_Ehdr *ehdr,
 // pointer encoding ends or skips parsing rather than failing the run,
 // and whatever was gathered before still labels (missing evidence only
 // widens the honest "no toolchain claim" bucket).
-
-struct evidence_build {
-    x86lint_evidence_range *r;
-    size_t n;
-    size_t cap;
-};
 
 static bool evidence_push(struct evidence_build *b, uint64_t start,
                           uint64_t end)

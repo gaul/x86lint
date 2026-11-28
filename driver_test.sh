@@ -528,6 +528,14 @@ EOF
 # the note across inputs, so this is what a link poisoned by one non-CET
 # object leaves), cetret declares only SHSTK (-fcf-protection=return), and
 # cetso is a shared object whose exported fn_bad lacks its pad.
+# cetcrt.so, cetcrtpads.so and cetcrtlost.so declare nothing and pad their
+# constructor, an init_array slot standing in for crtbegin.o's frame_dummy.
+# cetcrt.so's exported fn and its 20 other .eh_frame functions are bare
+# (the Rust shape: only the C runtime's startup objects have pads).
+# cetcrtpads.so pads the 20 but not fn (the GRUB shape: code built with
+# IBT, one bare object eating the marker, and no target evidence beyond
+# it). cetcrtlost.so pads fn (a poisoned link, a pad on the binary's own
+# target).
 cat >"$dir/cetgood.s" <<'EOF'
     .section .note.gnu.property,"a",@note
     .p2align 3
@@ -644,6 +652,76 @@ fn_bad:
     .section .init_array,"aw",@init_array
     .p2align 3
     .quad fn_good
+    .section .note.GNU-stack, "", @progbits
+EOF
+
+cat >"$dir/cetcrt.s" <<'EOF'
+    .text
+    .type ctor, @function
+ctor:
+    .byte 0xf3, 0x0f, 0x1e, 0xfa        # endbr64
+    .byte 0xc3                          # ret
+    .size ctor, . - ctor
+    .globl fn
+    .type fn, @function
+fn:
+    .cfi_startproc
+    .byte 0xc3                          # ret
+    .cfi_endproc
+    .size fn, . - fn
+    .rept 20
+    .cfi_startproc
+    .byte 0xc3                          # ret
+    .cfi_endproc
+    .endr
+    .section .init_array,"aw",@init_array
+    .p2align 3
+    .quad ctor
+    .section .note.GNU-stack, "", @progbits
+EOF
+
+cat >"$dir/cetcrtpads.s" <<'EOF'
+    .text
+    .type ctor, @function
+ctor:
+    .byte 0xf3, 0x0f, 0x1e, 0xfa        # endbr64
+    .byte 0xc3                          # ret
+    .size ctor, . - ctor
+    .globl fn
+    .type fn, @function
+fn:
+    .cfi_startproc
+    .byte 0xc3                          # ret
+    .cfi_endproc
+    .size fn, . - fn
+    .rept 20
+    .cfi_startproc
+    .byte 0xf3, 0x0f, 0x1e, 0xfa        # endbr64
+    .byte 0xc3                          # ret
+    .cfi_endproc
+    .endr
+    .section .init_array,"aw",@init_array
+    .p2align 3
+    .quad ctor
+    .section .note.GNU-stack, "", @progbits
+EOF
+
+cat >"$dir/cetcrtlost.s" <<'EOF'
+    .text
+    .type ctor, @function
+ctor:
+    .byte 0xf3, 0x0f, 0x1e, 0xfa        # endbr64
+    .byte 0xc3                          # ret
+    .size ctor, . - ctor
+    .globl fn
+    .type fn, @function
+fn:
+    .byte 0xf3, 0x0f, 0x1e, 0xfa        # endbr64
+    .byte 0xc3                          # ret
+    .size fn, . - fn
+    .section .init_array,"aw",@init_array
+    .p2align 3
+    .quad ctor
     .section .note.GNU-stack, "", @progbits
 EOF
 
@@ -997,6 +1075,12 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
         -o "$dir/cleandyn" "$dir/clean.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
         -o "$dir/cetso.so" "$dir/cetso.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none \
+        -o "$dir/cetcrt.so" "$dir/cetcrt.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none \
+        -o "$dir/cetcrtpads.so" "$dir/cetcrtpads.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none \
+        -o "$dir/cetcrtlost.so" "$dir/cetcrtlost.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none,-s \
         -o "$dir/canaryhidden.so" "$dir/canaryhidden.s" ||
    ! cc -c -o "$dir/clean.o" "$dir/clean.s" ||
@@ -1402,6 +1486,25 @@ expect '^SHSTK: no shadow stack in the property note despite IBT \(branch-only -
 run 1 -e "$dir/cetlost"
 expect 'IBT annotation lost at link\?'
 reject 'missing ENDBR64' "per-target miss on a fully padded binary"
+expect '^SHSTK: no shadow stack in the property note$'
+
+# Pads only on startup entries, the binary's own target and functions
+# bare: the C runtime's objects brought the pads, so no finding and no
+# SHSTK line; -v names the bare target.
+run 0 -e "$dir/cetcrt.so"
+expect '^ENDBR64: no IBT in the property note; only startup entries carry ENDBR64 \(1 of 2 indirect branch targets, 0 of 21 \.eh_frame function entries\): the C runtime'"'"'s pads in a binary not built with IBT$'
+reject 'lost at link' "annotation-lost verdict on startup-only pads"
+reject 'SHSTK' "SHSTK line on a binary never built with IBT"
+run 0 -e -v "$dir/cetcrt.so"
+expect 'missing ENDBR64: 0x[0-9a-f]+ <fn> \(exported function\)'
+# The same targets over padded functions: built with IBT, the marker
+# lost to the bare fn, which -v names as the culprit.
+run 1 -e -v "$dir/cetcrtpads.so"
+expect '^ENDBR64: no IBT in the property note, but 1 of 2 indirect branch targets begin with ENDBR64 \(IBT annotation lost at link\?\)$'
+expect 'missing ENDBR64: 0x[0-9a-f]+ <fn> \(exported function\)'
+# One pad on the binary's own target keeps the annotation-lost verdict.
+run 1 -e "$dir/cetcrtlost.so"
+expect '^ENDBR64: no IBT in the property note, but 2 of 2 indirect branch targets begin with ENDBR64 \(IBT annotation lost at link\?\)$'
 expect '^SHSTK: no shadow stack in the property note$'
 
 # No IBT declaration, no pads: not an IBT binary, no findings, and no

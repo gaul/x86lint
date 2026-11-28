@@ -768,16 +768,31 @@ check -- flagging a *superfluous* `ENDBR64` -- is not attempted at all,
 since a target materialized by a RIP-relative `LEA` leaves no relocation
 behind and absence of evidence proves nothing.
 
-Four verdicts, reconciling the pads against the note:
+Five verdicts, reconciling the pads against the note:
 
 * IBT declared, all targets padded -- clean;
 * IBT declared, some target bare -- each miss is printed with its address,
   symbol, and evidence (`#CP` fault the moment tracking is enforced);
-* IBT not declared, but the targets carry pads -- the compiler emitted CET
-  and the link lost it: the linker ANDs the property across all inputs, so
-  a single object built without `-fcf-protection` silently disarms
-  enforcement for the whole binary. One finding; `-v` lists any targets
-  without pads (in a poisoned link, usually the culprit object's);
+* IBT not declared, but the binary's own targets carry pads -- the compiler
+  emitted CET and the link lost it: the linker ANDs the property across all
+  inputs, so a single object built without `-fcf-protection` silently
+  disarms enforcement for the whole binary. One finding; `-v` lists any
+  targets without pads (in a poisoned link, usually the culprit object's);
+* IBT not declared, only startup entries carry pads while some other
+  target is bare, and fewer than 5% of the function entries `.eh_frame`
+  records begin with `ENDBR64` -- not built with IBT. The entry point,
+  `_init`/`_fini` and crtbegin.o's array slots (`frame_dummy`,
+  `__do_global_dtors_aux`) come from the C runtime's prebuilt objects,
+  which carry `ENDBR64` on a distribution that builds its toolchain with
+  CET, whatever compiled the rest. The function entries are needed as
+  well as the targets: a stripped executable evidences little beyond its
+  startup entries, and GRUB's tools (61-76% of entries padded, the marker
+  lost to one bare object) and busybox (59%) show the same targets as a
+  Rust program. Over 9,021 Fedora 45 and Ubuntu 26.10 ELF files the share
+  is bimodal: at most 1.9% for the 91 binaries that land here (Rust and
+  Go programs, Chromium, both distributions' Firefox, the VirtualBox guest
+  tools), 11.5% and up for code built with `-fcf-protection`. Without
+  `.eh_frame` the verdict stays annotation-lost. No finding;
 * no declaration, no pads -- not an IBT binary; nothing to hold it to, no
   findings.
 

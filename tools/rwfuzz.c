@@ -4349,6 +4349,12 @@ static bool rw_mov_add_lea(const struct view *v, int i, struct prog *out,
         !add_term(&c, &disp, &term)) {
         FAIL("`%s` is not an ADD to the copy", itext(v, j));
     }
+    // A 16- or 32-bit LEA truncates the address to its width, so the
+    // addend counts mod 2^32: sub r32, INT32_MIN negates to 2^31, which
+    // disp32 cannot hold, but -2^31 is the same addend.
+    if (cbits < 64) {
+        disp = (int32_t) (uint32_t) disp;
+    }
     struct mem a;
     memset(&a, 0, sizeof(a));
     snprintf(a.base, sizeof(a.base), "%s", gpr(s, 64));

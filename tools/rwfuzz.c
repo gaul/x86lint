@@ -4297,6 +4297,11 @@ static bool rw_add_into_lea(const struct view *v, int i, struct prog *out,
     if (cd == d) {
         if (term < 0) {
             a.disp += disp;
+            // As in rw_mov_add_lea: below 64 bits the LEA truncates, so
+            // the sum counts mod 2^32 (sub r32, INT32_MIN gives 2^31).
+            if (cbits < 64) {
+                a.disp = (int32_t) (uint32_t) a.disp;
+            }
         }
     } else if (term == d) {
         term = cd;

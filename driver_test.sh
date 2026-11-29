@@ -732,7 +732,8 @@ EOF
 # plus a reference to __stack_chk_fail so the image names a handler -- without
 # which reading the guard is setting it up rather than being protected by it.
 # fn3 reads another TLS slot, which must not count: the displacement is half
-# the signal.
+# the signal. fn2_alias names fn2's body a second time, as identical code
+# folding does, and must not count as a fifth function.
 cat >"$dir/canary.s" <<'EOF'
     .text
     .globl _start
@@ -747,6 +748,10 @@ fn2:
     .byte 0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00  # mov rax, fs:0x28
     .byte 0xc3                          # ret
     .size fn2, . - fn2
+    .globl fn2_alias
+    .type fn2_alias, @function
+    .set fn2_alias, fn2
+    .size fn2_alias, 10
     .globl fn3
     .type fn3, @function
 fn3:

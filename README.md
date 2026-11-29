@@ -1481,8 +1481,11 @@ been stripped -- most distro binaries -- the audit measures over the function
 entries in `.eh_frame` instead and says so. An FDE is emitted for every
 compiled function, internal or exported, and `strip` keeps it because the
 unwinder needs it. Against the `.symtab` that Fedora's MiniDebugInfo restores,
-the FDEs gave 13.2% against 13.2% for libcrypto and 34.4% against 34.1% for
-libLLVM. Only an image with no usable `.eh_frame` -- assembly without CFI --
+the two tables give the same stack-protector share for libcrypto (13.2%),
+libLLVM (44,363 of 129,134 both ways) and libxul (79,064 functions, 25.2%).
+A function is counted once per entry, not per name: identical code folding
+leaves one body under many names, and libxul's 371,786 sized function symbols
+sit at 313,772 addresses. Only an image with no usable `.eh_frame` -- assembly without CFI --
 still falls back to `.dynsym`, whose exports are a biased sample: Fedora's
 libxul exports two functions, and an earlier version measured it over those.
 And the guard load is not a prologue-only phenomenon: GCC

@@ -3449,15 +3449,27 @@ int main(int argc, char **argv)
 
         // The build-property audit is the one pass that walks functions
         // rather than bytes, because its answers are fractions of them. Each
-        // symbol placed in this section is examined once, over its own range
-        // and from its own entry, so the counts and the denominator move
-        // together.
+        // function placed in this section is examined once, over its own
+        // range and from its own entry, so the counts and the denominator move
+        // together. Once per entry, not per symbol: aliases share an address
+        // -- identical code folding leaves one body under many names, and
+        // Fedora's libxul has 371,786 sized function symbols at 313,772
+        // addresses -- and counting each name would weigh that body as many
+        // functions. The run is sorted by address, so aliases are adjacent;
+        // the widest of them gives the range.
         if (prop_audit) {
             size_t count;
             size_t first = funcs_in_section(prop_funcs, nprop_funcs, &shdr,
                 i, by_shndx, &count);
-            for (size_t s = first; s < first + count; ++s) {
+            for (size_t s = first, e; s < first + count; s = e) {
                 const struct func_sym *fn = &prop_funcs[s];
+                uint64_t size = fn->size;
+                for (e = s + 1; e < first + count &&
+                                prop_funcs[e].value == fn->value; ++e) {
+                    if (prop_funcs[e].size > size) {
+                        size = prop_funcs[e].size;
+                    }
+                }
                 uint64_t off;
                 if (by_shndx) {
                     if (fn->value >= shdr.sh_size) {
@@ -3467,11 +3479,11 @@ int main(int argc, char **argv)
                 } else {
                     off = fn->value - shdr.sh_addr;
                 }
-                if (fn->size == 0) {
+                if (size == 0) {
                     continue;   // unsized: no range to measure a property over
                 }
-                uint64_t n = fn->size > shdr.sh_size - off
-                    ? shdr.sh_size - off : fn->size;
+                uint64_t n = size > shdr.sh_size - off
+                    ? shdr.sh_size - off : size;
                 x86lint_build_scan_function(prop_data, buf + off, n);
             }
         }

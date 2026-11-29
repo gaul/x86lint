@@ -857,12 +857,15 @@ ISA census: 356358 instructions, 0 undecodable bytes skipped
   highest psABI level: x86-64-v4
   code evidence: 9899 function symbols + 3791 .eh_frame FDEs + 0 Go pclntab functions covering 1481413 of 1514109 executable bytes
   GNU property ISA note: needed = x86-64-baseline, used = x86-64-baseline+x86-64-v2+x86-64-v3+x86-64-v4
-  IFUNC resolvers defined: 141 (runtime CPU dispatch present)
+  IFUNC resolvers defined: 55 (runtime CPU dispatch present)
 ```
 
 The census reports presence, not requirement. glibc above runs on any
 x86-64 CPU: its AVX-512 lives in IFUNC-dispatched `memcpy` variants selected
-at load time, which is why the IFUNC resolver count is printed alongside --
+at load time, which is why the IFUNC resolver count is printed alongside.
+It counts resolvers, not names -- glibc spells these 55 with 141 IFUNC
+symbols -- and it is the same on a stripped copy, where `.dynsym` lists 54 and
+the `R_X86_64_IRELATIVE` relocations name the rest. Read together,
 a high level plus many resolvers reads as "baseline binary with dispatched
 fast paths," a high level with none as "compiled wholesale for that level"
 (or, as in OpenSSL and Go binaries, dispatch by plain branches on a

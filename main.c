@@ -1486,62 +1486,127 @@ out:
     return rc;
 }
 
-// Count the STT_GNU_IFUNC symbols the binary defines -- its runtime
-// CPU-dispatch surface, printed beside the ISA census so a baseline-built
-// binary with dispatched fast paths (glibc) reads differently from one
-// compiled wholesale for a level. .symtab usually contains the dynamic
-// table's ifuncs plus internal ones, so the tables are not summed; the
-// larger count wins. Returns -1 after printing on a malformed table.
+// Count the IFUNC resolvers the binary defines -- its runtime CPU-dispatch
+// surface, printed beside the ISA census so a baseline-built binary with
+// dispatched fast paths (glibc) reads differently from one compiled wholesale
+// for a level. A resolver is an address, not a name: glibc's .symtab spells
+// its 55 resolvers with 141 STT_GNU_IFUNC symbols (memcpy, __memcpy, ...),
+// so the count is of distinct addresses. And stripping must not change it:
+// .dynsym holds only the exported ones (54 of glibc's 55), but every
+// internal resolver a call reaches is the addend of an R_X86_64_IRELATIVE
+// relocation, which the loader needs and strip keeps. The union of the
+// symbol tables and those addends gives the same 55 with or without .symtab.
+// In a relocatable object a symbol's value is section-relative, so there the
+// section index is part of the key. Returns -1 after printing on a malformed
+// table.
+struct ifunc_key {
+    uint64_t shndx;     // 0 in a linked image, whose values are addresses
+    uint64_t addr;
+};
+
+static int ifunc_key_cmp(const void *a, const void *b)
+{
+    const struct ifunc_key *ka = a, *kb = b;
+    if (ka->shndx != kb->shndx) {
+        return ka->shndx < kb->shndx ? -1 : 1;
+    }
+    return ka->addr < kb->addr ? -1 : ka->addr > kb->addr ? 1 : 0;
+}
+
 static long count_ifuncs(FILE *f, const char *path, const Elf64_Ehdr *ehdr,
                          uint64_t shnum, uint64_t file_size)
 {
-    long best = 0;
+    struct ifunc_key *keys = NULL;
+    size_t nkeys = 0, cap = 0;
+    long rc = -1;
     for (uint64_t i = 0; i < shnum; ++i) {
         Elf64_Shdr shdr;
         if (!read_at(f, (long) (ehdr->e_shoff + i * sizeof(shdr)), &shdr,
                      sizeof(shdr))) {
             fprintf(stderr, "%s: failed to read section header %lu\n", path,
                 (unsigned long) i);
-            return -1;
+            goto out;
         }
-        if (shdr.sh_type != SHT_DYNSYM && shdr.sh_type != SHT_SYMTAB) {
+        bool symtab = shdr.sh_type == SHT_DYNSYM || shdr.sh_type == SHT_SYMTAB;
+        if (!symtab && shdr.sh_type != SHT_RELA) {
             continue;
         }
-        if (shdr.sh_entsize != sizeof(Elf64_Sym)) {
-            fprintf(stderr, "%s: unexpected symbol table entry size %lu\n",
-                path, (unsigned long) shdr.sh_entsize);
-            return -1;
+        size_t entsize = symtab ? sizeof(Elf64_Sym) : sizeof(Elf64_Rela);
+        if (shdr.sh_entsize != entsize) {
+            fprintf(stderr, "%s: unexpected %s entry size %lu\n", path,
+                symtab ? "symbol table" : "relocation",
+                (unsigned long) shdr.sh_entsize);
+            goto out;
         }
         if (shdr.sh_offset > file_size ||
             shdr.sh_size > file_size - shdr.sh_offset) {
-            fprintf(stderr, "%s: symbol table out of bounds\n", path);
-            return -1;
+            fprintf(stderr, "%s: %s out of bounds\n", path,
+                symtab ? "symbol table" : "relocation section");
+            goto out;
         }
-        Elf64_Sym *syms = malloc(shdr.sh_size);
-        if (syms == NULL) {
+        size_t n = shdr.sh_size / entsize;
+        if (n == 0) {
+            continue;
+        }
+        void *tab = malloc(shdr.sh_size);
+        if (tab == NULL) {
             fprintf(stderr, "%s: failed to allocate %lu bytes\n", path,
                 (unsigned long) shdr.sh_size);
-            return -1;
+            goto out;
         }
-        if (!read_at(f, (long) shdr.sh_offset, syms, shdr.sh_size)) {
-            fprintf(stderr, "%s: failed to read the symbol table\n", path);
-            free(syms);
-            return -1;
+        if (!read_at(f, (long) shdr.sh_offset, tab, shdr.sh_size)) {
+            fprintf(stderr, "%s: failed to read the %s\n", path,
+                symtab ? "symbol table" : "relocations");
+            free(tab);
+            goto out;
         }
-        long count = 0;
-        size_t nsyms = shdr.sh_size / sizeof(Elf64_Sym);
-        for (size_t s = 0; s < nsyms; ++s) {
-            if (ELF64_ST_TYPE(syms[s].st_info) == STT_GNU_IFUNC &&
-                syms[s].st_shndx != SHN_UNDEF) {
-                ++count;
+        for (size_t s = 0; s < n; ++s) {
+            struct ifunc_key k;
+            if (symtab) {
+                const Elf64_Sym *y = (const Elf64_Sym *) tab + s;
+                if (ELF64_ST_TYPE(y->st_info) != STT_GNU_IFUNC ||
+                    y->st_shndx == SHN_UNDEF) {
+                    continue;
+                }
+                k.shndx = ehdr->e_type == ET_REL ? y->st_shndx : 0;
+                k.addr = y->st_value;
+            } else {
+                const Elf64_Rela *r = (const Elf64_Rela *) tab + s;
+                if (ehdr->e_type == ET_REL ||
+                    ELF64_R_TYPE(r->r_info) != R_X86_64_IRELATIVE) {
+                    continue;
+                }
+                k.shndx = 0;
+                k.addr = (uint64_t) r->r_addend;
             }
+            if (nkeys == cap) {
+                size_t c = cap == 0 ? 64 : cap * 2;
+                struct ifunc_key *g = realloc(keys, c * sizeof(*keys));
+                if (g == NULL) {
+                    fprintf(stderr, "%s: failed to allocate the IFUNC "
+                        "table\n", path);
+                    free(tab);
+                    goto out;
+                }
+                keys = g;
+                cap = c;
+            }
+            keys[nkeys++] = k;
         }
-        free(syms);
-        if (count > best) {
-            best = count;
+        free(tab);
+    }
+    if (nkeys != 0) {
+        qsort(keys, nkeys, sizeof(*keys), ifunc_key_cmp);
+    }
+    rc = 0;
+    for (size_t k = 0; k < nkeys; ++k) {
+        if (k == 0 || ifunc_key_cmp(&keys[k - 1], &keys[k]) != 0) {
+            ++rc;
         }
     }
-    return best;
+out:
+    free(keys);
+    return rc;
 }
 
 // ==== code evidence for the census ===================================

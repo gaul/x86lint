@@ -827,6 +827,38 @@ hidden:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# ifunc: two resolvers spelled with three IFUNC symbols -- pick and its local
+# alias pick_alias share one, as glibc's memcpy and __memcpy do -- of which
+# only the exported pick survives stripping in .dynsym. The local resolver is
+# reached by a call, so the link gives it an R_X86_64_IRELATIVE relocation,
+# and that keeps the count at 2 with .symtab or without it. (Counting names
+# gave 3 and 1.)
+cat >"$dir/ifunc.s" <<'EOF'
+    .text
+    .globl pick
+    .type pick, @gnu_indirect_function
+pick:
+    lea impl(%rip), %rax
+    ret
+    .size pick, . - pick
+    .type pick_alias, @gnu_indirect_function
+    .set pick_alias, pick
+    .type local_pick, @gnu_indirect_function
+local_pick:
+    lea impl(%rip), %rax
+    ret
+    .size local_pick, . - local_pick
+impl:
+    ret
+    .globl api
+    .type api, @function
+api:
+    call local_pick
+    ret
+    .size api, . - api
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # framePtr: three functions, of which one establishes a frame pointer the way a
 # compiler does, one opens with Go's stack-growth check before the same pair
 # (which a window of zero instructions would miss, as it missed 79% of
@@ -1114,6 +1146,10 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
         -o "$dir/canaryhidden.so" "$dir/canaryhidden.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none,-s \
         -o "$dir/canaryfde.so" "$dir/canaryfde.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none \
+        -o "$dir/ifunc.so" "$dir/ifunc.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none,-s \
+        -o "$dir/ifuncstrip.so" "$dir/ifunc.s" ||
    ! cc -c -o "$dir/clean.o" "$dir/clean.s" ||
    ! cc -c -o "$dir/jccpad.o" "$dir/jccpad.s" ||
    ! cc -c -o "$dir/reloc.o" "$dir/reloc.s" ||
@@ -1329,6 +1365,13 @@ reject 'unevidenced' "unevidenced annotation with full coverage"
 expect '^  GNU property ISA note: (none|used = 0)$'
 expect '^  IFUNC resolvers defined: 0$'
 reject 'optimization opportunities' "lint tail in census mode"
+
+# IFUNC resolvers are counted by address, so an alias is not a second one, and
+# stripping does not lose the local one: its IRELATIVE relocation names it.
+run 0 -i "$dir/ifunc.so"
+expect '^  IFUNC resolvers defined: 2 \(runtime CPU dispatch present\)$'
+run 0 -i "$dir/ifuncstrip.so"
+expect '^  IFUNC resolvers defined: 2 \(runtime CPU dispatch present\)$'
 
 # A binary whose toolchain recorded its ISA levels reports both words.
 run 0 -i "$dir/isanote"

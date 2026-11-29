@@ -6205,6 +6205,11 @@ struct x86lint_build {
     size_t stack_probed;
     size_t stack_unprobed;
     bool go_abi;            // the zeroed-registers row is not measured
+    // Cold fragments, tallied apart (x86lint_build_scan_cold_fragment).
+    size_t fragments;
+    size_t fragment_instructions;
+    size_t fp_frag_functions[X86LINT_FP_CLASSES];
+    size_t fp_frag_instructions[X86LINT_FP_CLASSES];
 };
 
 // A register zeroed by the idiom -- XOR or SUB of itself, at 32 or 64 bits
@@ -6406,14 +6411,32 @@ void x86lint_build_scan_function(x86lint_build *build, const uint8_t *inst,
     x86lint_build_scan_function_guard(build, inst, len, NULL);
 }
 
+static size_t build_scan(x86lint_build *build, const uint8_t *inst,
+                         size_t len, const uint8_t *guard, bool fragment);
+
 size_t x86lint_build_scan_function_guard(x86lint_build *build,
                                          const uint8_t *inst, size_t len,
                                          const uint8_t *guard)
 {
+    return build_scan(build, inst, len, guard, false);
+}
+
+size_t x86lint_build_scan_cold_fragment(x86lint_build *build,
+                                        const uint8_t *inst, size_t len,
+                                        const uint8_t *guard)
+{
+    return build_scan(build, inst, len, guard, true);
+}
+
+// One function, or with `fragment` one cold fragment: the fragment's
+// fingerprint is tallied apart and none of its properties are, since it has
+// no entry, prologue or frame of its own to have them.
+static size_t build_scan(x86lint_build *build, const uint8_t *inst,
+                         size_t len, const uint8_t *guard, bool fragment)
+{
     if (build == NULL) {
         return 0;
     }
-    build->functions++;
     // The fingerprint's evidence: how the guard is checked, and how 1 is
     // added. See enum x86lint_build_fingerprint.
     size_t insns = 0;
@@ -6447,7 +6470,6 @@ size_t x86lint_build_scan_function_guard(x86lint_build *build,
         if (!frame && !rbp_clobbered && index <= FRAME_PROLOGUE_WINDOW) {
             if (prev_push_rbp && is_mov_rbp_rsp(&xedd)) {
                 frame = true;
-                build->count[X86LINT_BUILD_FRAME_PTR]++;
             } else {
                 prev_push_rbp = index < FRAME_PROLOGUE_WINDOW &&
                     is_push_rbp(&xedd);
@@ -6467,7 +6489,6 @@ size_t x86lint_build_scan_function_guard(x86lint_build *build,
         bool reads_guard = percpu || touches_stack_guard(&xedd);
         if (!canary && reads_guard) {
             canary = true;
-            build->count[X86LINT_BUILD_CANARY]++;
         }
         build->percpu_guard |= percpu;
         if (reads_guard) {
@@ -6515,16 +6536,20 @@ size_t x86lint_build_scan_function_guard(x86lint_build *build,
         ++insns;
         i += n;
     }
-    if (endbr) {
-        build->count[X86LINT_BUILD_ENDBR]++;
-    }
-    if (zero_regs && !build->go_abi) {
-        build->count[X86LINT_BUILD_ZERO_REGS]++;
-    }
-    if (probed) {
-        build->stack_probed++;
-    } else if (big_frame) {
-        build->stack_unprobed++;
+    if (fragment) {
+        // Its fingerprint still says who compiled it; that is all.
+        build->fragments++;
+    } else {
+        build->functions++;
+        build->count[X86LINT_BUILD_CANARY] += canary;
+        build->count[X86LINT_BUILD_FRAME_PTR] += frame;
+        build->count[X86LINT_BUILD_ENDBR] += endbr;
+        build->count[X86LINT_BUILD_ZERO_REGS] += zero_regs && !build->go_abi;
+        if (probed) {
+            build->stack_probed++;
+        } else if (big_frame) {
+            build->stack_unprobed++;
+        }
     }
     enum x86lint_build_fingerprint fp;
     if (guard_arith) {
@@ -6540,9 +6565,15 @@ size_t x86lint_build_scan_function_guard(x86lint_build *build,
     } else {
         fp = X86LINT_FP_NONE;
     }
-    build->fp_functions[fp]++;
-    build->fp_instructions[fp] += insns;
-    build->instructions += insns;
+    if (fragment) {
+        build->fp_frag_functions[fp]++;
+        build->fp_frag_instructions[fp] += insns;
+        build->fragment_instructions += insns;
+    } else {
+        build->fp_functions[fp]++;
+        build->fp_instructions[fp] += insns;
+        build->instructions += insns;
+    }
     return insns;
 }
 
@@ -6574,6 +6605,25 @@ void x86lint_build_set_go_abi(x86lint_build *build, bool go_abi)
     if (build != NULL) {
         build->go_abi = go_abi;
     }
+}
+
+size_t x86lint_build_fragments(const x86lint_build *build)
+{
+    return build == NULL ? 0 : build->fragments;
+}
+
+size_t x86lint_build_fragment_instructions(const x86lint_build *build)
+{
+    return build == NULL ? 0 : build->fragment_instructions;
+}
+
+size_t x86lint_build_fingerprint_fragments(const x86lint_build *build,
+                                           enum x86lint_build_fingerprint fp)
+{
+    if (build == NULL || (int) fp < 0 || (int) fp >= X86LINT_FP_CLASSES) {
+        return 0;
+    }
+    return build->fp_frag_functions[fp];
 }
 
 size_t x86lint_build_stack_probed(const x86lint_build *build)
@@ -6757,6 +6807,12 @@ void x86lint_build_print(const x86lint_build *build, bool verbose)
         {X86LINT_FP_MIXED, "ADD/SUB 1 and INC/DEC"},
         {X86LINT_FP_NONE, "no fingerprint"},
     };
+    if (build->fragments != 0) {
+        // Set apart from the functions above: a fragment has no entry.
+        printf("  cold fragments: %zu (%zu instructions) set apart from the "
+            "functions -- the far half of a hot/cold split, with no entry of "
+            "its own\n", build->fragments, build->fragment_instructions);
+    }
     printf("  compiler fingerprints:\n");
     for (size_t k = 0; k < sizeof fps / sizeof fps[0]; ++k) {
         size_t nf = build->fp_functions[fps[k].fp];
@@ -6766,6 +6822,14 @@ void x86lint_build_print(const x86lint_build *build, bool verbose)
             100.0 * (double) nf / (double) build->functions, ni,
             build->instructions != 0
                 ? 100.0 * (double) ni / (double) build->instructions : 0.0);
+    }
+    if (build->fragments != 0) {
+        printf("    in the cold fragments: GCC %zu, LLVM %zu, INC/DEC only %zu, "
+            "both %zu, none %zu\n", build->fp_frag_functions[X86LINT_FP_GCC],
+            build->fp_frag_functions[X86LINT_FP_LLVM],
+            build->fp_frag_functions[X86LINT_FP_INCDEC],
+            build->fp_frag_functions[X86LINT_FP_MIXED],
+            build->fp_frag_functions[X86LINT_FP_NONE]);
     }
 }
 

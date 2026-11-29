@@ -1538,6 +1538,31 @@ schedules it wherever the register pressure allows, and the first version of
 this measured only the first dozen instructions of each function, which
 undercounted `/bin/bash` by 35%.
 
+### Cold fragments
+
+A PGO build splits each function's unlikely code out of line: GCC's
+`foo.cold`, entered by a jump from inside `foo`'s frame. A fragment has no
+entry to carry ENDBR64, no prologue to keep a frame pointer and no frame to
+protect, so counted as a function it lowers every share above. `-p` sets
+fragments apart and tallies only their fingerprint. It finds them by name,
+or, stripped, by an FDE whose CFA does not start at the entry's `rsp+8`
+(`DW_CFA_def_cfa_offset 16` before any advance, say):
+
+```console
+$ ./x86lint -p /usr/lib64/firefox/libxul.so | sed -n '1,2p;/cold fragments/p'
+build properties: 279525 functions examined
+  stack protector: 76899 of 279525 functions (27.5%) -- -fstack-protector or -strong
+  cold fragments: 34247 (2136774 instructions) set apart from the functions -- the far half of a hot/cold split, with no entry of its own
+    in the cold fragments: GCC 6443, LLVM 0, INC/DEC only 0, both 0, none 27804
+```
+
+The 34,247 are exactly libxul's `.cold` symbols, and setting them apart
+moves its stack-protector share from 25.2% to 27.5%. The FDE test alone, on
+a copy without MiniDebugInfo, finds 29,021 of them, and cc1's 9,733 of
+11,521. It never fires falsely, since with names present the union is the
+names. A fragment entered before its parent pushed anything starts at
+`rsp+8` too, and is the part no stripped reading can see.
+
 ### Function edges: ENDBR64, zeroed registers, stack-clash probes
 
 Three more properties read off a function's entry, exits and frame:

@@ -2130,13 +2130,111 @@ static bool read_eh_pointer(const uint8_t *buf, uint64_t limit,
 // u32 id, ...}: id 0 is a CIE, whose augmentation string dictates how
 // its FDEs encode their pointers; any other id is an FDE whose id field
 // points back that many bytes to its CIE. Returns the FDE count parsed.
-static size_t parse_eh_frame(const uint8_t *buf, uint64_t size,
-                             uint64_t sec_vaddr, struct evidence_build *b)
+// Whether an FDE's code starts inside a frame: its CFA rules, before the
+// first advance, set the CFA to anything but the entry's rsp+8. That is a
+// fragment of a hot/cold split -- GCC's `foo.cold` FDE opens with
+// DW_CFA_def_cfa_offset 16 and the like, being the far half of a function
+// already in its frame -- and the stripped binary's only witness of one.
+// `off` is just past the FDE's address range. Anything unrecognized ends the
+// scan with "no", the reading every ordinary function gets.
+static bool fde_starts_in_frame(const uint8_t *buf, uint64_t next,
+                                uint64_t off, bool z)
+{
+    uint64_t v, w;
+    int64_t sv;
+    if (z && (!read_uleb(buf, next, &off, &v) || v > next - off)) {
+        return false;
+    }
+    if (z) {
+        off += v;                   // the augmentation data (LSDA pointer)
+    }
+    while (off < next) {
+        uint8_t op = buf[off++];
+        if ((op & 0xc0) == 0x40 || op == 0x02 || op == 0x03 || op == 0x04) {
+            return false;           // an advance: the entry rules are done
+        }
+        if ((op & 0xc0) == 0x80) {  // DW_CFA_offset reg, uleb
+            if (!read_uleb(buf, next, &off, &v)) {
+                return false;
+            }
+            continue;
+        }
+        if ((op & 0xc0) == 0xc0) {  // DW_CFA_restore reg
+            continue;
+        }
+        switch (op) {
+        case 0x00:                  // nop
+        case 0x0a:                  // remember_state
+        case 0x0b:                  // restore_state
+            break;
+        case 0x0e:                  // def_cfa_offset
+            if (!read_uleb(buf, next, &off, &v)) {
+                return false;
+            }
+            if (v != 8) {
+                return true;
+            }
+            break;
+        case 0x13:                  // def_cfa_offset_sf
+            if (!read_sleb(buf, next, &off, &sv)) {
+                return false;
+            }
+            return true;            // never the entry's plain rsp+8
+        case 0x0c:                  // def_cfa reg, offset
+            if (!read_uleb(buf, next, &off, &v) ||
+                !read_uleb(buf, next, &off, &w)) {
+                return false;
+            }
+            if (v != 7 || w != 8) {
+                return true;
+            }
+            break;
+        case 0x0d:                  // def_cfa_register
+            if (!read_uleb(buf, next, &off, &v)) {
+                return false;
+            }
+            if (v != 7) {
+                return true;
+            }
+            break;
+        case 0x05:                  // offset_extended reg, uleb
+        case 0x09:                  // register reg, reg
+            if (!read_uleb(buf, next, &off, &v) ||
+                !read_uleb(buf, next, &off, &w)) {
+                return false;
+            }
+            break;
+        case 0x11:                  // offset_extended_sf reg, sleb
+            if (!read_uleb(buf, next, &off, &v) ||
+                !read_sleb(buf, next, &off, &sv)) {
+                return false;
+            }
+            break;
+        case 0x06:                  // restore_extended
+        case 0x07:                  // undefined
+        case 0x08:                  // same_value
+        case 0x2e:                  // GNU_args_size
+            if (!read_uleb(buf, next, &off, &v)) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+static size_t parse_eh_frame_fragments(const uint8_t *buf, uint64_t size,
+                                       uint64_t sec_vaddr,
+                                       struct evidence_build *b,
+                                       struct evidence_build *fragments)
 {
     struct {
         uint64_t off;
         uint8_t enc;
         bool usable;
+        bool z;         // FDEs carry an augmentation length
     } cies[64];
     size_t ncies = 0;
     size_t nfdes = 0;
@@ -2258,6 +2356,7 @@ static size_t parse_eh_frame(const uint8_t *buf, uint64_t size,
                 cies[ncies].off = id_off - 4;   // CIE starts at its length
                 cies[ncies].enc = enc;
                 cies[ncies].usable = usable;
+                cies[ncies].z = aug[0] == 'z';
                 ncies++;
             }
         } else {
@@ -2270,10 +2369,12 @@ static size_t parse_eh_frame(const uint8_t *buf, uint64_t size,
             cie_off = id_off - id;
             uint8_t enc = 0x00;
             bool usable = false;
+            bool z = false;
             for (size_t c = 0; c < ncies; ++c) {
                 if (cies[c].off == cie_off) {
                     enc = cies[c].enc;
                     usable = cies[c].usable;
+                    z = cies[c].z;
                     break;
                 }
             }
@@ -2291,11 +2392,22 @@ static size_t parse_eh_frame(const uint8_t *buf, uint64_t size,
                     return nfdes;
                 }
                 nfdes++;
+                if (fragments != NULL &&
+                    fde_starts_in_frame(buf, next, off, z) &&
+                    !evidence_push(fragments, loc, loc + range)) {
+                    return nfdes;
+                }
             }
         }
         off = next;
     }
     return nfdes;
+}
+
+static size_t parse_eh_frame(const uint8_t *buf, uint64_t size,
+                             uint64_t sec_vaddr, struct evidence_build *b)
+{
+    return parse_eh_frame_fragments(buf, size, sec_vaddr, b, NULL);
 }
 
 // Sized function symbols from one symbol table section.
@@ -3482,6 +3594,18 @@ static void json_properties(const x86lint_build *b,
     };
     printf(", \"stack_clash\": {\"probed\": %zu, \"unprobed\": %zu}",
         x86lint_build_stack_probed(b), x86lint_build_stack_unprobed(b));
+    printf(", \"cold_fragments\": {\"count\": %zu, \"instructions\": %zu, "
+        "\"fingerprints\": {", x86lint_build_fragments(b),
+        x86lint_build_fragment_instructions(b));
+    for (int k = 0; k < X86LINT_FP_CLASSES; ++k) {
+        static const char *const key[X86LINT_FP_CLASSES] = {
+            "gcc", "llvm", "inc_dec_only", "mixed", "none",
+        };
+        printf("%s\"%s\": %zu", k == 0 ? "" : ", ", key[k],
+            x86lint_build_fingerprint_fragments(b,
+                (enum x86lint_build_fingerprint) k));
+    }
+    printf("}}");
     printf(", \"instructions\": %zu, \"fingerprints\": {",
         x86lint_build_instructions(b));
     for (int k = 0; k < X86LINT_FP_CLASSES; ++k) {
@@ -3629,6 +3753,8 @@ static int lint_file(const char *path)
     size_t lang_funcs[LANG_KINDS] = {0};    // -p: functions by mangling
     size_t lang_insns[LANG_KINDS] = {0};
     bool prop_named = false;            // -p's table carries names
+    uint64_t *cold_starts = NULL;       // -p: FDEs that start inside a frame
+    size_t ncold_starts = 0;
     struct call_resolver resolver;      // -p: which function a call reaches
     memset(&resolver, 0, sizeof(resolver));
     struct fortify_tally fortify;       // -p: calls to fortifiable functions
@@ -4088,8 +4214,9 @@ static int lint_file(const char *path)
     // twice. Relocatable objects keep .symtab, which they always have.
     prop_funcs = funcs;
     nprop_funcs = nfuncs;
-    if (prop_audit && !have_symtab && ehdr.e_type != ET_REL) {
+    if (prop_audit && ehdr.e_type != ET_REL) {
         struct evidence_build fdes = {NULL, 0, 0};
+        struct evidence_build frags = {NULL, 0, 0};
         for (uint64_t i = 0; i < shnum; ++i) {
             const char *nm = shstrtab != NULL &&
                 shdrs[i].sh_name < shstrtab_size
@@ -4100,12 +4227,23 @@ static int lint_file(const char *path)
             }
             uint8_t *frame = load_section(f, &shdrs[i], file_size);
             if (frame != NULL) {
-                parse_eh_frame(frame, shdrs[i].sh_size, shdrs[i].sh_addr,
-                    &fdes);
+                parse_eh_frame_fragments(frame, shdrs[i].sh_size,
+                    shdrs[i].sh_addr, &fdes, &frags);
                 free(frame);
             }
         }
-        if (fdes.n != 0) {
+        // The cold fragments' starts, from the FDEs whatever table -p uses;
+        // a named table adds its `.cold` symbols in the scan loop.
+        if (frags.n != 0 && (cold_starts =
+                malloc(frags.n * sizeof(*cold_starts))) != NULL) {
+            for (size_t r = 0; r < frags.n; ++r) {
+                cold_starts[r] = frags.r[r].start;
+            }
+            ncold_starts = frags.n;
+            qsort(cold_starts, ncold_starts, sizeof(*cold_starts), u64_cmp);
+        }
+        free(frags.r);
+        if (!have_symtab && fdes.n != 0) {
             qsort(fdes.r, fdes.n, sizeof(*fdes.r), evidence_cmp);
             prop_funcs = malloc(fdes.n * sizeof(*prop_funcs));
             if (prop_funcs == NULL) {
@@ -4484,8 +4622,22 @@ static int lint_file(const char *path)
                 }
                 uint64_t n = size > shdr.sh_size - off
                     ? shdr.sh_size - off : size;
+                // A cold fragment is set apart: by an FDE that starts in a
+                // frame, or by any of its names.
+                bool cold = u64_contains(cold_starts, ncold_starts,
+                    fn->value);
+                for (size_t a = s; a < e && !cold; ++a) {
+                    cold = prop_funcs[a].name != NULL &&
+                        strstr(prop_funcs[a].name, ".cold") != NULL;
+                }
+                const uint8_t *gm = guard_map != NULL ? guard_map + off : NULL;
+                if (cold) {
+                    x86lint_build_scan_cold_fragment(prop_data, buf + off, n,
+                        gm);
+                    continue;
+                }
                 size_t insns = x86lint_build_scan_function_guard(prop_data,
-                    buf + off, n, guard_map != NULL ? guard_map + off : NULL);
+                    buf + off, n, gm);
                 // The language of the group: Rust if any alias says so, else
                 // C++ if any is mangled, else unmangled.
                 enum symbol_language lang = LANG_UNMANGLED;
@@ -4985,6 +5137,7 @@ static int lint_file(const char *path)
     }
 
 out:
+    free(cold_starts);
     free(marks.flags);
     call_resolver_free(&resolver);
     endbr_report_free(&erep);

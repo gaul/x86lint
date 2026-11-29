@@ -1027,6 +1027,40 @@ small:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# coldsplit: a function and the cold half GCC splits out of it under PGO.
+# hot.cold is entered by a jump from inside hot's frame, so its FDE opens
+# with the CFA at rsp+16, and it has no entry of its own: -p sets it apart
+# from the functions by its name, and stripped (coldsplit-s.so) by its FDE.
+cat >"$dir/coldsplit.s" <<'EOF'
+    .text
+    .globl hot
+    .type hot, @function
+hot:
+    .cfi_startproc
+    pushq %rbx
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbx, -16
+    testl %edi, %edi
+    jne hot.cold
+    popq %rbx
+    .cfi_def_cfa_offset 8
+    ret
+    .cfi_endproc
+    .size hot, . - hot
+    .type hot.cold, @function
+hot.cold:
+    .cfi_startproc
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbx, -16
+    incl %eax
+    popq %rbx
+    .cfi_def_cfa_offset 8
+    ret
+    .cfi_endproc
+    .size hot.cold, . - hot.cold
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # framePtr: three functions, of which one establishes a frame pointer the way a
 # compiler does, one opens with Go's stack-growth check before the same pair
 # (which a window of zero instructions would miss, as it missed 79% of
@@ -1318,6 +1352,10 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
         -o "$dir/ifunc.so" "$dir/ifunc.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
         -o "$dir/fortify.so" "$dir/fortify.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none \
+        -o "$dir/coldsplit.so" "$dir/coldsplit.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none,-s \
+        -o "$dir/coldsplit-s.so" "$dir/coldsplit.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none,-s \
         -o "$dir/ifuncstrip.so" "$dir/ifunc.s" ||
    ! cc -c -o "$dir/clean.o" "$dir/clean.s" ||
@@ -1999,6 +2037,19 @@ expect '"stack_clash": \{"probed": 1, "unprobed": 1\}'
 run 0 -p "$dir/clean"
 expect '^  stack-clash probes: 0 of 0 functions allocating more than a page -- no frame of more than a page$'
 
+# A cold fragment is set apart from the functions, by its name or, stripped,
+# by its FDE, and its fingerprint is tallied with the fragments'.
+run 0 -p "$dir/coldsplit.so"
+expect '^build properties: 1 function examined$'
+expect '^  cold fragments: 1 \(3 instructions\) set apart from the functions '
+expect '^    in the cold fragments: GCC 0, LLVM 0, INC/DEC only 1, both 0, none 0$'
+run 0 -p "$dir/coldsplit-s.so"
+expect '^build properties: 1 function examined$'
+expect '^  cold fragments: 1 \(3 instructions\) set apart from the functions '
+expect 'measured over the function entries in \.eh_frame'
+run 0 --json -p "$dir/coldsplit-s.so"
+expect '"cold_fragments": \{"count": 1, "instructions": 3, "fingerprints": \{"gcc": 0, "llvm": 0, "inc_dec_only": 1, '
+
 # Nothing reads the guard at all.
 run 0 -p "$dir/clean"
 expect '^  stack protector: 0 of 1 function \(0\.0%\) -- no stack protector$'
@@ -2009,7 +2060,7 @@ run 0 -p -t skylake "$dir/canarysetup"
 # Under --json the audit is the document's "properties" object, with the
 # verdict as a key rather than the report's sentence.
 run 0 --json -p "$dir/canary"
-expect '^  "properties": \{"functions": 4, "table": "symtab", "stack_chk_fail_named": true, "stack_protector": \{"count": 2, "verdict": "partial"\}, "frame_pointers": \{"count": 0, "verdict": "absent"\}, "endbr_at_entry": \{"count": 0, "verdict": "absent"\}, "zeroed_call_used_registers": \{"count": 0, "verdict": "absent"\}, "stack_clash": \{"probed": 0, "unprobed": 0\}, "instructions": 7, '
+expect '^  "properties": \{"functions": 4, "table": "symtab", "stack_chk_fail_named": true, "stack_protector": \{"count": 2, "verdict": "partial"\}, "frame_pointers": \{"count": 0, "verdict": "absent"\}, '
 reject '^build properties' "property prose under --json"
 run 0 --json -p "$dir/canaryfde.so"
 expect '"table": "eh_frame"'

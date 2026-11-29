@@ -1335,6 +1335,22 @@ size_t x86lint_build_instructions(const x86lint_build *build);
 // jumped by them.
 size_t x86lint_build_stack_probed(const x86lint_build *build);
 
+// The far half of a hot/cold split -- GCC's `foo.cold`, a PGO build's
+// unlikely code moved out of line -- is not a function: it is entered by a
+// jump from inside its parent's frame, so it has no entry to carry ENDBR64,
+// no prologue to keep a frame pointer and no frame to protect. Counted as one
+// it lowers every share above (Fedora's libxul has 34,247). The driver finds
+// them by name (`.cold`) or, stripped, by an FDE whose CFA does not start at
+// rsp+8, and scans them here: their fingerprint is tallied apart -- GCC
+// compiles cold code for size, with INC -- and nothing else is.
+size_t x86lint_build_scan_cold_fragment(x86lint_build *build,
+                                        const uint8_t *inst, size_t len,
+                                        const uint8_t *guard);
+size_t x86lint_build_fragments(const x86lint_build *build);
+size_t x86lint_build_fragment_instructions(const x86lint_build *build);
+size_t x86lint_build_fingerprint_fragments(const x86lint_build *build,
+                                           enum x86lint_build_fingerprint fp);
+
 // Declare that the image follows Go's register ABI, which returns values in
 // RCX, RDI, RSI and R8-R11 as well as RAX and RBX: there a register zeroed
 // before RET is a result of 0, not a dead register, so the zeroed-registers

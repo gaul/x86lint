@@ -1825,6 +1825,15 @@ built separately with `XED_PATH=/path/to/xed make tools` (which also builds
   its IBT or SHSTK marker, from the debug info: see
   [ENDBR64 verification](#endbr64-cet-ibt-verification--e---endbr). It needs
   only Python and readelf, and fetches debug info with `debuginfod-find`.
+* `tools/flagcensus.py BINARY [DEBUGINFO]` counts a binary's compilation
+  units by the hardening flags GCC recorded for each: stack protector, frame
+  pointers, stack-clash probes, `-O` and `-fcf-protection`. Use it when a
+  `-p` share falls short of the distribution's flags. A low frame-pointer
+  share can mean a package dropped the flag, or only that GCC gave frameless
+  functions no frame; the census tells them apart. A flag the command line
+  does not mention reads as the compiler's default, which differs by
+  distribution. `-D` options are not recorded, so FORTIFY cannot be read
+  this way.
 * `tools/split.py` splits a mixed C++/Rust binary's findings by language.
   It takes `x86lint -v` or `tools/shapescan` output and attributes each
   finding to the function containing it, and the function to C++ or Rust by

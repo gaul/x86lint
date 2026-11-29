@@ -473,7 +473,9 @@ exactly as before. The exception is a binary that kept MiniDebugInfo, the
 xz-compressed symbol table Fedora leaves in `.gnu_debugdata` for gdb: its
 `.symtab` holds every function `.dynsym` does not, and the two together are
 the binary's `.symtab` for the restriction, `-f`, attribution, `-p`, `-c` and
-`-n`, whose reports say the table came from there. On Fedora's libxul that
+`-n`, whose reports say the table came from there. `-s` reads it too, for
+the thunks a stripped image defines itself, whose names survive only
+there. On Fedora's libxul that
 is 313,772 functions where the exports are 2, and `-n` places 1,342,707 of its
 1,621,343 direct calls at a function's start where it placed none. An unsized assembly label extends to the next function's
 start, keeping coverage conservative.

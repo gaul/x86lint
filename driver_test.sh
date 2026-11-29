@@ -1383,7 +1383,14 @@ if ! objcopy --only-keep-debug "$dir/canary" "$dir/canary.debug" ||
         "$dir/canarystrip" "$dir/canarymini" ||
    ! printf 'not xz' >"$dir/junk" ||
    ! objcopy --add-section .gnu_debugdata="$dir/junk" \
-        "$dir/canarystrip" "$dir/canaryjunk"; then
+        "$dir/canarystrip" "$dir/canaryjunk" ||
+   ! cc -nostdlib -static -Wl,--build-id=none -o "$dir/thunklocal" \
+        "$dir/thunklocal.s" ||
+   ! objcopy --only-keep-debug "$dir/thunklocal" "$dir/thunklocal.debug" ||
+   ! xz -c "$dir/thunklocal.debug" >"$dir/thunklocal.debug.xz" ||
+   ! strip --strip-all -o "$dir/thunkstrip" "$dir/thunklocal" ||
+   ! objcopy --add-section .gnu_debugdata="$dir/thunklocal.debug.xz" \
+        "$dir/thunkstrip" "$dir/thunkmini"; then
     echo "driver_test.sh: MiniDebugInfo fixture build failed" >&2
     exit 2
 fi
@@ -2103,6 +2110,18 @@ run 0 -s "$dir/thunklocal.o"
 expect '^  returns: 0 bare -- routed \(the image names a return thunk'
 reject 'routed through a thunk' "a routed count where no relocation exists"
 reject 'INCOMPLETE' "the trampoline's own RET counted against it"
+
+# Linked and stripped, the locally defined thunk is named only in the
+# MiniDebugInfo, which the audit reads: the trampoline's RET is its own and
+# the image names the thunk, so the returns are routed as they are unstripped.
+# Without it nothing names the thunk and the RET is bare, which is all a
+# fully stripped image can say.
+run 0 -s "$dir/thunklocal"
+expect '^  returns: 0 bare -- routed '
+run 0 -s "$dir/thunkmini"
+expect '^  returns: 0 bare -- routed '
+run 0 -s "$dir/thunkstrip"
+expect '^  returns: 1 bare -- not routed '
 
 # Paravirt calls are counted apart and never a hole; an indirect call through
 # any other table, in the same image and the same encoding, still is one.

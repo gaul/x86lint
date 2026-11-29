@@ -3754,6 +3754,8 @@ static int lint_file(const char *path)
     size_t lang_insns[LANG_KINDS] = {0};
     bool prop_named = false;            // -p's table carries names
     uint64_t *cold_starts = NULL;       // -p: FDEs that start inside a frame
+    bool mini_return_thunk = false;     // -s: thunks named in MiniDebugInfo
+    bool mini_indirect_thunk = false;
     size_t ncold_starts = 0;
     struct call_resolver resolver;      // -p: which function a call reaches
     memset(&resolver, 0, sizeof(resolver));
@@ -4166,6 +4168,39 @@ static int lint_file(const char *path)
             fprintf(stderr, "%s: failed to load the symbol tables for the "
                 "thunk audit\n", path);
             goto out;
+        }
+        // A thunk the image defines is a local symbol, which strip takes
+        // and MiniDebugInfo keeps: without it the thunk's own RET or JMP
+        // reads as the hole in the mitigation, and the name that carries a
+        // linked image's verdict is missing too.
+        bool file_symtab = false;
+        for (uint64_t i = 0; i < shnum; ++i) {
+            file_symtab |= shdrs[i].sh_type == SHT_SYMTAB &&
+                shdrs[i].sh_size != 0;
+        }
+        if (!file_symtab && ehdr.e_type != ET_REL) {
+            size_t before = nall_syms;
+            long got = load_minidebug_funcs(f, shdrs, shnum, shstrtab,
+                shstrtab_size, file_size, &all_syms, &nall_syms, &strtabs,
+                &nstrtabs);
+            if (got == -1) {
+                fprintf(stderr, "%s: failed to allocate the MiniDebugInfo "
+                    "symbols\n", path);
+                goto out;
+            }
+            for (size_t s = before; s < nall_syms; ++s) {
+                switch (thunk_family(all_syms[s].name != NULL
+                                     ? all_syms[s].name : "")) {
+                case 1:
+                    mini_return_thunk = true;
+                    break;
+                case 2:
+                    mini_indirect_thunk = true;
+                    break;
+                default:
+                    break;
+                }
+            }
         }
         sort_func_syms(all_syms, nall_syms, ehdr.e_type == ET_REL);
     }
@@ -5040,7 +5075,8 @@ static int lint_file(const char *path)
         struct named_symbols named;
         find_named_symbols(f, &ehdr, shnum, file_size, &named);
         x86lint_thunk_set_evidence(thunk_data, thunk_ret_relocs,
-            thunk_ind_relocs, named.return_thunk, named.indirect_thunk);
+            thunk_ind_relocs, named.return_thunk || mini_return_thunk,
+            named.indirect_thunk || mini_indirect_thunk);
         thunk_errors = json ? x86lint_thunk_findings(thunk_data)
                             : x86lint_thunk_print(thunk_data, verbose);
     }

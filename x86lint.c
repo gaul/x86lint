@@ -3301,6 +3301,31 @@ static void summary_add(x86lint_summary *summary, const char *name,
     }
 }
 
+void x86lint_summary_merge(x86lint_summary *dst, const x86lint_summary *src)
+{
+    if (dst == NULL || src == NULL) {
+        return;
+    }
+    for (size_t k = 0; k < src->count; ++k) {
+        size_t i = 0;
+        while (i < dst->count &&
+               strcmp(dst->entries[i].name, src->entries[k].name) != 0) {
+            ++i;
+        }
+        if (i == dst->count) {
+            if (dst->count == X86LINT_SUMMARY_MAX) {
+                continue;
+            }
+            dst->entries[i].name = src->entries[k].name;
+            dst->entries[i].count = 0;
+            dst->count++;
+        }
+        dst->entries[i].count += src->entries[k].count;
+    }
+    dst->instructions += src->instructions;
+    dst->skipped += src->skipped;
+}
+
 void x86lint_summary_print(const x86lint_summary *summary)
 {
     if (summary == NULL) {

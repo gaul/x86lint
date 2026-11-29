@@ -325,6 +325,10 @@ void x86lint_summary_destroy(x86lint_summary *summary);
 // Print the findings grouped by type, most prevalent first.
 void x86lint_summary_print(const x86lint_summary *summary);
 
+// Add src's by-type counts, instructions and skipped bytes into dst, for a
+// total across files. Function attribution is per file and is not merged.
+void x86lint_summary_merge(x86lint_summary *dst, const x86lint_summary *src);
+
 // Total instructions decoded across the runs tallied into this summary.
 // Returns 0 for a NULL summary.
 size_t x86lint_summary_instructions(const x86lint_summary *summary);

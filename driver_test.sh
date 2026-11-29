@@ -1284,16 +1284,25 @@ run 1 --json -f f2 "$dir/perfunc"
 expect '"restriction": \{"function": "f2", "sites": 1, "bytes": 3\}'
 expect '"opportunities": 1'
 
-# --json owns stdout, so the reports that would interleave with it are
-# refused rather than silently dropped.
+# --json owns stdout, so the reports whose shapes it does not describe are
+# refused rather than silently dropped: -v's prose and the -r, -c and -n
+# tables. The verdict reports are objects of the document instead.
 run 2 --json -v "$dir/finding"
-expect 'cannot be combined'
-run 2 --json -i "$dir/finding"
 expect 'cannot be combined'
 run 2 --json -r "$dir/finding"
 expect 'cannot be combined'
-run 2 --json -e "$dir/finding"
+run 2 --json -c "$dir/finding"
 expect 'cannot be combined'
+run 2 --json -n "$dir/finding"
+expect 'cannot be combined'
+run 0 --json -i "$dir/finding"
+expect '^  "isa": \{"instructions": 5, '
+reject '"findings"' "a findings array when the census replaced the scan"
+reject '^ISA census' "census prose under --json"
+run 1 --json -e "$dir/finding"
+expect '^  "findings": \[$'
+expect '^  "endbr": \{"verdict": "no-targets", '
+reject '^ENDBR64' "ENDBR64 prose under --json"
 
 # A file the driver rejects leaves no half-written document behind.
 "$X86LINT" --json "$dir/finding.s" >"$dir/out" 2>/dev/null
@@ -1320,6 +1329,35 @@ for f in d["findings"]:
 PYEOF
 else
     echo "driver_test.sh: no python3, skipping --json structural check" >&2
+fi
+
+# Several files: the human report heads each with its name and ends with the
+# findings of all of them, and the exit status is the worst any file earned.
+run 1 "$dir/finding" "$dir/clean"
+expect "^==> $dir/finding <==$"
+expect "^==> $dir/clean <==$"
+expect '^==> 2 files <==$'
+expect '^1 optimization opportunities in 7 instructions$'
+run 2 "$dir/clean" "$dir/finding.s"
+expect '^0 optimization opportunities in 3 instructions \(1 file could not be scanned\)$'
+
+# Every verdict report in one document, and several documents in one array,
+# both parse; the array skips a file that could not be read.
+if command -v python3 >/dev/null 2>&1; then
+    "$X86LINT" --json -i -e -j -s -p "$dir/cetso.so" >"$dir/all.json" 2>/dev/null
+    "$X86LINT" --json "$dir/finding" "$dir/finding.s" "$dir/clean" \
+        >"$dir/many.json" 2>/dev/null
+    python3 - "$dir/all.json" "$dir/many.json" <<'PYEOF' || fail "--json audit validation failed"
+import json, sys
+doc = json.load(open(sys.argv[1]))
+for key in ('isa', 'endbr', 'jcc', 'thunks', 'properties'):
+    assert key in doc, key
+assert 'findings' not in doc
+assert doc['endbr']['verdict'] in ('ibt-complete', 'ibt-missing', 'crt-pads-only',
+                                   'annotation-lost', 'not-ibt', 'no-targets')
+many = json.load(open(sys.argv[2]))
+assert [d['opportunities'] for d in many] == [1, 0], many
+PYEOF
 fi
 
 # Extension-gated checks: the fixture is clean at baseline; each -m enables
@@ -1763,9 +1801,15 @@ expect '^  stack protector: 0 of 1 function \(0\.0%\) -- no stack protector$'
 # The audit is informational: it never sets the exit status, whatever it finds.
 run 0 -p -t skylake "$dir/canarysetup"
 
-# The audit is its own report, and --json describes none of them.
-run 2 --json -p "$dir/canary"
-expect 'cannot be combined with'
+# Under --json the audit is the document's "properties" object, with the
+# verdict as a key rather than the report's sentence.
+run 0 --json -p "$dir/canary"
+expect '^  "properties": \{"functions": 4, "table": "symtab", "stack_chk_fail_named": true, "stack_protector": \{"count": 2, "verdict": "partial"\}, "frame_pointers": \{"count": 0, "verdict": "absent"\}\}$'
+reject '^build properties' "property prose under --json"
+run 0 --json -p "$dir/canaryfde.so"
+expect '"table": "eh_frame"'
+run 0 --json -p "$dir/canarymini"
+expect '"table": "minidebuginfo"'
 
 # Dead compares. Two of the four are reported: the one the following ADD
 # overwrites unread, and the cmp reg, 0 before the RET.
@@ -1818,9 +1862,10 @@ reject 'counted as a finding' "a finding for never opting in"
 run 0 -s -v "$dir/census"
 expect 'kernel and hypervisor mitigations'
 
-# The audit is its own report, like -e and -j, and --json describes none.
-run 2 --json -s "$dir/census"
-expect 'cannot be combined with'
+# Under --json the audit is the document's "thunks" object.
+run 0 --json -s "$dir/census"
+expect '^  "thunks": \{"instructions": '
+reject '^speculation' "thunk prose under --json"
 
 # The JCC-erratum audit (-j). A verdict about the whole binary, so the three
 # fixtures differ only in where their jumps sit relative to a 32-byte
@@ -1883,9 +1928,9 @@ run 0 -j "$dir/clean.o"
 expect '^  verdict: not enough code to judge'
 expect '^  1 executable section skipped: relocatable and aligned under 32, so the boundaries are the linker.s to choose$'
 
-# The audit is its own report, like -e, and --json describes neither.
-run 2 --json -j "$dir/jccraw"
-expect 'cannot be combined with'
+# Under --json the audit is the document's "jcc" object.
+run 0 --json -j "$dir/jccraw"
+expect '^  "jcc": \{"verdict": "absent", "findings": 0, '
 
 # A real binary must never be a tool failure (0 or 1 both fine).
 "$X86LINT" "$X86LINT" >/dev/null 2>&1

@@ -1,4 +1,4 @@
-usage: x86lint [OPTION]... <ELF_FILE>
+usage: x86lint [OPTION]... <ELF_FILE>...
   -v, --verbose          print each finding with its disassembly
   -A, --all-bytes        scan every byte, not only the sized functions
   -f, --function FUNC    scan only the function named FUNC
@@ -10,7 +10,7 @@ usage: x86lint [OPTION]... <ELF_FILE>
   -j, --jcc              a JCC-erratum audit
   -s, --thunks           a speculation-thunk audit
   -p, --properties       a build-property audit
-      --json             the findings as a JSON document on stdout
+      --json             the findings and verdicts as JSON on stdout
   -m, --assume EXT       the target has EXT: bmi1, bmi2, movbe, apx or v8
   -t, --tune TARGET      generic, sandybridge, skylake, icelake, zen or silvermont
   -a, --enable KIND      also report advisory, security or all finding classes

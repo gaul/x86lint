@@ -450,7 +450,7 @@ with `=` (`--function=main`).
 | `-j`, `--jcc` | a JCC-erratum audit |
 | `-s`, `--thunks` | a speculation-thunk audit |
 | `-p`, `--properties` | a build-property audit |
-| `--json` | the findings as a JSON document on stdout |
+| `--json` | the findings and verdicts as JSON on stdout |
 | `-m EXT`, `--assume EXT` | the target has EXT: `bmi1`, `bmi2`, `movbe` or `apx`; `v8` asserts V8's register conventions |
 | `-t TARGET`, `--tune TARGET` | `generic`, `sandybridge`, `skylake`, `icelake`, `zen` or `silvermont` |
 | `-a KIND`, `--enable KIND` | also report the `advisory`, `security` or `all` finding classes |
@@ -710,10 +710,30 @@ memory; the totals close the document because the scan only knows them then.
 Section and symbol names are copied from the file verbatim, so a binary whose
 string tables are not UTF-8 yields strings that are not either. The exit
 status is unchanged, and a file the driver rejects leaves stdout empty rather
-than half a document. `--json` describes the peephole scan alone: `-v`, `-i`,
-`-r`, `-c`, `-n`, `-e`, `-j`, `-s` and `-p` are separate reports whose output
-would interleave with it, and the driver refuses the combination rather than
-choosing for the caller.
+than half a document.
+
+The verdict reports join the document as objects of their own -- `isa`
+(`-i`), `endbr` (`-e`), `jcc` (`-j`), `thunks` (`-s`) and `properties`
+(`-p`) -- carrying the counts their human reports print and each verdict as
+a key (`"partial"`, `"annotation-lost"`, `"routed"`, ...) rather than as the
+report's sentence, so a survey script matches a key that stays put while the
+prose is reworded. A run whose census or audit replaces the peephole scan
+has no `findings` array. `-v` and the `-r`, `-c` and `-n` tables are not
+described by the schema, and the driver refuses those combinations rather
+than choosing for the caller.
+
+```console
+$ ./x86lint --json -p /usr/lib64/libzstd.so.1
+{"file": "/usr/lib64/libzstd.so.1",
+  "properties": {"functions": 611, "table": "minidebuginfo", "stack_chk_fail_named": true, "stack_protector": {"count": 205, "verdict": "partial"}, "frame_pointers": {"count": 213, "verdict": "partial"}}
+}
+```
+
+Several files may be named. Each gets the report it would get alone, headed
+`==> FILE <==`, and a lint run closes with the findings of all of them by
+type -- the corpus question a distribution survey asks. Under `--json` the
+documents are the elements of one array, a file that could not be read
+leaving no element. The exit status is the worst any file earned.
 
 Pass `-e` (`--endbr`) to also verify the binary's CET
 indirect-branch-tracking landing pads, `-i` (`--isa`) to replace the lint

@@ -1237,6 +1237,54 @@ static const char *endbr_sym_name(const Elf64_Sym *dynsym, size_t ndynsym,
     return dynstr + dynsym[symi].st_name;
 }
 
+// The -e verdict for --json: which of the verdicts below, what it rests on,
+// and the targets found without a pad.
+struct endbr_miss {
+    uint64_t va;
+    char *name;         // a copy of the symbol's name, or NULL
+    const char *kind;
+};
+
+struct endbr_report {
+    const char *verdict;        // a key: see check_elf_endbr64
+    const char *shstk_line;     // the SHSTK line's key, or NULL for none
+    bool ibt, shstk;            // the property note's two bits
+    size_t checked, misses, fde_entries, fde_pads;
+    struct endbr_miss *miss;
+    size_t nmiss, cap;
+};
+
+static bool endbr_report_miss(struct endbr_report *rep, uint64_t va,
+                              const char *name, const char *kind)
+{
+    if (rep->nmiss == rep->cap) {
+        size_t cap = rep->cap == 0 ? 16 : rep->cap * 2;
+        struct endbr_miss *g = realloc(rep->miss, cap * sizeof(*g));
+        if (g == NULL) {
+            return false;
+        }
+        rep->miss = g;
+        rep->cap = cap;
+    }
+    char *copy = NULL;
+    if (name != NULL && (copy = strdup(name)) == NULL) {
+        return false;
+    }
+    rep->miss[rep->nmiss].va = va;
+    rep->miss[rep->nmiss].name = copy;
+    rep->miss[rep->nmiss].kind = kind;
+    rep->nmiss++;
+    return true;
+}
+
+static void endbr_report_free(struct endbr_report *rep)
+{
+    for (size_t k = 0; k < rep->nmiss; ++k) {
+        free(rep->miss[k].name);
+    }
+    free(rep->miss);
+}
+
 // Verify that every indirect branch target the ELF metadata evidences begins
 // with ENDBR64 (see check_endbr64_target), and reconcile the result with the
 // binary's IBT property note. Five verdicts: IBT declared and all targets
@@ -1253,7 +1301,8 @@ static const char *endbr_sym_name(const Elf64_Sym *dynsym, size_t ndynsym,
 static int check_elf_endbr64(FILE *f, const char *path,
                              const Elf64_Ehdr *ehdr, uint64_t shnum,
                              uint64_t file_size, const char *shstrtab,
-                             uint64_t shstrtab_size, bool verbose)
+                             uint64_t shstrtab_size, bool verbose,
+                             struct endbr_report *rep)
 {
     // A relocatable object's indirect targets are a compile-time question
     // (its address-taken evidence dissolves into the final link), and half
@@ -1264,7 +1313,11 @@ static int check_elf_endbr64(FILE *f, const char *path,
         return -1;
     }
     if (shnum == 0) {
-        printf("ENDBR64: no section headers; nothing to check\n");
+        if (rep != NULL) {
+            rep->verdict = "no-targets";
+        } else {
+            printf("ENDBR64: no section headers; nothing to check\n");
+        }
         return 0;
     }
 
@@ -1625,7 +1678,16 @@ static int check_elf_endbr64(FILE *f, const char *path,
             continue;
         }
         ++misses;
-        if (ibt || verbose) {
+        if (rep != NULL) {
+            const char *nm = endbr_sym_name(dynsym, ndynsym, dynstr,
+                dynstr_size, targets.v[t].sym, va);
+            if (!endbr_report_miss(rep, va, nm,
+                                   endbr_kind_name[targets.v[t].kind])) {
+                fprintf(stderr, "%s: failed to allocate the ENDBR64 report\n",
+                    path);
+                goto out;
+            }
+        } else if (ibt || verbose) {
             const char *nm = endbr_sym_name(dynsym, ndynsym, dynstr,
                 dynstr_size, targets.v[t].sym, va);
             printf("indirect branch target missing ENDBR64: 0x%lx%s%s%s (%s)\n",
@@ -1640,21 +1702,37 @@ static int check_elf_endbr64(FILE *f, const char *path,
     bool crt_pads_only = misses > 0 && misses < checked && own_pads == 0 &&
         nfde != 0 && fde_pads * 20 < nfde;
 
+    // With a report to fill, the verdict goes there instead of to stdout.
+#define EPRINT(...) do { if (rep == NULL) printf(__VA_ARGS__); } while (0)
+#define ENDBR_VERDICT(v) do { if (rep != NULL) rep->verdict = (v); } while (0)
+#define SHSTK_LINE(v) do { if (rep != NULL) rep->shstk_line = (v); } while (0)
+    if (rep != NULL) {
+        rep->ibt = ibt;
+        rep->shstk = shstk;
+        rep->checked = checked;
+        rep->misses = misses;
+        rep->fde_entries = nfde;
+        rep->fde_pads = fde_pads;
+    }
     if (checked == 0) {
-        printf("ENDBR64: no indirect branch targets evidenced; "
+        ENDBR_VERDICT("no-targets");
+        EPRINT("ENDBR64: no indirect branch targets evidenced; "
             "nothing to check\n");
         rc = 0;
     } else if (ibt) {
         if (misses == 0) {
-            printf("ENDBR64: IBT property note present; all %zu indirect "
+            ENDBR_VERDICT("ibt-complete");
+            EPRINT("ENDBR64: IBT property note present; all %zu indirect "
                 "branch targets land on ENDBR64\n", checked);
         } else {
-            printf("ENDBR64: IBT property note present; %zu of %zu indirect "
+            ENDBR_VERDICT("ibt-missing");
+            EPRINT("ENDBR64: IBT property note present; %zu of %zu indirect "
                 "branch targets missing ENDBR64 (#CP fault when IBT is "
                 "enforced)\n", misses, checked);
         }
         rc = (int) misses;
     } else if (crt_pads_only) {
+        ENDBR_VERDICT("crt-pads-only");
         // Every pad sits on a startup entry, some target is bare, and
         // fewer than 5% of the function entries begin with ENDBR64: the C
         // runtime's prebuilt objects brought their pads to a binary whose
@@ -1669,23 +1747,25 @@ static int check_elf_endbr64(FILE *f, const char *path,
         // built with -fcf-protection. Without .eh_frame the verdict stays
         // annotation-lost. No finding: the binary never claimed IBT and
         // its code is consistent with that.
-        printf("ENDBR64: no IBT in the property note; only startup "
+        EPRINT("ENDBR64: no IBT in the property note; only startup "
             "entries carry ENDBR64 (%zu of %zu indirect branch targets, "
             "%zu of %zu .eh_frame function entries): the C runtime's pads "
             "in a binary not built with IBT\n", checked - misses,
             checked, fde_pads, nfde);
         rc = 0;
     } else if (misses < checked) {
-        printf("ENDBR64: no IBT in the property note, but %zu of %zu "
+        ENDBR_VERDICT("annotation-lost");
+        EPRINT("ENDBR64: no IBT in the property note, but %zu of %zu "
             "indirect branch targets begin with ENDBR64 (IBT annotation "
             "lost at link?)\n", checked - misses, checked);
         if (misses > 0 && !verbose) {
-            printf("  (pass -v to list the %zu targets without one)\n",
+            EPRINT("  (pass -v to list the %zu targets without one)\n",
                 misses);
         }
         rc = (int) misses + 1;
     } else {
-        printf("ENDBR64: no IBT in the property note and no ENDBR64 "
+        ENDBR_VERDICT("not-ibt");
+        EPRINT("ENDBR64: no IBT in the property note and no ENDBR64 "
             "landing pads; not an IBT binary\n");
         rc = 0;
     }
@@ -1708,16 +1788,23 @@ static int check_elf_endbr64(FILE *f, const char *path,
     // the annotation-lost verdict the pads evidence branch protection only,
     // so the SHSTK line states the bit's absence without claiming a loss.
     if (ibt && shstk) {
-        printf("SHSTK: shadow stack declared alongside IBT\n");
+        SHSTK_LINE("with-ibt");
+        EPRINT("SHSTK: shadow stack declared alongside IBT\n");
     } else if (ibt) {
-        printf("SHSTK: no shadow stack in the property note despite IBT "
+        SHSTK_LINE("missing-despite-ibt");
+        EPRINT("SHSTK: no shadow stack in the property note despite IBT "
             "(branch-only -fcf-protection?)\n");
     } else if (shstk) {
-        printf("SHSTK: shadow stack declared without IBT (SHSTK-only asm "
+        SHSTK_LINE("without-ibt");
+        EPRINT("SHSTK: shadow stack declared without IBT (SHSTK-only asm "
             "in the link, or return-only -fcf-protection?)\n");
     } else if (checked != 0 && misses < checked && !crt_pads_only) {
-        printf("SHSTK: no shadow stack in the property note\n");
+        SHSTK_LINE("absent");
+        EPRINT("SHSTK: no shadow stack in the property note\n");
     }
+#undef EPRINT
+#undef ENDBR_VERDICT
+#undef SHSTK_LINE
 
 out:
     if (exec_bufs != NULL) {
@@ -2536,10 +2623,10 @@ static void print_isa_mask(uint32_t mask)
 // nothing has to be buffered to report them. The totals therefore land after
 // the findings, being unknown until the scan ends.
 //
-// The document covers the peephole scan only. -i and -e are separate reports
-// with separate shapes, and interleaving either with this one would produce
-// neither valid JSON nor a coherent schema, so the driver rejects the
-// combination rather than choosing for the caller.
+// The verdict reports (-i, -e, -j, -s, -p) close the document as objects of
+// their own, after the totals; see json_isa and its neighbours. -v and the
+// -r, -c and -n tables have no shape here, and the driver rejects those
+// combinations rather than choosing for the caller.
 struct json_ctx {
     const char *section;                // section being scanned; "" if unnamed
     const x86lint_func_range *funcs;    // sorted and disjoint; NULL when the
@@ -2747,7 +2834,7 @@ static const struct option_spec options[] = {
     {OPT_PROPERTIES, "-p", "--properties", NULL,
      "a build-property audit"},
     {OPT_JSON, NULL, "--json", NULL,
-     "the findings as a JSON document on stdout"},
+     "the findings and verdicts as JSON on stdout"},
     // "assume" rather than "extension" because not every value is one: v8
     // asserts V8's register conventions (see X86LINT_EXT_V8).
     {OPT_ASSUME, "-m", "--assume", "EXT",
@@ -2762,7 +2849,7 @@ static const struct option_spec options[] = {
 
 static void usage(FILE *to, const char *argv0)
 {
-    fprintf(to, "usage: %s [OPTION]... <ELF_FILE>\n", argv0);
+    fprintf(to, "usage: %s [OPTION]... <ELF_FILE>...\n", argv0);
     for (size_t k = 0; k < sizeof options / sizeof options[0]; ++k) {
         const struct option_spec *o = &options[k];
         char name[32];
@@ -2807,175 +2894,225 @@ static const struct option_spec *option_match(const char *arg,
     return NULL;
 }
 
-int main(int argc, char **argv)
-{
-    // Exit status follows the grep convention so a gating CI can tell a
-    // dirty scan from a broken run: 0 = clean scan, 1 = opportunities
-    // found, 2 = tool failure (usage, I/O, malformed ELF, allocation).
-    // The -i, -r, -c and -n censuses are informational and never contribute
-    // findings.
-    bool verbose = false;
-    bool scan_all = false;
-    bool endbr = false;
-    bool isa_census = false;
-    bool reg_census = false;
-    bool const_census = false;
-    bool inline_census = false;
-    bool jcc_audit = false;
-    bool thunk_audit = false;
-    bool prop_audit = false;
-    bool json = false;
-    uint32_t extensions = 0;
-    enum x86lint_target target = X86LINT_TARGET_GENERIC;
-    uint32_t classes = X86LINT_CLASS_REWRITE;
-    const char *path = NULL;
-    const char *fname = NULL;
-    for (int i = 1; i < argc; ++i) {
-        const char *value;
-        const struct option_spec *o = option_match(argv[i], &value);
-        if (o == NULL) {
-            if (path == NULL && argv[i][0] != '-') {
-                path = argv[i];
-                continue;
-            }
-            fprintf(stderr, "%s: unexpected argument '%s'\n", argv[0],
-                argv[i]);
-            usage(stderr, argv[0]);
-            return 2;
-        }
-        if (o->arg == NULL && value != NULL) {
-            fprintf(stderr, "%s: %s takes no value\n", argv[0], o->lng);
-            return 2;
-        }
-        if (o->arg != NULL && value == NULL) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "%s: %s needs a value\n", argv[0], o->lng);
-                usage(stderr, argv[0]);
-                return 2;
-            }
-            value = argv[++i];
-        }
-        switch (o->id) {
-        case OPT_VERBOSE:
-            verbose = true;
-            break;
-        case OPT_ALL_BYTES:
-            scan_all = true;
-            break;
-        case OPT_FUNCTION:
-            fname = value;
-            break;
-        case OPT_ENDBR:
-            endbr = true;
-            break;
-        case OPT_ISA:
-            isa_census = true;
-            break;
-        case OPT_REGISTERS:
-            reg_census = true;
-            break;
-        case OPT_CONSTANTS:
-            const_census = true;
-            break;
-        case OPT_INLINING:
-            inline_census = true;
-            break;
-        case OPT_JCC:
-            jcc_audit = true;
-            break;
-        case OPT_THUNKS:
-            thunk_audit = true;
-            break;
-        case OPT_PROPERTIES:
-            prop_audit = true;
-            break;
-        case OPT_JSON:
-            json = true;
-            break;
-        case OPT_ASSUME:
-            if (strcmp(value, "bmi1") == 0) {
-                extensions |= X86LINT_EXT_BMI1;
-            } else if (strcmp(value, "bmi2") == 0) {
-                extensions |= X86LINT_EXT_BMI2;
-            } else if (strcmp(value, "movbe") == 0) {
-                extensions |= X86LINT_EXT_MOVBE;
-            } else if (strcmp(value, "apx") == 0) {
-                extensions |= X86LINT_EXT_APX;
-            } else if (strcmp(value, "v8") == 0) {
-                // Not an ISA extension: asserts that R14 holds V8's
-                // 4 GB-aligned pointer-compression cage base (see
-                // X86LINT_EXT_V8).
-                extensions |= X86LINT_EXT_V8;
-            } else {
-                fprintf(stderr, "%s: unknown --assume extension '%s' "
-                    "(known: bmi1, bmi2, movbe, apx, v8)\n", argv[0], value);
-                return 2;
-            }
-            break;
-        case OPT_TUNE:
-            // The microarchitecture being tuned for. A different axis from
-            // --assume: that says an encoding exists on the target, this
-            // says a rewrite is worth making there. The default assumes
-            // every documented penalty applies, so it reports only what
-            // pays on every core.
-            if (!x86lint_target_parse(value, &target)) {
-                fprintf(stderr, "%s: unknown --tune target '%s' (known: "
-                    "generic, sandybridge, skylake, icelake, zen, "
-                    "silvermont)\n", argv[0], value);
-                return 2;
-            }
-            break;
-        case OPT_ENABLE: {
-            // Additional kinds of finding. The default scan reports only
-            // verified rewrites, which is what makes a non-zero exit mean
-            // "there is something here to fix"; advice the tool cannot
-            // check and review items that are not rewrites at all are
-            // opt-in. Once enabled they count like any other finding.
-            uint32_t klass;
-            if (!x86lint_class_parse(value, &klass)) {
-                fprintf(stderr, "%s: unknown --enable class '%s' (known: "
-                    "advisory, security, all)\n", argv[0], value);
-                return 2;
-            }
-            classes |= klass;
-            break;
-        }
-        case OPT_HELP:
-            usage(stdout, argv[0]);
-            return 0;
-        }
-    }
-    if (path == NULL) {
-        usage(stderr, argv[0]);
-        return 2;
-    }
-    // --all-bytes widens the scan to every byte and --function narrows it to
-    // one function; combining them has no coherent meaning.
-    if (fname != NULL && scan_all) {
-        fprintf(stderr, "%s: --all-bytes and --function are mutually "
-            "exclusive\n", argv[0]);
-        return 2;
-    }
-    // The ISA (-i), register (-r), constant (-c) and inlining (-n) censuses
-    // describe the same sweep of every executable byte, so from here on one
-    // flag drives that sweep and the four only decide which tallies it
-    // feeds and which reports print.
-    const bool census = isa_census || reg_census || const_census ||
-        inline_census;
-    // --json reports the peephole scan and nothing else: -v would interleave
-    // prose with the document, and -i, -r, -c, -n, -e, -j, -s and -p are
-    // separate reports whose shapes this schema does not describe. Refused
-    // rather than resolved, since either choice would surprise half the
-    // callers.
-    if (json && (verbose || census || endbr || jcc_audit || thunk_audit ||
-                 prop_audit)) {
-        fprintf(stderr,
-            "%s: --json cannot be combined with --verbose, --endbr, a census "
-            "(--isa, --registers, --constants, --inlining) or an audit "
-            "(--jcc, --thunks, --properties)\n", argv[0]);
-        return 2;
-    }
+// ==== --json for the verdict reports ===================================
+//
+// Each report the run asked for becomes one object in the file's document,
+// keyed "isa", "endbr", "jcc", "properties" and "thunks", holding the counts
+// and verdict its human report prints. Verdicts are lower-case keys rather
+// than the report's sentences, so a consumer matches a key that stays put
+// where the prose may be reworded.
 
+// What print_code_evidence reports, gathered for json_isa.
+struct code_evidence {
+    size_t ranges, funcs, fdes, gofuncs;
+    uint64_t covered, exec_bytes;
+};
+
+static void json_isa_mask(const char *sep, const char *key, bool have,
+                          uint32_t mask)
+{
+    static const char *const names[] = {
+        "x86-64-baseline", "x86-64-v2", "x86-64-v3", "x86-64-v4",
+    };
+    printf("%s\"%s\": ", sep, key);
+    if (!have) {
+        printf("null");
+        return;
+    }
+    printf("[");
+    bool first = true;
+    for (int b = 0; b < 4; ++b) {
+        if (mask & (1u << b)) {
+            printf("%s\"%s\"", first ? "" : ", ", names[b]);
+            first = false;
+        }
+    }
+    if ((mask & ~0xfu) != 0) {
+        printf("%s\"0x%x\"", first ? "" : ", ", (unsigned) (mask & ~0xfu));
+    }
+    printf("]");
+}
+
+static void json_isa(const x86lint_census *c, const struct code_evidence *ev,
+                     bool have_needed, uint32_t needed, bool have_used,
+                     uint32_t used, long ifuncs)
+{
+    static const char *const level[] = {"other", "v1", "v2", "v3", "v4"};
+    printf(",\n  \"isa\": {\"instructions\": %zu, \"skipped\": %zu, "
+        "\"levels\": {", x86lint_census_instructions(c),
+        x86lint_census_skipped(c));
+    for (int l = 1; l <= 4; ++l) {
+        printf("\"%s\": %zu, ", level[l], x86lint_census_level_count(c, l));
+    }
+    printf("\"%s\": %zu}, \"unevidenced\": {", level[0],
+        x86lint_census_level_count(c, 0));
+    for (int l = 1; l <= 4; ++l) {
+        printf("\"%s\": %zu, ", level[l],
+            x86lint_census_level_unevidenced(c, l));
+    }
+    printf("\"%s\": %zu}, \"highest_level\": \"%s\", "
+        "\"x87\": {\"control\": %zu, \"eighty_bit\": %zu, \"other\": %zu}",
+        level[0], x86lint_census_level_unevidenced(c, 0),
+        x86lint_census_highest_level(c) == 1 ? "x86-64"
+            : x86lint_census_highest_level(c) == 2 ? "x86-64-v2"
+            : x86lint_census_highest_level(c) == 3 ? "x86-64-v3" : "x86-64-v4",
+        x86lint_census_x87_count(c, X86LINT_X87_CONTROL),
+        x86lint_census_x87_count(c, X86LINT_X87_EIGHTY_BIT),
+        x86lint_census_x87_count(c, X86LINT_X87_OTHER));
+    printf(", \"code_evidence\": {\"function_symbols\": %zu, "
+        "\"fdes\": %zu, \"go_functions\": %zu, \"covered_bytes\": %lu, "
+        "\"executable_bytes\": %lu}", ev->funcs, ev->fdes, ev->gofuncs,
+        (unsigned long) ev->covered, (unsigned long) ev->exec_bytes);
+    printf(", \"isa_note\": {");
+    json_isa_mask("", "needed", have_needed, needed);
+    json_isa_mask(", ", "used", have_used, used);
+    printf("}, \"ifunc_resolvers\": %ld}", ifuncs);
+}
+
+static void json_endbr(const struct endbr_report *r)
+{
+    printf(",\n  \"endbr\": {\"verdict\": \"%s\", \"ibt_note\": %s, "
+        "\"shstk_note\": %s, \"targets\": %zu, \"missing\": %zu, "
+        "\"fde_entries\": %zu, \"fde_pads\": %zu, \"shstk\": ",
+        r->verdict != NULL ? r->verdict : "no-targets",
+        r->ibt ? "true" : "false", r->shstk ? "true" : "false",
+        r->checked, r->misses, r->fde_entries, r->fde_pads);
+    if (r->shstk_line != NULL) {
+        printf("\"%s\"", r->shstk_line);
+    } else {
+        printf("null");
+    }
+    printf(", \"targets_missing\": [");
+    for (size_t k = 0; k < r->nmiss; ++k) {
+        printf("%s{\"vaddr\": %lu, \"name\": ", k == 0 ? "" : ", ",
+            (unsigned long) r->miss[k].va);
+        if (r->miss[k].name != NULL) {
+            json_string(r->miss[k].name);
+        } else {
+            printf("null");
+        }
+        printf(", \"kind\": ");
+        json_string(r->miss[k].kind);
+        printf("}");
+    }
+    printf("]}");
+}
+
+static void json_jcc(const x86lint_jcc *j, enum x86lint_target target,
+                     uint64_t unplaced)
+{
+    static const char *const verdict[] = {
+        "unknown", "mitigated", "partial", "absent",
+    };
+    static const char *const kind[] = {
+        "cond", "uncond", "call", "ret", "fused",
+    };
+    enum x86lint_jcc_verdict v = x86lint_jcc_verdict(j);
+    printf(",\n  \"jcc\": {\"verdict\": \"%s\", \"findings\": %d, "
+        "\"instructions\": %zu, \"skipped\": %zu, \"expected_centi\": %lu, "
+        "\"unplaced_sections\": %lu, \"kinds\": {",
+        (unsigned) v < 4 ? verdict[v] : "unknown",
+        x86lint_jcc_findings(j, target), x86lint_jcc_instructions(j),
+        x86lint_jcc_skipped(j), (unsigned long) x86lint_jcc_expected_centi(j),
+        (unsigned long) unplaced);
+    for (int k = 0; k < X86LINT_JCC_KINDS; ++k) {
+        printf("%s\"%s\": {\"count\": %zu, \"touching\": %zu}",
+            k == 0 ? "" : ", ", kind[k],
+            x86lint_jcc_count(j, (enum x86lint_jcc_kind) k),
+            x86lint_jcc_touching(j, (enum x86lint_jcc_kind) k));
+    }
+    printf("}}");
+}
+
+static const char *build_verdict_key(enum x86lint_build_verdict v)
+{
+    switch (v) {
+    case X86LINT_BUILD_ABSENT:
+        return "absent";
+    case X86LINT_BUILD_PARTIAL:
+        return "partial";
+    case X86LINT_BUILD_ALL:
+        return "all";
+    case X86LINT_BUILD_ELSEWHERE:
+        return "elsewhere";
+    case X86LINT_BUILD_UNKNOWN:
+        break;
+    }
+    return "unknown";
+}
+
+static void json_properties(const x86lint_build *b, bool chk_fail_named,
+                            const char *table)
+{
+    static const struct {
+        enum x86lint_build_prop prop;
+        const char *key;
+    } props[] = {
+        {X86LINT_BUILD_CANARY, "stack_protector"},
+        {X86LINT_BUILD_FRAME_PTR, "frame_pointers"},
+    };
+    printf(",\n  \"properties\": {\"functions\": %zu, \"table\": \"%s\", "
+        "\"stack_chk_fail_named\": %s", x86lint_build_functions(b), table,
+        chk_fail_named ? "true" : "false");
+    for (size_t k = 0; k < sizeof props / sizeof props[0]; ++k) {
+        printf(", \"%s\": {\"count\": %zu, \"verdict\": \"%s\"}",
+            props[k].key, x86lint_build_count(b, props[k].prop),
+            build_verdict_key(x86lint_build_verdict(b, props[k].prop)));
+    }
+    printf("}");
+}
+
+static void json_thunks(const x86lint_thunk *t)
+{
+    static const char *const verdict[] = {"none", "routed", "partial", "bare"};
+    enum x86lint_thunk_verdict r = x86lint_thunk_verdict(t,
+        X86LINT_THUNK_RETURNS);
+    enum x86lint_thunk_verdict i = x86lint_thunk_verdict(t,
+        X86LINT_THUNK_INDIRECT);
+    printf(",\n  \"thunks\": {\"instructions\": %zu, \"findings\": %d, "
+        "\"returns\": {\"verdict\": \"%s\", \"bare\": %zu, "
+        "\"routed\": %zu}, \"indirect\": {\"verdict\": \"%s\", "
+        "\"bare\": %zu, \"routed\": %zu, \"paravirt\": %zu}}",
+        x86lint_thunk_instructions(t), x86lint_thunk_findings(t),
+        verdict[r], x86lint_thunk_count(t, X86LINT_THUNK_RET_BARE),
+        x86lint_thunk_count(t, X86LINT_THUNK_RET_ROUTED), verdict[i],
+        x86lint_thunk_count(t, X86LINT_THUNK_INDIRECT_BARE),
+        x86lint_thunk_count(t, X86LINT_THUNK_INDIRECT_ROUTED),
+        x86lint_thunk_count(t, X86LINT_THUNK_INDIRECT_PARAVIRT));
+}
+
+// The options, set once by main and read by lint_file for every file named.
+static bool verbose = false;
+static bool scan_all = false;
+static bool endbr = false;
+static bool isa_census = false;
+static bool reg_census = false;
+static bool const_census = false;
+static bool inline_census = false;
+static bool jcc_audit = false;
+static bool thunk_audit = false;
+static bool prop_audit = false;
+static bool json = false;
+static uint32_t extensions = 0;
+static enum x86lint_target target = X86LINT_TARGET_GENERIC;
+static uint32_t classes = X86LINT_CLASS_REWRITE;
+static const char *fname = NULL;
+// The ISA (-i), register (-r), constant (-c) and inlining (-n) censuses
+// describe the same sweep of every executable byte, so one flag drives that
+// sweep and the four only decide which tallies it feeds and which reports
+// print.
+static bool census = false;
+// Across files: the findings by type, their count, and how many JSON
+// documents have been opened, so the next is preceded by a comma.
+static x86lint_summary *total_summary = NULL;
+static size_t total_opportunities = 0;
+static size_t json_docs = 0;
+static bool many_files = false;     // several paths: --json prints an array
+
+// Lint one file under the options above. Returns the grep-convention exit
+// status for that file alone: 0 clean, 1 findings, 2 a tool failure.
+static int lint_file(const char *path)
+{
     FILE *f = fopen(path, "rb");
     if (f == NULL) {
         perror(path);
@@ -3016,6 +3153,14 @@ int main(int argc, char **argv)
     struct func_sym *prop_funcs = NULL;    // -p's table: funcs, or the FDEs
     size_t nprop_funcs = 0;
     bool prop_fdes = false;             // prop_funcs is its own, from FDEs
+    bool prop_chk_fail = false;         // -p: __stack_chk_fail is named
+    struct endbr_report erep;           // -e's verdict, for --json
+    memset(&erep, 0, sizeof(erep));
+    bool isa_have_needed = false;       // -i: the GNU property ISA words
+    bool isa_have_used = false;
+    uint32_t isa_needed = 0;
+    uint32_t isa_used = 0;
+    long ifuncs = 0;
     struct guard_syms guard = {0, {0}, 0};   // -p: the kernel's guard symbols
     char **strtabs = NULL;      // the loaded symbol string tables, which
     size_t nstrtabs = 0;        // func_sym names point into
@@ -3708,10 +3853,18 @@ int main(int argc, char **argv)
         .nfuncs = nattr,
         .any = false,
     };
+    // The peephole scan runs unless a census or an audit replaces it.
+    const bool lint_scan = !census && !jcc_audit && !thunk_audit &&
+        !prop_audit;
     if (json) {
+        if (json_docs++ != 0) {
+            printf(",\n");
+        }
         printf("{\"file\": ");
         json_string(path);
-        printf(",\n  \"findings\": [");
+        if (lint_scan) {
+            printf(",\n  \"findings\": [");
+        }
     }
 
     int errors = 0;
@@ -4087,9 +4240,11 @@ int main(int argc, char **argv)
         }
     }
     if (isa_census) {
-        x86lint_census_print(census_data, verbose);
-        print_code_evidence(evidence.n, evidence_funcs, evidence_fdes,
-            evidence_gofuncs, evidence_covered, exec_bytes);
+        if (!json) {
+            x86lint_census_print(census_data, verbose);
+            print_code_evidence(evidence.n, evidence_funcs, evidence_fdes,
+                evidence_gofuncs, evidence_covered, exec_bytes);
+        }
 
         // The toolchain's own ISA accounting, when it recorded one:
         // ISA_1_NEEDED is the authoritative baseline requirement (the loader
@@ -4097,44 +4252,36 @@ int main(int argc, char **argv)
         // of what the objects were allowed to emit anywhere -- the same
         // quantity the census measures from the bytes.
         if (shnum != 0) {
-            Elf64_Shdr *sh = malloc(shnum * sizeof(*sh));
-            if (sh == NULL ||
-                !read_at(f, (long) ehdr.e_shoff, sh, shnum * sizeof(*sh))) {
-                fprintf(stderr, "%s: failed to read section headers\n", path);
-                free(sh);
-                goto out;
+            isa_have_needed = elf_property_word(f, shdrs, shnum, file_size,
+                GNU_PROPERTY_X86_ISA_1_NEEDED, &isa_needed);
+            isa_have_used = elf_property_word(f, shdrs, shnum, file_size,
+                GNU_PROPERTY_X86_ISA_1_USED, &isa_used);
+        }
+        if (json) {
+            // printed with the other reports below
+        } else if (isa_have_needed || isa_have_used) {
+            printf("  GNU property ISA note:");
+            if (isa_have_needed) {
+                printf(" needed = ");
+                print_isa_mask(isa_needed);
             }
-            uint32_t needed = 0;
-            uint32_t used = 0;
-            bool have_needed = elf_property_word(f, sh, shnum, file_size,
-                GNU_PROPERTY_X86_ISA_1_NEEDED, &needed);
-            bool have_used = elf_property_word(f, sh, shnum, file_size,
-                GNU_PROPERTY_X86_ISA_1_USED, &used);
-            free(sh);
-            if (have_needed || have_used) {
-                printf("  GNU property ISA note:");
-                if (have_needed) {
-                    printf(" needed = ");
-                    print_isa_mask(needed);
-                }
-                if (have_used) {
-                    printf("%s used = ", have_needed ? "," : "");
-                    print_isa_mask(used);
-                }
-                printf("\n");
-            } else {
-                printf("  GNU property ISA note: none\n");
+            if (isa_have_used) {
+                printf("%s used = ", isa_have_needed ? "," : "");
+                print_isa_mask(isa_used);
             }
+            printf("\n");
         } else {
             printf("  GNU property ISA note: none\n");
         }
 
-        long ifuncs = count_ifuncs(f, path, &ehdr, shnum, file_size);
+        ifuncs = count_ifuncs(f, path, &ehdr, shnum, file_size);
         if (ifuncs < 0) {
             goto out;
         }
-        printf("  IFUNC resolvers defined: %ld%s\n", ifuncs,
-            ifuncs > 0 ? " (runtime CPU dispatch present)" : "");
+        if (!json) {
+            printf("  IFUNC resolvers defined: %ld%s\n", ifuncs,
+                ifuncs > 0 ? " (runtime CPU dispatch present)" : "");
+        }
     } else if (!census && !json && !jcc_audit && !thunk_audit &&
                !prop_audit) {
         x86lint_summary_print(summary);
@@ -4147,7 +4294,7 @@ int main(int argc, char **argv)
     int endbr_errors = 0;
     if (endbr) {
         endbr_errors = check_elf_endbr64(f, path, &ehdr, shnum, file_size,
-            shstrtab, shstrtab_size, verbose);
+            shstrtab, shstrtab_size, verbose, json ? &erep : NULL);
         if (endbr_errors < 0) {
             goto out;
         }
@@ -4157,7 +4304,9 @@ int main(int argc, char **argv)
     // binary was built, which is a different kind of claim from a finding
     // about an instruction.
     int jcc_errors = 0;
-    if (jcc_audit) {
+    if (jcc_audit && json) {
+        jcc_errors = x86lint_jcc_findings(jcc_data, target);
+    } else if (jcc_audit) {
         jcc_errors = x86lint_jcc_print(jcc_data, target, verbose);
         if (jcc_unplaced != 0) {
             printf("  %lu executable section%s skipped: relocatable and "
@@ -4182,8 +4331,11 @@ int main(int argc, char **argv)
                 strcmp(funcs[s].name, "__stack_chk_fail") == 0;
         }
         x86lint_build_set_evidence(prop_data, named.stack_chk_fail);
-        x86lint_build_print(prop_data, verbose);
-        if (x86lint_build_functions(prop_data) != 0) {
+        prop_chk_fail = named.stack_chk_fail;
+        if (!json) {
+            x86lint_build_print(prop_data, verbose);
+        }
+        if (!json && x86lint_build_functions(prop_data) != 0) {
             printf("  measured over %s%s\n", have_symtab
                 ? "the function symbols in " : "", have_symtab ? symtab_name
                 : prop_fdes
@@ -4202,7 +4354,8 @@ int main(int argc, char **argv)
         find_named_symbols(f, &ehdr, shnum, file_size, &named);
         x86lint_thunk_set_evidence(thunk_data, thunk_ret_relocs,
             thunk_ind_relocs, named.return_thunk, named.indirect_thunk);
-        thunk_errors = x86lint_thunk_print(thunk_data, verbose);
+        thunk_errors = json ? x86lint_thunk_findings(thunk_data)
+                            : x86lint_thunk_print(thunk_data, verbose);
     }
 
     uint64_t fbytes = 0;
@@ -4217,20 +4370,48 @@ int main(int argc, char **argv)
         // human report prints here, so that a restricted scan -- or one that
         // resynchronized past undecodable bytes -- is not read as a clean
         // sweep of the whole file.
-        printf("\n  ],\n");
-        if (fname != NULL) {
-            printf("  \"restriction\": {\"function\": ");
-            json_string(fname);
-            printf(", \"sites\": %zu, \"bytes\": %lu},\n",
-                nfuncs, (unsigned long) fbytes);
-        } else if (funcs != NULL) {
-            printf("  \"restriction\": {\"symbols\": %zu},\n", nfuncs);
+        if (lint_scan) {
+            printf("\n  ],\n");
+            if (fname != NULL) {
+                printf("  \"restriction\": {\"function\": ");
+                json_string(fname);
+                printf(", \"sites\": %zu, \"bytes\": %lu},\n",
+                    nfuncs, (unsigned long) fbytes);
+            } else if (funcs != NULL) {
+                printf("  \"restriction\": {\"symbols\": %zu},\n", nfuncs);
+            }
+            printf("  \"instructions\": %zu,\n"
+                   "  \"skipped\": %zu,\n"
+                   "  \"opportunities\": %d",
+                x86lint_summary_instructions(summary),
+                x86lint_summary_skipped(summary), errors);
         }
-        printf("  \"instructions\": %zu,\n"
-               "  \"skipped\": %zu,\n"
-               "  \"opportunities\": %d\n}\n",
-            x86lint_summary_instructions(summary),
-            x86lint_summary_skipped(summary), errors);
+        // Each report the run asked for, as an object of its own: the same
+        // counts and verdict the human report prints, under stable keys.
+        if (isa_census) {
+            struct code_evidence ev = {evidence.n, evidence_funcs,
+                evidence_fdes, evidence_gofuncs, evidence_covered, exec_bytes};
+            json_isa(census_data, &ev, isa_have_needed, isa_needed,
+                isa_have_used, isa_used, ifuncs);
+        }
+        if (endbr) {
+            json_endbr(&erep);
+        }
+        if (jcc_audit) {
+            json_jcc(jcc_data, target, jcc_unplaced);
+        }
+        if (prop_audit) {
+            json_properties(prop_data, prop_chk_fail,
+                !have_symtab ? (prop_fdes ? "eh_frame" : "dynsym")
+                : symtab_mini ? "minidebuginfo" : "symtab");
+        }
+        if (thunk_audit) {
+            json_thunks(thunk_data);
+        }
+        printf("\n}");
+        if (!many_files) {
+            printf("\n");
+        }
     } else if (!jcc_audit && !thunk_audit && !prop_audit) {
         // Nothing of this belongs under -j or -s: the audit is that run's
         // whole report and it covered every executable byte, so both a
@@ -4260,8 +4441,13 @@ int main(int argc, char **argv)
     }
     rc = errors != 0 || endbr_errors != 0 || jcc_errors != 0 ||
         thunk_errors != 0;
+    if (total_summary != NULL) {
+        x86lint_summary_merge(total_summary, summary);
+        total_opportunities += (size_t) errors;
+    }
 
 out:
+    endbr_report_free(&erep);
     if (prop_fdes) {
         free(prop_funcs);
     }
@@ -4294,4 +4480,208 @@ out:
     free(buf);
     fclose(f);
     return rc;
+}
+
+int main(int argc, char **argv)
+{
+    // Exit status follows the grep convention so a gating CI can tell a
+    // dirty scan from a broken run: 0 = clean scan, 1 = opportunities
+    // found, 2 = tool failure (usage, I/O, malformed ELF, allocation).
+    // The -i, -r, -c and -n censuses are informational and never contribute
+    // findings.
+    const char **paths = NULL;
+    size_t npaths = 0;
+    for (int i = 1; i < argc; ++i) {
+        const char *value;
+        const struct option_spec *o = option_match(argv[i], &value);
+        if (o == NULL) {
+            if (argv[i][0] != '-') {
+                const char **g = realloc(paths, (npaths + 1) * sizeof(*paths));
+                if (g == NULL) {
+                    fprintf(stderr, "%s: out of memory\n", argv[0]);
+                    return 2;
+                }
+                paths = g;
+                paths[npaths++] = argv[i];
+                continue;
+            }
+            fprintf(stderr, "%s: unexpected argument '%s'\n", argv[0],
+                argv[i]);
+            usage(stderr, argv[0]);
+            return 2;
+        }
+        if (o->arg == NULL && value != NULL) {
+            fprintf(stderr, "%s: %s takes no value\n", argv[0], o->lng);
+            return 2;
+        }
+        if (o->arg != NULL && value == NULL) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "%s: %s needs a value\n", argv[0], o->lng);
+                usage(stderr, argv[0]);
+                return 2;
+            }
+            value = argv[++i];
+        }
+        switch (o->id) {
+        case OPT_VERBOSE:
+            verbose = true;
+            break;
+        case OPT_ALL_BYTES:
+            scan_all = true;
+            break;
+        case OPT_FUNCTION:
+            fname = value;
+            break;
+        case OPT_ENDBR:
+            endbr = true;
+            break;
+        case OPT_ISA:
+            isa_census = true;
+            break;
+        case OPT_REGISTERS:
+            reg_census = true;
+            break;
+        case OPT_CONSTANTS:
+            const_census = true;
+            break;
+        case OPT_INLINING:
+            inline_census = true;
+            break;
+        case OPT_JCC:
+            jcc_audit = true;
+            break;
+        case OPT_THUNKS:
+            thunk_audit = true;
+            break;
+        case OPT_PROPERTIES:
+            prop_audit = true;
+            break;
+        case OPT_JSON:
+            json = true;
+            break;
+        case OPT_ASSUME:
+            if (strcmp(value, "bmi1") == 0) {
+                extensions |= X86LINT_EXT_BMI1;
+            } else if (strcmp(value, "bmi2") == 0) {
+                extensions |= X86LINT_EXT_BMI2;
+            } else if (strcmp(value, "movbe") == 0) {
+                extensions |= X86LINT_EXT_MOVBE;
+            } else if (strcmp(value, "apx") == 0) {
+                extensions |= X86LINT_EXT_APX;
+            } else if (strcmp(value, "v8") == 0) {
+                // Not an ISA extension: asserts that R14 holds V8's
+                // 4 GB-aligned pointer-compression cage base (see
+                // X86LINT_EXT_V8).
+                extensions |= X86LINT_EXT_V8;
+            } else {
+                fprintf(stderr, "%s: unknown --assume extension '%s' "
+                    "(known: bmi1, bmi2, movbe, apx, v8)\n", argv[0], value);
+                return 2;
+            }
+            break;
+        case OPT_TUNE:
+            // The microarchitecture being tuned for. A different axis from
+            // --assume: that says an encoding exists on the target, this
+            // says a rewrite is worth making there. The default assumes
+            // every documented penalty applies, so it reports only what
+            // pays on every core.
+            if (!x86lint_target_parse(value, &target)) {
+                fprintf(stderr, "%s: unknown --tune target '%s' (known: "
+                    "generic, sandybridge, skylake, icelake, zen, "
+                    "silvermont)\n", argv[0], value);
+                return 2;
+            }
+            break;
+        case OPT_ENABLE: {
+            // Additional kinds of finding. The default scan reports only
+            // verified rewrites, which is what makes a non-zero exit mean
+            // "there is something here to fix"; advice the tool cannot
+            // check and review items that are not rewrites at all are
+            // opt-in. Once enabled they count like any other finding.
+            uint32_t klass;
+            if (!x86lint_class_parse(value, &klass)) {
+                fprintf(stderr, "%s: unknown --enable class '%s' (known: "
+                    "advisory, security, all)\n", argv[0], value);
+                return 2;
+            }
+            classes |= klass;
+            break;
+        }
+        case OPT_HELP:
+            usage(stdout, argv[0]);
+            return 0;
+        }
+    }
+    if (npaths == 0) {
+        usage(stderr, argv[0]);
+        return 2;
+    }
+    // --all-bytes widens the scan to every byte and --function narrows it to
+    // one function; combining them has no coherent meaning.
+    if (fname != NULL && scan_all) {
+        fprintf(stderr, "%s: --all-bytes and --function are mutually "
+            "exclusive\n", argv[0]);
+        return 2;
+    }
+    census = isa_census || reg_census || const_census || inline_census;
+    // --json describes the peephole scan and the verdict reports -- -i, -e,
+    // -j, -s and -p each add an object of their own -- but not -v, which
+    // would interleave prose with the document, nor the -r, -c and -n
+    // censuses, whose tables this schema does not describe. Refused rather
+    // than resolved, since either choice would surprise half the callers.
+    if (json && (verbose || reg_census || const_census || inline_census)) {
+        fprintf(stderr,
+            "%s: --json cannot be combined with --verbose or the register, "
+            "constant and inlining censuses (--registers, --constants, "
+            "--inlining)\n", argv[0]);
+        return 2;
+    }
+
+    // Several files are linted one after another, each with the report it
+    // would get alone. The human report heads each with its name and closes
+    // with the findings of all of them by type, which is the corpus question
+    // a survey asks; --json makes the documents the elements of one array.
+    // The exit status is the worst any file earned.
+    bool many = npaths > 1;
+    many_files = many;
+    if (many) {
+        total_summary = x86lint_summary_create();
+    }
+    if (json && many) {
+        printf("[\n");
+    }
+    int worst = 0;
+    size_t failed = 0;
+    for (size_t k = 0; k < npaths; ++k) {
+        if (many && !json) {
+            printf("%s==> %s <==\n", k == 0 ? "" : "\n", paths[k]);
+            fflush(stdout);
+        }
+        int rc = lint_file(paths[k]);
+        fflush(stdout);
+        if (rc == 2) {
+            ++failed;
+        }
+        if (rc > worst) {
+            worst = rc;
+        }
+    }
+    if (json && many) {
+        printf("\n]\n");
+    }
+    if (many && !json && !census && !jcc_audit && !thunk_audit &&
+        !prop_audit) {
+        printf("\n==> %zu files <==\n", npaths);
+        x86lint_summary_print(total_summary);
+        printf("%zu optimization opportunities in %zu instructions",
+            total_opportunities, x86lint_summary_instructions(total_summary));
+        if (failed != 0) {
+            printf(" (%zu file%s could not be scanned)", failed,
+                failed == 1 ? "" : "s");
+        }
+        printf("\n");
+    }
+    x86lint_summary_destroy(total_summary);
+    free(paths);
+    return worst;
 }

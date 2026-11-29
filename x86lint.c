@@ -8527,14 +8527,17 @@ static bool add_foldable_into_memop(const uint8_t *inst, size_t len,
 //   src    add rT, rD               -> rT joins the address AND becomes the
 //                                     destination, so rD must be dead
 //
-// Encodability. The immediate arm needs only that the displacements sum within
-// signed 32 bits. The register arms need a free slot for rT, so the LEA may
-// carry a base or an index but not both, and not neither -- an address with no
-// register at all is a constant, whose fold is an immediate ADD rather than a
-// LEA. RIP-relative producers are refused: their displacement is measured from
-// the following instruction and does not survive being rewritten. When the LEA
-// has a base, rT becomes the scale-1 index, which RSP cannot be; the operands
-// are swapped to rescue that, and only rT = base = RSP has no spelling.
+// Encodability. The immediate arm needs the displacements to sum within signed
+// 32 bits only for a 64-bit LEA. A 16- or 32-bit LEA truncates its sum to its
+// width, so any sum folds mod 2^32: lea ebx, [r8+rax] ; sub ebx, INT32_MIN is
+// lea ebx, [r8+rax-0x80000000]. The register arms need a free slot for rT, so
+// the LEA may carry a base or an index but not both, and not neither -- an
+// address with no register at all is a constant, whose fold is an immediate ADD
+// rather than a LEA. RIP-relative producers are refused: their displacement is
+// measured from the following instruction and does not survive being
+// rewritten. When the LEA has a base, rT becomes the scale-1 index, which RSP
+// cannot be; the operands are swapped to rescue that, and only rT = base = RSP
+// has no spelling.
 //
 // Soundness. The two instructions compute one sum, and the rewrite keeps every
 // term of it, so the value is identical. What changes is flags: LEA writes none

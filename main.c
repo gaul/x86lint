@@ -3658,6 +3658,13 @@ static void json_properties(const x86lint_build *b,
     };
     printf(", \"stack_clash\": {\"probed\": %zu, \"unprobed\": %zu}",
         x86lint_build_stack_probed(b), x86lint_build_stack_unprobed(b));
+    printf(", \"alignment\": {\"functions\": %zu, \"at16\": %zu, "
+        "\"at32\": %zu, \"at64\": %zu, \"loop_heads\": %zu, "
+        "\"loop_heads_at16\": %zu}", x86lint_build_aligned_functions(b),
+        x86lint_build_function_alignment(b, 4),
+        x86lint_build_function_alignment(b, 5),
+        x86lint_build_function_alignment(b, 6), x86lint_build_loop_heads(b),
+        x86lint_build_loop_heads_aligned(b));
     printf(", \"cold_fragments\": {\"count\": %zu, \"instructions\": %zu, "
         "\"fingerprints\": {", x86lint_build_fragments(b),
         x86lint_build_fragment_instructions(b));
@@ -4767,8 +4774,13 @@ static int lint_file(const char *path)
                         gm);
                     continue;
                 }
-                size_t insns = x86lint_build_scan_function_guard(prop_data,
-                    buf + off, n, gm);
+                // The address the alignment rows need: a linked image's, or
+                // a relocatable section's offset where the section's own
+                // alignment preserves the residue mod 64.
+                uint64_t at = !by_shndx ? fn->value
+                    : shdr.sh_addralign >= 64 ? off : X86LINT_BUILD_NO_VADDR;
+                size_t insns = x86lint_build_scan_function_at(prop_data,
+                    buf + off, n, at, gm);
                 // The language of the group: Rust if any alias says so, else
                 // C++ if any is mangled, else unmangled.
                 enum symbol_language lang = LANG_UNMANGLED;

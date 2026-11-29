@@ -6205,6 +6205,10 @@ struct x86lint_build {
     size_t stack_probed;
     size_t stack_unprobed;
     bool go_abi;            // the zeroed-registers row is not measured
+    size_t aligned_functions;
+    size_t function_align[3];   // at 16, 32, 64
+    size_t loop_heads;
+    size_t loop_heads_aligned;
     // Cold fragments, tallied apart (x86lint_build_scan_cold_fragment).
     size_t fragments;
     size_t fragment_instructions;
@@ -6412,31 +6416,52 @@ void x86lint_build_scan_function(x86lint_build *build, const uint8_t *inst,
 }
 
 static size_t build_scan(x86lint_build *build, const uint8_t *inst,
-                         size_t len, const uint8_t *guard, bool fragment);
+                         size_t len, uint64_t vaddr, const uint8_t *guard,
+                         bool fragment);
 
 size_t x86lint_build_scan_function_guard(x86lint_build *build,
                                          const uint8_t *inst, size_t len,
                                          const uint8_t *guard)
 {
-    return build_scan(build, inst, len, guard, false);
+    return build_scan(build, inst, len, X86LINT_BUILD_NO_VADDR, guard, false);
+}
+
+size_t x86lint_build_scan_function_at(x86lint_build *build,
+                                      const uint8_t *inst, size_t len,
+                                      uint64_t vaddr, const uint8_t *guard)
+{
+    return build_scan(build, inst, len, vaddr, guard, false);
 }
 
 size_t x86lint_build_scan_cold_fragment(x86lint_build *build,
                                         const uint8_t *inst, size_t len,
                                         const uint8_t *guard)
 {
-    return build_scan(build, inst, len, guard, true);
+    return build_scan(build, inst, len, X86LINT_BUILD_NO_VADDR, guard, true);
+}
+
+static int u64_order(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *) a, y = *(const uint64_t *) b;
+    return x < y ? -1 : x > y ? 1 : 0;
 }
 
 // One function, or with `fragment` one cold fragment: the fragment's
 // fingerprint is tallied apart and none of its properties are, since it has
 // no entry, prologue or frame of its own to have them.
 static size_t build_scan(x86lint_build *build, const uint8_t *inst,
-                         size_t len, const uint8_t *guard, bool fragment)
+                         size_t len, uint64_t vaddr, const uint8_t *guard,
+                         bool fragment)
 {
     if (build == NULL) {
         return 0;
     }
+    // Loop heads: the distinct targets of backward branches that stay in
+    // the function, collected as offsets and deduplicated at the end.
+    uint64_t heads_small[64];
+    uint64_t *heads = heads_small;
+    size_t nheads = 0, capheads = 64;
+    bool measure_alignment = vaddr != X86LINT_BUILD_NO_VADDR && !fragment;
     // The fingerprint's evidence: how the guard is checked, and how 1 is
     // added. See enum x86lint_build_fingerprint.
     size_t insns = 0;
@@ -6524,6 +6549,33 @@ static size_t build_scan(x86lint_build *build, const uint8_t *inst,
         } else {
             zeroed_pending = false;
         }
+        // A backward branch to inside the function: its target is a loop
+        // head (a jump table's or a retry's target is too, and is rare).
+        if (measure_alignment &&
+            (xed_decoded_inst_get_category(&xedd) == XED_CATEGORY_COND_BR ||
+             ic == XED_ICLASS_JMP) &&
+            xed_decoded_inst_get_branch_displacement_width(&xedd) != 0) {
+            int64_t to = (int64_t) (i + n) +
+                xed_decoded_inst_get_branch_displacement(&xedd);
+            if (to >= 0 && (uint64_t) to <= i) {
+                if (nheads == capheads) {
+                    size_t cap = capheads * 2;
+                    uint64_t *g = heads == heads_small
+                        ? malloc(cap * sizeof(*g))
+                        : realloc(heads, cap * sizeof(*g));
+                    if (g != NULL && heads == heads_small) {
+                        memcpy(g, heads_small, sizeof(heads_small));
+                    }
+                    if (g != NULL) {
+                        heads = g;
+                        capheads = cap;
+                    }
+                }
+                if (nheads < capheads) {
+                    heads[nheads++] = (uint64_t) to;
+                }
+            }
+        }
         // Stack-clash probes: a page-sized SUB followed by its probe.
         int64_t sub = rsp_sub_immediate(&xedd);
         if (after_page_sub && is_stack_probe(&xedd)) {
@@ -6535,6 +6587,23 @@ static size_t build_scan(x86lint_build *build, const uint8_t *inst,
         }
         ++insns;
         i += n;
+    }
+    if (measure_alignment) {
+        build->aligned_functions++;
+        for (int l = 4; l <= 6; ++l) {
+            build->function_align[l - 4] += (vaddr & ((1u << l) - 1)) == 0;
+        }
+        qsort(heads, nheads, sizeof(*heads), u64_order);
+        for (size_t h = 0; h < nheads; ++h) {
+            if (h != 0 && heads[h] == heads[h - 1]) {
+                continue;
+            }
+            build->loop_heads++;
+            build->loop_heads_aligned += ((vaddr + heads[h]) & 15) == 0;
+        }
+    }
+    if (heads != heads_small) {
+        free(heads);
     }
     if (fragment) {
         // Its fingerprint still says who compiled it; that is all.
@@ -6605,6 +6674,30 @@ void x86lint_build_set_go_abi(x86lint_build *build, bool go_abi)
     if (build != NULL) {
         build->go_abi = go_abi;
     }
+}
+
+size_t x86lint_build_aligned_functions(const x86lint_build *build)
+{
+    return build == NULL ? 0 : build->aligned_functions;
+}
+
+size_t x86lint_build_function_alignment(const x86lint_build *build,
+                                        int log2)
+{
+    if (build == NULL || log2 < 4 || log2 > 6) {
+        return 0;
+    }
+    return build->function_align[log2 - 4];
+}
+
+size_t x86lint_build_loop_heads(const x86lint_build *build)
+{
+    return build == NULL ? 0 : build->loop_heads;
+}
+
+size_t x86lint_build_loop_heads_aligned(const x86lint_build *build)
+{
+    return build == NULL ? 0 : build->loop_heads_aligned;
 }
 
 size_t x86lint_build_fragments(const x86lint_build *build)
@@ -6807,6 +6900,22 @@ void x86lint_build_print(const x86lint_build *build, bool verbose)
         {X86LINT_FP_MIXED, "ADD/SUB 1 and INC/DEC"},
         {X86LINT_FP_NONE, "no fingerprint"},
     };
+    if (build->aligned_functions != 0) {
+        size_t m = build->aligned_functions;
+        printf("  function alignment: %zu of %zu function%s at 16 bytes or "
+            "more (%.1f%%), %.1f%% at 32, %.1f%% at 64 -- chance is 6.3%%, "
+            "3.1%%, 1.6%%\n", build->function_align[0], m, m == 1 ? "" : "s",
+            100.0 * (double) build->function_align[0] / (double) m,
+            100.0 * (double) build->function_align[1] / (double) m,
+            100.0 * (double) build->function_align[2] / (double) m);
+        printf("  loop alignment: %zu of %zu loop heads at 16 bytes",
+            build->loop_heads_aligned, build->loop_heads);
+        if (build->loop_heads != 0) {
+            printf(" (%.1f%%)", 100.0 * (double) build->loop_heads_aligned /
+                (double) build->loop_heads);
+        }
+        printf(" -- chance is 6.3%%\n");
+    }
     if (build->fragments != 0) {
         // Set apart from the functions above: a fragment has no entry.
         printf("  cold fragments: %zu (%zu instructions) set apart from the "

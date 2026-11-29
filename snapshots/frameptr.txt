@@ -4,6 +4,8 @@ build properties: 3 functions examined
   ENDBR64 at entry: 0 of 3 functions (0.0%) -- none (not built with -fcf-protection=branch or kernel IBT)
   zeroed call-used registers: 0 of 3 functions (0.0%) -- none (no -fzero-call-used-regs)
   stack-clash probes: 0 of 0 functions allocating more than a page -- no frame of more than a page
+  function alignment: 2 of 3 functions at 16 bytes or more (66.7%), 33.3% at 32, 33.3% at 64 -- chance is 6.3%, 3.1%, 1.6%
+  loop alignment: 0 of 0 loop heads at 16 bytes -- chance is 6.3%
   compiler fingerprints:
     GCC (SUB-checked canary, or ADD/SUB 1): 0 functions (0.0%), 0 instructions (0.0%)
     LLVM (canary reloaded for the check): 0 functions (0.0%), 0 instructions (0.0%)

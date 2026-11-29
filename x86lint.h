@@ -1335,6 +1335,28 @@ size_t x86lint_build_instructions(const x86lint_build *build);
 // jumped by them.
 size_t x86lint_build_stack_probed(const x86lint_build *build);
 
+// The same, with the function's address, which the alignment rows need:
+// how its entry and its loop heads -- the targets of its backward branches --
+// sit against 16-, 32- and 64-byte boundaries, set against the 1-in-16,
+// 1-in-32 and 1-in-64 chance of a layout that ignores them. Measured: GCC's
+// bash and glibc put 22.3% and 26.8% of their loop heads on 16 bytes
+// (-falign-loops, with a skip limit), Fedora's libLLVM 6.5% -- chance --
+// a local clang 20 libxul 31.7%, and Go 52.2%, aligning every function to
+// 32.
+// X86LINT_BUILD_NO_VADDR leaves both rows unmeasured for the function.
+#define X86LINT_BUILD_NO_VADDR UINT64_MAX
+size_t x86lint_build_scan_function_at(x86lint_build *build,
+                                      const uint8_t *inst, size_t len,
+                                      uint64_t vaddr, const uint8_t *guard);
+
+// Functions whose entry the alignment rows measured, and of them how many
+// sit on a 2^log2 boundary (log2 = 4, 5, 6); loop heads likewise, at 16.
+size_t x86lint_build_aligned_functions(const x86lint_build *build);
+size_t x86lint_build_function_alignment(const x86lint_build *build,
+                                        int log2);
+size_t x86lint_build_loop_heads(const x86lint_build *build);
+size_t x86lint_build_loop_heads_aligned(const x86lint_build *build);
+
 // The far half of a hot/cold split -- GCC's `foo.cold`, a PGO build's
 // unlikely code moved out of line -- is not a function: it is entered by a
 // jump from inside its parent's frame, so it has no entry to carry ENDBR64,

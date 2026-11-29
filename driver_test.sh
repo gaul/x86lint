@@ -1086,6 +1086,39 @@ caller:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# align: three functions at known boundaries in a static executable, whose
+# .text starts page-aligned: _start at 64, f16 at 16 but not 32, fodd at
+# neither. _start holds two loops, the first head padded to 16 and the
+# second not.
+cat >"$dir/align.s" <<'EOF'
+    .text
+    .p2align 6
+    .globl _start
+    .type _start, @function
+_start:
+    xorl %eax, %eax
+    .p2align 4
+1:  decl %ecx
+    jnz 1b
+2:  decl %edx
+    jnz 2b
+    ret
+    .size _start, . - _start
+    .p2align 5
+    .skip 16, 0xcc
+    .globl f16
+    .type f16, @function
+f16:
+    ret
+    .size f16, . - f16
+    .globl fodd
+    .type fodd, @function
+fodd:
+    ret
+    .size fodd, . - fodd
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # framePtr: three functions, of which one establishes a frame pointer the way a
 # compiler does, one opens with Go's stack-growth check before the same pair
 # (which a window of zero instructions would miss, as it missed 79% of
@@ -1331,7 +1364,7 @@ EOF
 
 for f in finding clean bmi notrack census isanote perfunc target advisory \
          jccpad jccraw jccmixed canary canarysetup frameptr deadcmp regs \
-         consts inline fingerprint stackclash; do
+         consts inline fingerprint stackclash align; do
     if ! cc -nostdlib -static -Wl,--build-id=none \
             -o "$dir/$f" "$dir/$f.s"; then
         echo "driver_test.sh: fixture build failed" >&2
@@ -2097,6 +2130,14 @@ run 0 --json -p "$dir/selfcall.so"
 expect '"self_calls": \{"direct": 1, "plt": 1, "got": 1\}'
 run 0 -p "$dir/cetgood"
 expect '^  self-calls through the PLT or GOT: not measured \(an executable.s own functions cannot be interposed\)$'
+
+# Alignment against chance: two of the three functions start on 16 bytes,
+# one on 32 and 64; one of the two loop heads is padded to 16.
+run 0 -p "$dir/align"
+expect '^  function alignment: 2 of 3 functions at 16 bytes or more \(66\.7%\), 33\.3% at 32, 33\.3% at 64 -- chance is 6\.3%, 3\.1%, 1\.6%$'
+expect '^  loop alignment: 1 of 2 loop heads at 16 bytes \(50\.0%\) -- chance is 6\.3%$'
+run 0 --json -p "$dir/align"
+expect '"alignment": \{"functions": 3, "at16": 2, "at32": 1, "at64": 1, "loop_heads": 2, "loop_heads_at16": 1\}'
 
 # Nothing reads the guard at all.
 run 0 -p "$dir/clean"

@@ -1540,6 +1540,27 @@ schedules it wherever the register pressure allows, and the first version of
 this measured only the first dozen instructions of each function, which
 undercounted `/bin/bash` by 35%.
 
+### Alignment
+
+Where functions and loop heads -- the targets of a function's backward
+branches -- sit against 16-, 32- and 64-byte boundaries, against the 1 in 16,
+32 and 64 a layout that ignored them would give:
+
+```console
+$ ./x86lint -p /usr/lib64/libc.so.6 | grep alignment
+  function alignment: 3778 of 3790 functions at 16 bytes or more (99.7%), 54.9% at 32, 29.9% at 64 -- chance is 6.3%, 3.1%, 1.6%
+  loop alignment: 3812 of 14247 loop heads at 16 bytes (26.8%) -- chance is 6.3%
+```
+
+GCC pads loop heads with a skip limit (`-falign-loops`), so its share sits
+well above chance without reaching all of them: bash 22.3%, glibc 26.8%.
+Fedora's clang-built libLLVM is at chance, 6.5%. A local clang 20 libxul
+reads 31.7%, so this is a reading of a build, not of a compiler. Go aligns
+every function to 32 and half its loop heads to 16. GCC's cc1 has 41.2% of
+its functions on 16, because the code GCC optimizes for size is not
+aligned. In a relocatable object the rows are measured only in sections
+aligned to 64 or more, where an offset keeps its residue.
+
 ### Cold fragments
 
 A PGO build splits each function's unlikely code out of line: GCC's

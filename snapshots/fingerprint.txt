@@ -12,4 +12,5 @@ build properties: 7 functions examined
     Rust (_R, or _ZN with a 17h hash): 2 functions, 6 instructions (35.3%)
     unmangled (C, Go, assembly): 4 functions, 9 instructions (52.9%)
   measured over the function symbols in .symtab
+  FORTIFY: 0 of 0 calls to fortifiable functions checked -- no call to a fortifiable function
 exit status: 0

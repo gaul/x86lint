@@ -1538,6 +1538,32 @@ schedules it wherever the register pressure allows, and the first version of
 this measured only the first dozen instructions of each function, which
 undercounted `/bin/bash` by 35%.
 
+### FORTIFY
+
+`-D_FORTIFY_SOURCE` redirects a call to `memcpy`, `sprintf`, `read` and the
+other 80-odd functions glibc guards to a checked form, `__memcpy_chk` and so
+on, wherever the compiler cannot prove the bounds safe. checksec reports
+whether any `__*_chk` is imported; `-p` counts the calls. Each call is
+resolved to its callee: through the PLT entry it lands on and the GOT slot
+that entry reads, through the slot directly for `-fno-plt` code, or to the
+function the image defines. Then it is counted as checked or plain
+against the 86 checked functions glibc 2.44 exports:
+
+```console
+$ ./x86lint -p /usr/libexec/gcc/x86_64-redhat-linux/16/cc1 | grep FORTIFY
+  FORTIFY: 0 of 7105 calls to fortifiable functions checked (0.0%), 0 of 21 functions -- no _FORTIFY_SOURCE
+$ ./x86lint -p /usr/bin/bash | grep FORTIFY
+  FORTIFY: 985 of 1193 calls to fortifiable functions checked (82.6%), 21 of 29 functions -- _FORTIFY_SOURCE (a call whose bounds the compiler proved stays plain)
+```
+
+GCC's own compiler and runtime libraries are the Fedora binaries built
+without it. A fortified build never reaches 100%, since a call whose bounds
+are proved stays plain -- libxul checks 229 of its 20,099 `memcpy` calls --
+so the reading is some checked calls against none. `-v` lists each function's
+two counts. bash's 29 functions match objdump's `@plt` call targets
+exactly. A relocatable object's calls are still relocations, and the row is
+not measured there.
+
 ### Compiler fingerprints and languages
 
 Fedora strips `.comment`, so which compiler built a binary has to come from

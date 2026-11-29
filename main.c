@@ -2894,6 +2894,341 @@ static const struct option_spec *option_match(const char *arg,
     return NULL;
 }
 
+// ==== call resolution: which function a call reaches ==================
+//
+// A call names its callee three ways in a linked image: `call rel32` to a
+// PLT entry, whose `jmp [rip+X]` reads a GOT slot the loader fills for an
+// import; `call [rip+X]` straight through the slot under -fno-plt; or
+// `call rel32` to a function the image defines. The slots are named by
+// .rela.plt's JUMP_SLOT and .rela.dyn's GLOB_DAT relocations, the defined
+// functions by the symbol table. Built once per file for the -p rows that
+// count calls by callee.
+
+struct got_name {
+    uint64_t slot;
+    const char *name;   // into the dynamic string table
+    bool defined;       // the symbol is this object's own
+};
+
+struct plt_jump {
+    uint64_t site;      // the entry's jmp [rip+X]
+    uint64_t slot;
+};
+
+struct call_resolver {
+    struct got_name *got;
+    size_t ngot;
+    struct plt_jump *plt;
+    size_t nplt, capplt;
+    struct evidence_build stubs;        // the PLT sections' ranges
+    const struct func_sym *funcs;       // sorted by address, with names
+    size_t nfuncs;
+    char *dynstr;
+    Elf64_Sym *dynsym;
+    size_t ndynsym;
+};
+
+static int got_name_cmp(const void *a, const void *b)
+{
+    const struct got_name *x = a, *y = b;
+    return x->slot < y->slot ? -1 : x->slot > y->slot ? 1 : 0;
+}
+
+static int plt_jump_cmp(const void *a, const void *b)
+{
+    const struct plt_jump *x = a, *y = b;
+    return x->site < y->site ? -1 : x->site > y->site ? 1 : 0;
+}
+
+static void plt_jump_cb(void *ctx, enum x86lint_branch_kind kind,
+                        uint64_t site, uint64_t target)
+{
+    struct call_resolver *r = ctx;
+    if (kind != X86LINT_BRANCH_JMP_MEM) {
+        return;
+    }
+    if (r->nplt == r->capplt) {
+        size_t cap = r->capplt == 0 ? 64 : r->capplt * 2;
+        struct plt_jump *g = realloc(r->plt, cap * sizeof(*g));
+        if (g == NULL) {
+            return;     // best effort: an unresolved entry is "unknown"
+        }
+        r->plt = g;
+        r->capplt = cap;
+    }
+    r->plt[r->nplt].site = site;
+    r->plt[r->nplt].slot = target;
+    r->nplt++;
+}
+
+// Best effort throughout: what cannot be read resolves to no name, which
+// every caller counts as a call to something else.
+static void call_resolver_build(struct call_resolver *r, FILE *f,
+                                const Elf64_Shdr *sh, uint64_t shnum,
+                                const char *shstrtab, uint64_t shstrtab_size,
+                                uint64_t file_size,
+                                const struct func_sym *funcs, size_t nfuncs)
+{
+    memset(r, 0, sizeof(*r));
+    r->funcs = funcs;
+    r->nfuncs = nfuncs;
+    uint64_t dynsym_idx = shnum;
+    for (uint64_t i = 0; i < shnum; ++i) {
+        if (sh[i].sh_type == SHT_DYNSYM &&
+            sh[i].sh_entsize == sizeof(Elf64_Sym) && sh[i].sh_link < shnum) {
+            r->dynsym = (Elf64_Sym *) load_section(f, &sh[i], file_size);
+            r->dynstr = (char *) load_section(f, &sh[sh[i].sh_link],
+                file_size);
+            if (r->dynsym != NULL && r->dynstr != NULL &&
+                sh[sh[i].sh_link].sh_size != 0) {
+                r->dynstr[sh[sh[i].sh_link].sh_size - 1] = '\0';
+                r->ndynsym = sh[i].sh_size / sizeof(Elf64_Sym);
+                dynsym_idx = i;
+            }
+            break;
+        }
+    }
+    uint64_t dynstr_size = dynsym_idx < shnum
+        ? sh[sh[dynsym_idx].sh_link].sh_size : 0;
+    size_t cap = 0;
+    for (uint64_t i = 0; dynsym_idx < shnum && i < shnum; ++i) {
+        if (sh[i].sh_type != SHT_RELA || sh[i].sh_link != dynsym_idx ||
+            sh[i].sh_entsize != sizeof(Elf64_Rela)) {
+            continue;
+        }
+        uint8_t *buf = load_section(f, &sh[i], file_size);
+        if (buf == NULL) {
+            continue;
+        }
+        size_t n = sh[i].sh_size / sizeof(Elf64_Rela);
+        for (size_t k = 0; k < n; ++k) {
+            Elf64_Rela rela;
+            memcpy(&rela, buf + k * sizeof(rela), sizeof(rela));
+            uint32_t type = (uint32_t) ELF64_R_TYPE(rela.r_info);
+            uint32_t sym = (uint32_t) ELF64_R_SYM(rela.r_info);
+            if ((type != R_X86_64_JUMP_SLOT && type != R_X86_64_GLOB_DAT) ||
+                sym == 0 || sym >= r->ndynsym ||
+                r->dynsym[sym].st_name >= dynstr_size) {
+                continue;
+            }
+            if (r->ngot == cap) {
+                cap = cap == 0 ? 64 : cap * 2;
+                struct got_name *g = realloc(r->got, cap * sizeof(*g));
+                if (g == NULL) {
+                    break;
+                }
+                r->got = g;
+            }
+            r->got[r->ngot].slot = rela.r_offset;
+            r->got[r->ngot].name = r->dynstr + r->dynsym[sym].st_name;
+            r->got[r->ngot].defined = r->dynsym[sym].st_shndx != SHN_UNDEF;
+            r->ngot++;
+        }
+        free(buf);
+    }
+    if (r->ngot != 0) {
+        qsort(r->got, r->ngot, sizeof(*r->got), got_name_cmp);
+    }
+    for (uint64_t i = 0; i < shnum; ++i) {
+        const char *nm = shstrtab != NULL && sh[i].sh_name < shstrtab_size
+            ? shstrtab + sh[i].sh_name : "";
+        if (sh[i].sh_type != SHT_PROGBITS ||
+            !(sh[i].sh_flags & SHF_EXECINSTR) || !is_linker_stub_section(nm)) {
+            continue;
+        }
+        uint8_t *buf = load_section(f, &sh[i], file_size);
+        if (buf == NULL) {
+            continue;
+        }
+        evidence_push(&r->stubs, sh[i].sh_addr, sh[i].sh_addr + sh[i].sh_size);
+        x86lint_branches_scan(buf, sh[i].sh_size, sh[i].sh_addr, plt_jump_cb,
+            r);
+        free(buf);
+    }
+    if (r->nplt != 0) {
+        qsort(r->plt, r->nplt, sizeof(*r->plt), plt_jump_cmp);
+    }
+}
+
+static void call_resolver_free(struct call_resolver *r)
+{
+    free(r->got);
+    free(r->plt);
+    free(r->stubs.r);
+    free(r->dynstr);
+    free(r->dynsym);
+}
+
+static const struct got_name *got_lookup(const struct call_resolver *r,
+                                         uint64_t slot)
+{
+    size_t lo = 0, hi = r->ngot;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (r->got[mid].slot < slot) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < r->ngot && r->got[lo].slot == slot ? &r->got[lo] : NULL;
+}
+
+static bool in_stub(const struct call_resolver *r, uint64_t va)
+{
+    for (size_t k = 0; k < r->stubs.n; ++k) {
+        if (va >= r->stubs.r[k].start && va < r->stubs.r[k].end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The callee a branch reaches: its name, and through *import whether it is
+// reached through the PLT or GOT (and then through *defined whether the
+// symbol is the object's own). NULL when no table names it.
+static const char *call_resolve(const struct call_resolver *r,
+                                enum x86lint_branch_kind kind,
+                                uint64_t target, bool *import, bool *defined)
+{
+    *import = false;
+    *defined = false;
+    const struct got_name *g = NULL;
+    if (kind == X86LINT_BRANCH_CALL_MEM || kind == X86LINT_BRANCH_JMP_MEM) {
+        g = got_lookup(r, target);
+    } else if (in_stub(r, target)) {
+        // A PLT entry may open with ENDBR64 (and a BND prefix rides on the
+        // jump itself), so its jump is at the entry or a few bytes in.
+        size_t lo = 0, hi = r->nplt;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (r->plt[mid].site < target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < r->nplt && r->plt[lo].site - target <= 8) {
+            g = got_lookup(r, r->plt[lo].slot);
+        }
+    } else {
+        size_t lo = 0, hi = r->nfuncs;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (r->funcs[mid].value < target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        for (; lo < r->nfuncs && r->funcs[lo].value == target; ++lo) {
+            if (r->funcs[lo].name != NULL) {
+                return r->funcs[lo].name;
+            }
+        }
+        return NULL;
+    }
+    if (g == NULL) {
+        return NULL;
+    }
+    *import = true;
+    *defined = g->defined;
+    return g->name;
+}
+
+// glibc's checked functions, the targets -D_FORTIFY_SOURCE redirects calls
+// to: every __*_chk that Fedora 45's glibc 2.44 exports, sorted for bsearch.
+// Each guards the function its name wraps (__memcpy_chk guards memcpy),
+// except __fdelt_chk, which FD_SET and its siblings call and nothing plain
+// stands for.
+static const char *const fortify_chk[] = {
+    "__asprintf_chk", "__confstr_chk", "__dprintf_chk",
+    "__explicit_bzero_chk", "__fdelt_chk", "__fgets_chk",
+    "__fgets_unlocked_chk", "__fgetws_chk", "__fgetws_unlocked_chk",
+    "__fprintf_chk", "__fread_chk", "__fread_unlocked_chk", "__fwprintf_chk",
+    "__getcwd_chk", "__getdomainname_chk", "__getgroups_chk",
+    "__gethostname_chk", "__getlogin_r_chk", "__gets_chk", "__getwd_chk",
+    "__inet_ntop_chk", "__inet_pton_chk", "__longjmp_chk", "__mbsnrtowcs_chk",
+    "__mbsrtowcs_chk", "__mbstowcs_chk", "__memcpy_chk", "__memmove_chk",
+    "__mempcpy_chk", "__memset_chk", "__memset_explicit_chk",
+    "__obstack_printf_chk", "__obstack_vprintf_chk", "__poll_chk",
+    "__ppoll_chk", "__pread64_chk", "__pread_chk", "__printf_chk",
+    "__ptsname_r_chk", "__read_chk", "__readlink_chk", "__readlinkat_chk",
+    "__realpath_chk", "__recv_chk", "__recvfrom_chk", "__snprintf_chk",
+    "__sprintf_chk", "__stpcpy_chk", "__stpncpy_chk", "__strcat_chk",
+    "__strcpy_chk", "__strlcat_chk", "__strlcpy_chk", "__strncat_chk",
+    "__strncpy_chk", "__swprintf_chk", "__syslog_chk", "__ttyname_r_chk",
+    "__vasprintf_chk", "__vdprintf_chk", "__vfprintf_chk", "__vfwprintf_chk",
+    "__vprintf_chk", "__vsnprintf_chk", "__vsprintf_chk", "__vswprintf_chk",
+    "__vsyslog_chk", "__vwprintf_chk", "__wcpcpy_chk", "__wcpncpy_chk",
+    "__wcrtomb_chk", "__wcscat_chk", "__wcscpy_chk", "__wcslcat_chk",
+    "__wcslcpy_chk", "__wcsncat_chk", "__wcsncpy_chk", "__wcsnrtombs_chk",
+    "__wcsrtombs_chk", "__wcstombs_chk", "__wctomb_chk", "__wmemcpy_chk",
+    "__wmemmove_chk", "__wmempcpy_chk", "__wmemset_chk", "__wprintf_chk",
+};
+
+#define FORTIFY_FUNCS (sizeof fortify_chk / sizeof fortify_chk[0])
+
+static int str_cmp(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *) a, *(const char *const *) b);
+}
+
+// Index into fortify_chk of the function a callee name is, or its checked
+// form wraps; -1 for neither. *checked says which.
+static int fortify_index(const char *name, bool *checked)
+{
+    *checked = false;
+    if (name == NULL) {
+        return -1;
+    }
+    const char *key = name;
+    const char *const *hit = bsearch(&key, fortify_chk, FORTIFY_FUNCS,
+        sizeof(*fortify_chk), str_cmp);
+    if (hit != NULL) {
+        *checked = true;
+        return (int) (hit - fortify_chk);
+    }
+    char buf[64];
+    if (snprintf(buf, sizeof buf, "__%s_chk", name) >= (int) sizeof buf) {
+        return -1;
+    }
+    key = buf;
+    hit = bsearch(&key, fortify_chk, FORTIFY_FUNCS, sizeof(*fortify_chk),
+        str_cmp);
+    return hit != NULL ? (int) (hit - fortify_chk) : -1;
+}
+
+// -p's FORTIFY row: calls to each fortifiable function, checked and plain.
+// The fraction cannot reach 100% under _FORTIFY_SOURCE, because a call whose
+// bounds the compiler proved safe stays plain -- GCC rewrites memcpy into
+// __memcpy_chk only where it cannot -- so, as with frame pointers, the
+// reading is some checked calls against none.
+struct fortify_tally {
+    const struct call_resolver *r;
+    size_t checked[FORTIFY_FUNCS];
+    size_t plain[FORTIFY_FUNCS];
+};
+
+static void print_fortify(const struct fortify_tally *t, bool verbose);
+
+static void fortify_cb(void *ctx, enum x86lint_branch_kind kind,
+                       uint64_t site, uint64_t target)
+{
+    (void) site;
+    struct fortify_tally *t = ctx;
+    bool import, defined, checked;
+    int k = fortify_index(call_resolve(t->r, kind, target, &import, &defined),
+        &checked);
+    if (k >= 0) {
+        if (checked) {
+            t->checked[k]++;
+        } else {
+            t->plain[k]++;
+        }
+    }
+}
+
 // The source language a function symbol's mangling names, for -p beside the
 // compiler fingerprint: Rust (v0 `_R`, or legacy `_ZN...17h<16 hex>E`, as
 // tools/split.py classifies), C++ (`_Z`), or unmangled -- C, Go, assembly.
@@ -2927,6 +3262,36 @@ static enum symbol_language symbol_language(const char *name)
         }
     }
     return LANG_CXX;
+}
+
+static void print_fortify(const struct fortify_tally *t, bool verbose)
+{
+    size_t checked = 0, plain = 0, funcs_checked = 0, funcs = 0;
+    for (size_t k = 0; k < FORTIFY_FUNCS; ++k) {
+        checked += t->checked[k];
+        plain += t->plain[k];
+        funcs += t->checked[k] + t->plain[k] != 0;
+        funcs_checked += t->checked[k] != 0;
+    }
+    printf("  FORTIFY: %zu of %zu calls to fortifiable functions checked",
+        checked, checked + plain);
+    if (checked + plain != 0) {
+        printf(" (%.1f%%), %zu of %zu functions", 100.0 * (double) checked /
+            (double) (checked + plain), funcs_checked, funcs);
+    }
+    printf(" -- %s\n", checked + plain == 0
+        ? "no call to a fortifiable function"
+        : checked == 0 ? "no _FORTIFY_SOURCE"
+        : "_FORTIFY_SOURCE (a call whose bounds the compiler proved stays "
+          "plain)");
+    if (verbose) {
+        for (size_t k = 0; k < FORTIFY_FUNCS; ++k) {
+            if (t->checked[k] + t->plain[k] != 0) {
+                printf("    %s: %zu checked, %zu plain\n", fortify_chk[k],
+                    t->checked[k], t->plain[k]);
+            }
+        }
+    }
 }
 
 // ==== --json for the verdict reports ===================================
@@ -3076,7 +3441,9 @@ static const char *build_verdict_key(enum x86lint_build_verdict v)
     return "unknown";
 }
 
-static void json_properties(const x86lint_build *b, bool chk_fail_named,
+static void json_properties(const x86lint_build *b,
+                            const struct fortify_tally *fortify,
+                            bool chk_fail_named,
                             const char *table, const size_t *lang_funcs,
                             const size_t *lang_insns)
 {
@@ -3108,7 +3475,32 @@ static void json_properties(const x86lint_build *b, bool chk_fail_named,
             x86lint_build_fingerprint_instructions(b,
                 (enum x86lint_build_fingerprint) k));
     }
-    printf("}, \"languages\": ");
+    printf("}, \"fortify\": ");
+    if (fortify == NULL) {
+        printf("null");
+    } else {
+        size_t checked = 0, plain = 0;
+        for (size_t k = 0; k < FORTIFY_FUNCS; ++k) {
+            checked += fortify->checked[k];
+            plain += fortify->plain[k];
+        }
+        printf("{\"checked_calls\": %zu, \"plain_calls\": %zu, "
+            "\"verdict\": \"%s\", \"functions\": {", checked, plain,
+            checked + plain == 0 ? "unknown" : checked == 0 ? "absent"
+            : plain == 0 ? "all" : "partial");
+        bool first = true;
+        for (size_t k = 0; k < FORTIFY_FUNCS; ++k) {
+            if (fortify->checked[k] + fortify->plain[k] == 0) {
+                continue;
+            }
+            printf("%s\"%s\": {\"checked\": %zu, \"plain\": %zu}",
+                first ? "" : ", ", fortify_chk[k], fortify->checked[k],
+                fortify->plain[k]);
+            first = false;
+        }
+        printf("}}");
+    }
+    printf(", \"languages\": ");
     if (lang_funcs == NULL) {
         printf("null");
     } else {
@@ -3220,6 +3612,11 @@ static int lint_file(const char *path)
     size_t lang_funcs[LANG_KINDS] = {0};    // -p: functions by mangling
     size_t lang_insns[LANG_KINDS] = {0};
     bool prop_named = false;            // -p's table carries names
+    struct call_resolver resolver;      // -p: which function a call reaches
+    memset(&resolver, 0, sizeof(resolver));
+    struct fortify_tally fortify;       // -p: calls to fortifiable functions
+    memset(&fortify, 0, sizeof(fortify));
+    bool fortify_measured = false;
     struct endbr_report erep;           // -e's verdict, for --json
     memset(&erep, 0, sizeof(erep));
     bool isa_have_needed = false;       // -i: the GNU property ISA words
@@ -3746,6 +4143,13 @@ static int lint_file(const char *path)
         }
         if (ehdr.e_type == ET_REL) {
             find_guard_syms(f, shdrs, shnum, file_size, &guard);
+        } else {
+            // A linked image's calls have their targets; an object's are
+            // still relocations, and the row is not measured there.
+            call_resolver_build(&resolver, f, shdrs, shnum, shstrtab,
+                shstrtab_size, file_size, funcs, funcs != NULL ? nfuncs : 0);
+            fortify.r = &resolver;
+            fortify_measured = true;
         }
     }
 
@@ -4018,6 +4422,10 @@ static int lint_file(const char *path)
         // addresses -- and counting each name would weigh that body as many
         // functions. The run is sorted by address, so aliases are adjacent;
         // the widest of them gives the range.
+        if (fortify_measured) {
+            x86lint_branches_scan(buf, shdr.sh_size, shdr.sh_addr, fortify_cb,
+                &fortify);
+        }
         if (prop_audit) {
             uint8_t *guard_map = by_shndx
                 ? guard_reloc_starts(f, shdrs, &rela, i, shdr.sh_size,
@@ -4441,6 +4849,9 @@ static int lint_file(const char *path)
                   "and there is no .eh_frame, so this is a biased sample of "
                   "the binary's functions)");
         }
+        if (!json && fortify_measured) {
+            print_fortify(&fortify, verbose);
+        }
     }
 
     // The thunk audit: its byte-level half is counted, and the symbol
@@ -4498,7 +4909,8 @@ static int lint_file(const char *path)
             json_jcc(jcc_data, target, jcc_unplaced);
         }
         if (prop_audit) {
-            json_properties(prop_data, prop_chk_fail,
+            json_properties(prop_data, fortify_measured ? &fortify : NULL,
+                prop_chk_fail,
                 !have_symtab ? (prop_fdes ? "eh_frame" : "dynsym")
                 : symtab_mini ? "minidebuginfo" : "symtab",
                 prop_named ? lang_funcs : NULL,
@@ -4546,6 +4958,7 @@ static int lint_file(const char *path)
     }
 
 out:
+    call_resolver_free(&resolver);
     endbr_report_free(&erep);
     if (prop_fdes) {
         free(prop_funcs);

@@ -937,6 +937,26 @@ __stack_chk_fail:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# fortify: a shared object calling fortifiable functions every way a linked
+# image can -- through the PLT, through the GOT as -fno-plt does, and as a
+# tail jump into the PLT. Two calls reach a checked function (__memcpy_chk,
+# __printf_chk) and three a plain one (memcpy twice, strcpy); puts is not
+# fortifiable and must not count.
+cat >"$dir/fortify.s" <<'EOF'
+    .text
+    .globl api
+    .type api, @function
+api:
+    call memcpy@PLT
+    call memcpy@PLT
+    call __memcpy_chk@PLT
+    call *__printf_chk@GOTPCREL(%rip)
+    call puts@PLT
+    jmp strcpy@PLT
+    .size api, . - api
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # framePtr: three functions, of which one establishes a frame pointer the way a
 # compiler does, one opens with Go's stack-growth check before the same pair
 # (which a window of zero instructions would miss, as it missed 79% of
@@ -1226,6 +1246,8 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
         -o "$dir/canaryfde.so" "$dir/canaryfde.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
         -o "$dir/ifunc.so" "$dir/ifunc.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none \
+        -o "$dir/fortify.so" "$dir/fortify.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none,-s \
         -o "$dir/ifuncstrip.so" "$dir/ifunc.s" ||
    ! cc -c -o "$dir/clean.o" "$dir/clean.s" ||
@@ -1870,6 +1892,23 @@ expect '"languages": \{"cxx": \{"functions": 1, "instructions": 2\}, "rust": \{"
 # FDEs and the exports carry no names worth a language tally.
 run 0 --json -p "$dir/canaryfde.so"
 expect '"languages": null'
+
+# FORTIFY coverage: calls resolved through the PLT, the GOT and a tail jump,
+# so 2 of the 5 calls to fortifiable functions are checked, to 2 of the 3
+# functions; -v lists them. A relocatable object's calls are relocations
+# still, and there the row is not measured.
+run 0 -p "$dir/fortify.so"
+expect '^  FORTIFY: 2 of 5 calls to fortifiable functions checked \(40\.0%\), 2 of 3 functions -- _FORTIFY_SOURCE '
+run 0 -p -v "$dir/fortify.so"
+expect '^    __memcpy_chk: 1 checked, 2 plain$'
+expect '^    __printf_chk: 1 checked, 0 plain$'
+expect '^    __strcpy_chk: 0 checked, 1 plain$'
+run 0 --json -p "$dir/fortify.so"
+expect '"fortify": \{"checked_calls": 2, "plain_calls": 3, "verdict": "partial", '
+run 0 -p "$dir/canaryfde.so"
+expect '^  FORTIFY: 0 of 0 calls to fortifiable functions checked -- no call to a fortifiable function$'
+run 0 -p "$dir/canarygs.o"
+reject 'FORTIFY' "a FORTIFY row for a relocatable object"
 
 # Nothing reads the guard at all.
 run 0 -p "$dir/clean"

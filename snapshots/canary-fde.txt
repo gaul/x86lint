@@ -8,4 +8,5 @@ build properties: 2 functions examined
     ADD/SUB 1 and INC/DEC: 0 functions (0.0%), 0 instructions (0.0%)
     no fingerprint: 2 functions (100.0%), 5 instructions (100.0%)
   measured over the function entries in .eh_frame (.symtab is stripped)
+  FORTIFY: 0 of 0 calls to fortifiable functions checked -- no call to a fortifiable function
 exit status: 0

@@ -9,4 +9,5 @@ build properties: 1 function examined
     ADD/SUB 1 and INC/DEC: 0 functions (0.0%), 0 instructions (0.0%)
     no fingerprint: 1 function (100.0%), 2 instructions (100.0%)
   measured over the exported functions in .dynsym (.symtab is stripped and there is no .eh_frame, so this is a biased sample of the binary's functions)
+  FORTIFY: 0 of 0 calls to fortifiable functions checked -- no call to a fortifiable function
 exit status: 0

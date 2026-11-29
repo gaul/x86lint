@@ -6613,6 +6613,52 @@ void x86lint_build_print(const x86lint_build *build, bool verbose)
     }
 }
 
+// ==== branch targets, for the driver's call resolution ================
+
+size_t x86lint_branches_scan(const uint8_t *inst, size_t len, uint64_t vaddr,
+                             x86lint_branch_fn fn, void *ctx)
+{
+    size_t insns = 0;
+    for (size_t i = 0; i < len; ) {
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, inst + i, len - i) != XED_ERROR_NONE) {
+            ++i;
+            continue;
+        }
+        size_t n = xed_decoded_inst_get_length(&xedd);
+        ++insns;
+        xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&xedd);
+        bool call = ic == XED_ICLASS_CALL_NEAR;
+        if (fn != NULL && (call || ic == XED_ICLASS_JMP)) {
+            uint64_t next = vaddr + i + n;
+            const xed_inst_t *xi = xed_decoded_inst_inst(&xedd);
+            bool rel = false;
+            for (unsigned k = 0; k < xed_inst_noperands(xi); ++k) {
+                if (xed_operand_name(xed_inst_operand(xi, k)) ==
+                    XED_OPERAND_RELBR) {
+                    rel = true;
+                }
+            }
+            if (rel) {
+                fn(ctx, call ? X86LINT_BRANCH_CALL : X86LINT_BRANCH_JMP,
+                   vaddr + i, next + (uint64_t) (int64_t)
+                       xed_decoded_inst_get_branch_displacement(&xedd));
+            } else if (xed_decoded_inst_number_of_memory_operands(&xedd) >= 1 &&
+                       // operand 0 is the slot; a CALL's push is a second
+                       xed_decoded_inst_get_base_reg(&xedd, 0) == XED_REG_RIP &&
+                       xed_decoded_inst_get_index_reg(&xedd, 0) ==
+                           XED_REG_INVALID) {
+                fn(ctx, call ? X86LINT_BRANCH_CALL_MEM : X86LINT_BRANCH_JMP_MEM,
+                   vaddr + i, next + (uint64_t) (int64_t)
+                       xed_decoded_inst_get_memory_displacement(&xedd, 0));
+            }
+        }
+        i += n;
+    }
+    return insns;
+}
+
 // ==== the speculation-thunk audit ====================================
 //
 // See the block comment on x86lint_thunk in the header for what the thunks

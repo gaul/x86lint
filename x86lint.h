@@ -1156,6 +1156,27 @@ size_t x86lint_thunk_count(const x86lint_thunk *thunk,
                            enum x86lint_thunk_kind kind);
 size_t x86lint_thunk_instructions(const x86lint_thunk *thunk);
 
+// Every direct CALL and JMP, and every CALL or JMP through a RIP-relative
+// memory slot, reported with the address it reaches: the branch target, or
+// the slot's address for the memory forms. For a driver resolving calls to
+// the functions they land on -- through a PLT entry, a GOT slot under
+// -fno-plt, or directly -- which is a question about the container the
+// library cannot answer itself. `vaddr` is inst[0]'s address. Conditional
+// jumps are not reported: no compiler reaches a call target with one.
+// Returns the instructions decoded; an undecodable byte is skipped.
+enum x86lint_branch_kind {
+    X86LINT_BRANCH_CALL,        // call rel32
+    X86LINT_BRANCH_JMP,         // jmp rel8/rel32: a tail call, or local
+    X86LINT_BRANCH_CALL_MEM,    // call [rip+disp]: target is the slot
+    X86LINT_BRANCH_JMP_MEM,     // jmp [rip+disp]: a PLT entry's own jump
+};
+
+typedef void (*x86lint_branch_fn)(void *ctx, enum x86lint_branch_kind kind,
+                                  uint64_t site, uint64_t target);
+
+size_t x86lint_branches_scan(const uint8_t *inst, size_t len, uint64_t vaddr,
+                             x86lint_branch_fn fn, void *ctx);
+
 // A per-function tally of the build properties a function's own code reveals
 // (the driver's -p). Opaque; NULL is accepted everywhere.
 //

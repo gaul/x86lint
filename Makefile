@@ -17,8 +17,10 @@ lib: x86lint.o
 
 # TODO: create utility which reads arbitrary ELF programs
 
+# The driver links liblzma (xz-devel) to read the MiniDebugInfo a stripped
+# distro binary keeps in .gnu_debugdata.
 x86lint: x86lint.o main.o
-	$(CC) $(CFLAGS) x86lint.o main.o ${XED_PATH}/obj/libxed.a -o x86lint
+	$(CC) $(CFLAGS) x86lint.o main.o ${XED_PATH}/obj/libxed.a -llzma -o x86lint
 
 test: x86lint.o x86lint_test.o
 	$(CC) $(CFLAGS) x86lint.o x86lint_test.o ${XED_PATH}/obj/libxed.a -o x86lint_test
@@ -31,7 +33,7 @@ tools: tools/pairscan tools/defuse tools/cohere tools/shapescan tools/framescan 
 	tools/rwfuzz
 
 # The tools link liblzma (xz-devel) to read the MiniDebugInfo a stripped
-# distro binary keeps in .gnu_debugdata; the linter itself does not.
+# distro binary keeps in .gnu_debugdata, as the driver does.
 TOOL_LIBS = ${XED_PATH}/obj/libxed.a -llzma
 
 tools/pairscan: tools/pairscan.c tools/corpus.c tools/corpus.h

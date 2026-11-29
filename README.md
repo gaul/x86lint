@@ -333,7 +333,8 @@ cd x86lint
 XED_PATH=/path/to/xed make all
 ```
 
-Run the unit suite and the ELF-driver smoke test with
+The driver links liblzma (`xz-devel` on Fedora, `liblzma-dev` on Debian) to
+read MiniDebugInfo. Run the unit suite and the ELF-driver smoke test with
 `XED_PATH=/path/to/xed make check`.
 
 The suite has three layers. `x86lint_test.c` assembles byte sequences and
@@ -468,7 +469,13 @@ summary line reports the restriction; pass `-A` (`--all-bytes`) to scan
 every byte anyway. The dynamic symbol table is never used for this -- it
 survives stripping but lists only exports, and scanning just those would
 silently miss almost all code -- so stripped binaries scan whole sections
-exactly as before. An unsized assembly label extends to the next function's
+exactly as before. The exception is a binary that kept MiniDebugInfo, the
+xz-compressed symbol table Fedora leaves in `.gnu_debugdata` for gdb: its
+`.symtab` holds every function `.dynsym` does not, and the two together are
+the binary's `.symtab` for the restriction, `-f`, attribution, `-p`, `-c` and
+`-n`, whose reports say the table came from there. On Fedora's libxul that
+is 313,772 functions where the exports are 2, and `-n` places 1,342,707 of its
+1,621,343 direct calls at a function's start where it placed none. An unsized assembly label extends to the next function's
 start, keeping coverage conservative.
 
 An instruction whose bytes a relocation will rewrite is excluded whatever the
@@ -1493,9 +1500,10 @@ names both flags and does not choose between them. The audit is informational
 and never sets the exit status: coverage is a policy choice rather than a
 defect at any level, and partial coverage is precisely what `-strong` means.
 
-Two things to know about the denominator. `.symtab` is preferred; where it has
-been stripped -- most distro binaries -- the audit measures over the function
-entries in `.eh_frame` instead and says so. An FDE is emitted for every
+Two things to know about the denominator. `.symtab` is preferred, or the
+MiniDebugInfo `.symtab` with `.dynsym` (see above); where neither is there --
+every Ubuntu binary -- the audit measures over the function entries in
+`.eh_frame` instead and says so. An FDE is emitted for every
 compiled function, internal or exported, and `strip` keeps it because the
 unwinder needs it. Against the `.symtab` that Fedora's MiniDebugInfo restores,
 the two tables give the same stack-protector share for libcrypto (13.2%),
@@ -1633,7 +1641,7 @@ without function boundaries there is no frame). A binary whose `.symtab`
 was stripped but that kept MiniDebugInfo -- the xz-compressed symbol tables
 Fedora leaves in `.gnu_debugdata` for gdb -- gets its ranges and names from
 there, which is what makes a distro library a per-function corpus; the tools
-link liblzma (`xz-devel`) for it, and the linter does not. Two functions that abut with
+link liblzma (`xz-devel`) for it, as the linter does. Two functions that abut with
 no padding between them are two ranges: until 2026-11 the loader merged them,
 which the pair and distance tools barely noticed and a per-function tool
 could not survive. The workflow behind several

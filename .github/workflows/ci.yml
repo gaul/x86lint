@@ -24,8 +24,12 @@ jobs:
       # compare its report snapshots. Install before checkout so
       # actions/checkout finds git and does a real clone instead of the
       # REST-API tarball fallback. clang is for rwfuzz's second assembler.
+      # xz-devel is the liblzma the driver reads MiniDebugInfo with, and xz
+      # and binutils build driver_test.sh's MiniDebugInfo fixture.
       - name: Install build dependencies
-        run: dnf install -y gcc gcc-c++ clang make git python3 diffutils
+        run: >
+          dnf install -y gcc gcc-c++ clang make git python3 diffutils
+          xz xz-devel binutils
 
       - uses: actions/checkout@v7
 

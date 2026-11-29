@@ -15,6 +15,7 @@
  */
 
 #include <elf.h>
+#include <lzma.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -485,6 +486,163 @@ static uint8_t *load_section(FILE *f, const Elf64_Shdr *shdr,
         buf = NULL;
     }
     return buf;
+}
+
+// Decompress an xz stream into a fresh buffer, or return NULL.
+static uint8_t *xz_decompress(const uint8_t *in, size_t in_size,
+                              size_t *out_size)
+{
+    lzma_stream strm = LZMA_STREAM_INIT;
+    if (lzma_stream_decoder(&strm, UINT64_MAX, LZMA_CONCATENATED) != LZMA_OK) {
+        return NULL;
+    }
+    size_t cap = in_size * 8 + 4096, len = 0;
+    uint8_t *out = malloc(cap);
+    if (out == NULL) {
+        lzma_end(&strm);
+        return NULL;
+    }
+    strm.next_in = in;
+    strm.avail_in = in_size;
+    lzma_ret ret;
+    for (;;) {
+        if (len == cap) {
+            uint8_t *grown = realloc(out, cap * 2);
+            if (grown == NULL) {
+                free(out);
+                lzma_end(&strm);
+                return NULL;
+            }
+            out = grown;
+            cap *= 2;
+        }
+        strm.next_out = out + len;
+        strm.avail_out = cap - len;
+        ret = lzma_code(&strm, LZMA_FINISH);
+        len = cap - strm.avail_out;
+        if (ret != LZMA_OK) {
+            break;
+        }
+    }
+    lzma_end(&strm);
+    if (ret != LZMA_STREAM_END) {
+        free(out);
+        return NULL;
+    }
+    *out_size = len;
+    return out;
+}
+
+// MiniDebugInfo. Fedora strips .symtab from every binary it ships and keeps
+// an xz-compressed ELF holding the function symbols in .gnu_debugdata, which
+// gdb reads for backtraces and the tools in tools/ already read. Its symbols
+// carry the vaddrs the file's own .symtab would have, so where the file has
+// none they stand in for it: Fedora's libxul exports 2 functions and its
+// MiniDebugInfo names 313,772. Appends the inner .symtab's sized-or-not
+// defined function symbols to *funcs, with their string table copied into
+// *strtabs so the names outlive the decompressed image, and returns how many
+// were added: 0 where there is no .gnu_debugdata, -1 on allocation failure,
+// and -2 when the section is there but will not decode or parse, which the
+// caller reports rather than mistake for its absence.
+static long load_minidebug_funcs(FILE *f, const Elf64_Shdr *shdrs,
+                                 uint64_t shnum, const char *shstrtab,
+                                 uint64_t shstrtab_size, uint64_t file_size,
+                                 struct func_sym **funcs, size_t *nfuncs,
+                                 char ***strtabs, size_t *nstrtabs)
+{
+    const Elf64_Shdr *dd = NULL;
+    for (uint64_t i = 0; shstrtab != NULL && i < shnum; ++i) {
+        if (shdrs[i].sh_type == SHT_PROGBITS &&
+            shdrs[i].sh_name < shstrtab_size &&
+            strcmp(shstrtab + shdrs[i].sh_name, ".gnu_debugdata") == 0) {
+            dd = &shdrs[i];
+            break;
+        }
+    }
+    if (dd == NULL || dd->sh_size == 0) {
+        return 0;
+    }
+    uint8_t *packed = load_section(f, dd, file_size);
+    if (packed == NULL) {
+        return -2;
+    }
+    size_t len = 0;
+    uint8_t *img = xz_decompress(packed, dd->sh_size, &len);
+    free(packed);
+    if (img == NULL) {
+        return -2;
+    }
+    long added = -2;
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *) img;
+    if (len < sizeof(*eh) || memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
+        eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh->e_shentsize != sizeof(Elf64_Shdr) || eh->e_shoff > len ||
+        eh->e_shnum > (len - eh->e_shoff) / sizeof(Elf64_Shdr)) {
+        goto done;
+    }
+    const Elf64_Shdr *ish = (const Elf64_Shdr *) (img + eh->e_shoff);
+    uint64_t ishnum = eh->e_shnum;
+    added = 0;
+    for (uint64_t i = 0; i < ishnum; ++i) {
+        const Elf64_Shdr *sym = &ish[i];
+        if (sym->sh_type != SHT_SYMTAB) {
+            continue;
+        }
+        if (sym->sh_entsize != sizeof(Elf64_Sym) || sym->sh_offset > len ||
+            sym->sh_size > len - sym->sh_offset || sym->sh_link >= ishnum ||
+            ish[sym->sh_link].sh_offset > len ||
+            ish[sym->sh_link].sh_size > len - ish[sym->sh_link].sh_offset ||
+            ish[sym->sh_link].sh_size == 0) {
+            added = -2;
+            goto done;
+        }
+        const Elf64_Shdr *str = &ish[sym->sh_link];
+        char *strs = malloc(str->sh_size);
+        if (strs == NULL) {
+            added = -1;
+            goto done;
+        }
+        memcpy(strs, img + str->sh_offset, str->sh_size);
+        strs[str->sh_size - 1] = '\0';     // bound every name
+        char **g = realloc(*strtabs, (*nstrtabs + 1) * sizeof(**strtabs));
+        if (g == NULL) {
+            free(strs);
+            added = -1;
+            goto done;
+        }
+        *strtabs = g;
+        (*strtabs)[(*nstrtabs)++] = strs;
+        size_t nsyms = sym->sh_size / sizeof(Elf64_Sym);
+        if (nsyms == 0) {
+            break;
+        }
+        struct func_sym *grown = realloc(*funcs,
+            (*nfuncs + nsyms) * sizeof(**funcs));
+        if (grown == NULL) {
+            added = -1;
+            goto done;
+        }
+        *funcs = grown;
+        for (size_t k = 0; k < nsyms; ++k) {
+            Elf64_Sym y;
+            memcpy(&y, img + sym->sh_offset + k * sizeof(y), sizeof(y));
+            unsigned type = ELF64_ST_TYPE(y.st_info);
+            if ((type != STT_FUNC && type != STT_GNU_IFUNC) ||
+                y.st_shndx == SHN_UNDEF) {
+                continue;
+            }
+            struct func_sym *fs = &(*funcs)[(*nfuncs)++];
+            fs->value = y.st_value;
+            fs->size = y.st_size;
+            fs->shndx = y.st_shndx;
+            fs->name = y.st_name < str->sh_size ? strs + y.st_name : NULL;
+            ++added;
+        }
+        break;      // one .symtab, as in the file's own
+    }
+done:
+    free(img);
+    return added;
 }
 
 // One byte per byte of section `shndx`, nonzero where a relocation field
@@ -2954,6 +3112,51 @@ int main(int argc, char **argv)
         }
     }
 
+    // Section names, for the per-section banner -v prints. Findings carry an
+    // offset into the section being scanned, which on a binary with one
+    // executable section reads like a file offset but on several -- a
+    // BOLT-processed library keeps its unmoved functions in .bolt.org.text
+    // beside the ones it moved into .text -- is ambiguous without knowing
+    // which section it belongs to. -e needs it too, to identify .init and
+    // .fini by name, and --json names the section in every finding.
+    //
+    // The scan proper now needs it as well, to skip the linker's import glue
+    // (see is_linker_stub_section), so the table is read for every run rather
+    // than for those callers alone -- it was loaded only under -v, -e, -i and
+    // --json, which silently disabled that exclusion in exactly the plain
+    // invocation it exists for. A failure to read it still costs only the
+    // names: a nameless section is scanned, which is the old behaviour and
+    // the conservative direction. e_shstrndx holds
+    // SHN_XINDEX when the real index does not fit, with the value in section
+    // header 0's sh_link (the same overflow convention as e_shnum).
+    if (shnum != 0) {
+        uint64_t strndx = ehdr.e_shstrndx;
+        if (strndx == SHN_XINDEX) {
+            Elf64_Shdr shdr0;
+            if (read_at(f, (long) ehdr.e_shoff, &shdr0, sizeof(shdr0))) {
+                strndx = shdr0.sh_link;
+            } else {
+                strndx = SHN_UNDEF;
+            }
+        }
+        Elf64_Shdr strhdr;
+        if (strndx != SHN_UNDEF && strndx < shnum &&
+            read_at(f, (long) (ehdr.e_shoff + strndx * sizeof(strhdr)),
+                    &strhdr, sizeof(strhdr)) &&
+            strhdr.sh_size != 0 && strhdr.sh_offset <= file_size &&
+            strhdr.sh_size <= file_size - strhdr.sh_offset) {
+            shstrtab = malloc(strhdr.sh_size);
+            if (shstrtab != NULL &&
+                read_at(f, (long) strhdr.sh_offset, shstrtab, strhdr.sh_size)) {
+                shstrtab_size = strhdr.sh_size;
+                shstrtab[strhdr.sh_size - 1] = '\0';    // bound every lookup
+            } else {
+                free(shstrtab);
+                shstrtab = NULL;
+            }
+        }
+    }
+
     // Load the function ranges from the symbol table, if the binary kept
     // one. Only SHT_SYMTAB qualifies for the default restriction: the
     // dynamic table survives stripping but lists exported functions only,
@@ -2979,23 +3182,48 @@ int main(int argc, char **argv)
     // against functions, so they want ranges on the same terms -- .symtab,
     // else the exports -- and say which they got; the sweep itself still
     // covers every byte.
+    // A linked image stripped of .symtab may still carry one in its
+    // MiniDebugInfo (see load_minidebug_funcs), and where it does that table
+    // is the binary's .symtab for every purpose here -- the restriction, -f,
+    // attribution and the three function-table reports alike -- because its
+    // symbols are the ones the stripped table held. The reports name it, so
+    // a reader can tell which table they got.
+    bool load_syms = (!scan_all && !census && !jcc_audit && !thunk_audit) ||
+        fname != NULL || prop_audit || const_census || inline_census;
     bool have_symtab = false;
-    for (uint64_t i = 0; (prop_audit || const_census || inline_census) &&
-                         i < shnum; ++i) {
-        Elf64_Shdr sh;
-        if (!read_at(f, (long) (ehdr.e_shoff + i * sizeof(sh)), &sh,
-                     sizeof(sh))) {
-            break;
-        }
-        if (sh.sh_type == SHT_SYMTAB && sh.sh_size != 0) {
+    for (uint64_t i = 0; i < shnum; ++i) {
+        if (shdrs[i].sh_type == SHT_SYMTAB && shdrs[i].sh_size != 0) {
             have_symtab = true;
             break;
         }
     }
-    bool use_dynsym = fname != NULL ||
+    bool symtab_mini = false;
+    if (load_syms && !have_symtab && ehdr.e_type != ET_REL) {
+        long got = load_minidebug_funcs(f, shdrs, shnum, shstrtab,
+            shstrtab_size, file_size, &funcs, &nfuncs, &strtabs, &nstrtabs);
+        if (got == -1) {
+            fprintf(stderr, "%s: failed to allocate the MiniDebugInfo "
+                "symbols\n", path);
+            goto out;
+        }
+        if (got == -2) {
+            fprintf(stderr, "%s: warning: .gnu_debugdata does not decode as "
+                "MiniDebugInfo; its symbols are not used\n", path);
+        }
+        if (got > 0) {
+            have_symtab = true;
+            symtab_mini = true;
+        }
+    }
+    // Fedora's MiniDebugInfo leaves out every symbol .dynsym already holds
+    // (find-debuginfo keeps only the function symbols nm does not list as
+    // dynamic), so with it the table is the two together: bash's 1,995
+    // there and its 1,763 exports.
+    const char *symtab_name = symtab_mini
+        ? ".gnu_debugdata (MiniDebugInfo) and .dynsym" : ".symtab";
+    bool use_dynsym = fname != NULL || symtab_mini ||
         ((prop_audit || const_census || inline_census) && !have_symtab);
-    if ((!scan_all && !census && !jcc_audit && !thunk_audit) ||
-        fname != NULL || prop_audit || const_census || inline_census) {
+    if (load_syms) {
         // An ET_REL symbol's value is an offset into its own section, so
         // placing it needs that section's address; remember them all while
         // the headers are being read anyway. Only ET_REL asks.
@@ -3217,51 +3445,6 @@ int main(int argc, char **argv)
     if (inline_census && callees == NULL) {
         callees = attr;
         ncallees = nattr;
-    }
-
-    // Section names, for the per-section banner -v prints. Findings carry an
-    // offset into the section being scanned, which on a binary with one
-    // executable section reads like a file offset but on several -- a
-    // BOLT-processed library keeps its unmoved functions in .bolt.org.text
-    // beside the ones it moved into .text -- is ambiguous without knowing
-    // which section it belongs to. -e needs it too, to identify .init and
-    // .fini by name, and --json names the section in every finding.
-    //
-    // The scan proper now needs it as well, to skip the linker's import glue
-    // (see is_linker_stub_section), so the table is read for every run rather
-    // than for those callers alone -- it was loaded only under -v, -e, -i and
-    // --json, which silently disabled that exclusion in exactly the plain
-    // invocation it exists for. A failure to read it still costs only the
-    // names: a nameless section is scanned, which is the old behaviour and
-    // the conservative direction. e_shstrndx holds
-    // SHN_XINDEX when the real index does not fit, with the value in section
-    // header 0's sh_link (the same overflow convention as e_shnum).
-    if (shnum != 0) {
-        uint64_t strndx = ehdr.e_shstrndx;
-        if (strndx == SHN_XINDEX) {
-            Elf64_Shdr shdr0;
-            if (read_at(f, (long) ehdr.e_shoff, &shdr0, sizeof(shdr0))) {
-                strndx = shdr0.sh_link;
-            } else {
-                strndx = SHN_UNDEF;
-            }
-        }
-        Elf64_Shdr strhdr;
-        if (strndx != SHN_UNDEF && strndx < shnum &&
-            read_at(f, (long) (ehdr.e_shoff + strndx * sizeof(strhdr)),
-                    &strhdr, sizeof(strhdr)) &&
-            strhdr.sh_size != 0 && strhdr.sh_offset <= file_size &&
-            strhdr.sh_size <= file_size - strhdr.sh_offset) {
-            shstrtab = malloc(strhdr.sh_size);
-            if (shstrtab != NULL &&
-                read_at(f, (long) strhdr.sh_offset, shstrtab, strhdr.sh_size)) {
-                shstrtab_size = strhdr.sh_size;
-                shstrtab[strhdr.sh_size - 1] = '\0';    // bound every lookup
-            } else {
-                free(shstrtab);
-                shstrtab = NULL;
-            }
-        }
     }
 
     // -p's denominator on a stripped binary. The exports in .dynsym are a
@@ -3866,7 +4049,7 @@ int main(int argc, char **argv)
                 printf("  functions: none (no sized function symbols), so "
                     "repeats were not counted\n");
             } else if (have_symtab) {
-                printf("  functions: %zu sized from .symtab\n", nattr);
+                printf("  functions: %zu sized from %s\n", nattr, symtab_name);
             } else {
                 printf("  functions: %zu exported in .dynsym (.symtab is "
                     "stripped, so the code in no function goes without a "
@@ -3890,9 +4073,10 @@ int main(int argc, char **argv)
             } else if (fname != NULL) {
                 printf("  functions: %zu sized from %s as callees; call "
                     "sites scanned in the %zu named by -f\n", ncallees,
-                    have_symtab ? ".symtab" : ".dynsym", nattr);
+                    have_symtab ? symtab_name : ".dynsym", nattr);
             } else if (have_symtab) {
-                printf("  functions: %zu sized from .symtab\n", ncallees);
+                printf("  functions: %zu sized from %s\n", ncallees,
+                    symtab_name);
             } else {
                 printf("  functions: %zu exported in .dynsym (.symtab is "
                     "stripped, so a call to any other function is a call to "
@@ -3990,11 +4174,18 @@ int main(int argc, char **argv)
     if (prop_audit) {
         struct named_symbols named;
         find_named_symbols(f, &ehdr, shnum, file_size, &named);
+        // A handler the image defines itself (a static binary's) is a local
+        // symbol, which strip takes and MiniDebugInfo keeps.
+        for (size_t s = 0; symtab_mini && !named.stack_chk_fail &&
+                           s < nfuncs; ++s) {
+            named.stack_chk_fail = funcs[s].name != NULL &&
+                strcmp(funcs[s].name, "__stack_chk_fail") == 0;
+        }
         x86lint_build_set_evidence(prop_data, named.stack_chk_fail);
         x86lint_build_print(prop_data, verbose);
         if (x86lint_build_functions(prop_data) != 0) {
-            printf("  measured over %s\n", have_symtab
-                ? "the function symbols in .symtab"
+            printf("  measured over %s%s\n", have_symtab
+                ? "the function symbols in " : "", have_symtab ? symtab_name
                 : prop_fdes
                 ? "the function entries in .eh_frame (.symtab is stripped)"
                 : "the exported functions in .dynsym (.symtab is stripped "

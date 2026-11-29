@@ -1186,6 +1186,21 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
     exit 2
 fi
 
+# MiniDebugInfo, made the way Fedora's find-debuginfo makes it: the symbols of
+# a debug-only copy, xz-compressed into .gnu_debugdata of the stripped binary.
+# canaryjunk carries a .gnu_debugdata that is not xz at all.
+if ! objcopy --only-keep-debug "$dir/canary" "$dir/canary.debug" ||
+   ! xz -c "$dir/canary.debug" >"$dir/canary.debug.xz" ||
+   ! strip --strip-all -o "$dir/canarystrip" "$dir/canary" ||
+   ! objcopy --add-section .gnu_debugdata="$dir/canary.debug.xz" \
+        "$dir/canarystrip" "$dir/canarymini" ||
+   ! printf 'not xz' >"$dir/junk" ||
+   ! objcopy --add-section .gnu_debugdata="$dir/junk" \
+        "$dir/canarystrip" "$dir/canaryjunk"; then
+    echo "driver_test.sh: MiniDebugInfo fixture build failed" >&2
+    exit 2
+fi
+
 # Findings fixture, default scan: the trailing out-of-function xchg is
 # masked, so one finding over the four in-function instructions.
 run 1 "$dir/finding"
@@ -1719,6 +1734,27 @@ expect '^  measured over the function entries in \.eh_frame \(\.symtab is stripp
 # functions reads it, and the other %gs read is an ordinary per-CPU variable.
 run 0 -p "$dir/canarygs.o"
 expect '^  stack protector: 1 of 2 functions \(50\.0%\) -- -fstack-protector or -strong$'
+
+# Stripped, the canary binary has no function table left: no .symtab, no
+# .eh_frame, no exports. Its MiniDebugInfo restores the four functions, and
+# the handler the binary defines itself, which strip took with .symtab.
+run 0 -p "$dir/canarystrip"
+expect '^build properties: 0 functions examined$'
+run 0 -p "$dir/canarymini"
+expect '^build properties: 4 functions examined$'
+expect '^  stack protector: 2 of 4 functions \(50\.0%\) -- -fstack-protector or -strong$'
+expect '^  measured over the function symbols in \.gnu_debugdata \(MiniDebugInfo\) and \.dynsym$'
+# The MiniDebugInfo table is the binary's .symtab for -f too, which names a
+# function no export does.
+run 2 -f fn3 "$dir/canarystrip"
+expect "no sized function symbol named 'fn3'"
+run 0 -f fn3 "$dir/canarymini"
+expect "^scan restricted to function 'fn3': 1 site, 10 bytes$"
+# A .gnu_debugdata that does not decode is said to be ignored, not mistaken
+# for a binary without one.
+run 0 -p "$dir/canaryjunk"
+expect 'warning: \.gnu_debugdata does not decode as MiniDebugInfo; its symbols are not used$'
+expect '^build properties: 0 functions examined$'
 
 # Nothing reads the guard at all.
 run 0 -p "$dir/clean"

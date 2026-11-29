@@ -9,7 +9,10 @@ endif
 
 CFLAGS = -g -Wall -fPIC
 
-%.o: %.c
+# Every top-level object (x86lint.o, main.o, x86lint_test.o) includes
+# x86lint.h, so a change to it must rebuild them all: a stale object compiled
+# against an old struct layout or enum links cleanly and fails at run time.
+%.o: %.c x86lint.h
 	$(CC) $(CFLAGS) -I ${XED_PATH}/kits/xed-install/include/ -c $< -o $@
 
 lib: x86lint.o

@@ -1538,6 +1538,39 @@ schedules it wherever the register pressure allows, and the first version of
 this measured only the first dozen instructions of each function, which
 undercounted `/bin/bash` by 35%.
 
+### Compiler fingerprints and languages
+
+Fedora strips `.comment`, so which compiler built a binary has to come from
+its bytes. Two habits survive stripping and differ between GCC and LLVM
+(clang, rustc). The stack-protector check decides wherever there is one:
+GCC compares with `sub reg, %fs:0x28`, LLVM reloads the guard and compares
+registers, at `-O2` and `-Os` alike. Without a canary, GCC adds 1 where LLVM
+emits `inc` -- libLLVM has 106,862 `inc r32` to 152 `add $1`. But GCC and Go
+emit `inc` too, GCC in code it optimizes for size (`-Os`,
+`__attribute__((cold))`, the `.cold` half of a PGO split), so INC/DEC alone
+is its own class and not an LLVM verdict. Each function falls in one class,
+weighed by functions and by instructions:
+
+```console
+$ ./x86lint -p /usr/lib64/firefox/libxul.so | sed -n '/fingerprints/,/unmangled/p'
+  compiler fingerprints:
+    GCC (SUB-checked canary, or ADD/SUB 1): 91339 functions (29.1%), 13221382 instructions (50.9%)
+    LLVM (canary reloaded for the check): 0 functions (0.0%), 0 instructions (0.0%)
+    INC/DEC only (LLVM, Go, GCC optimizing for size, or assembly): 29575 functions (9.4%), 6879366 instructions (26.5%)
+    ADD/SUB 1 and INC/DEC: 371 functions (0.1%), 378053 instructions (1.5%)
+    no fingerprint: 192487 functions (61.3%), 5485886 instructions (21.1%)
+  languages by symbol mangling:
+    C++ (_Z): 263439 functions, 16753969 instructions (64.5%)
+    Rust (_R, or _ZN with a 17h hash): 41280 functions, 7958736 instructions (30.7%)
+    unmangled (C, Go, assembly): 9053 functions, 1251982 instructions (4.8%)
+```
+
+Fedora's libxul is GCC-built C++ and LLVM-built Rust, and no function has
+an LLVM-style canary because Rust emits none. The local clang-built libxul
+reads the converse: 90,331 functions LLVM, 102 (0.1% of the instructions)
+GCC. The languages line needs names, so it appears only over `.symtab` or
+MiniDebugInfo; its Rust count matches `tools/split.py`'s exactly.
+
 ### Frame pointers
 
 A `push rbp` immediately followed by `mov rbp, rsp`, near enough the entry to

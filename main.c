@@ -2894,6 +2894,41 @@ static const struct option_spec *option_match(const char *arg,
     return NULL;
 }
 
+// The source language a function symbol's mangling names, for -p beside the
+// compiler fingerprint: Rust (v0 `_R`, or legacy `_ZN...17h<16 hex>E`, as
+// tools/split.py classifies), C++ (`_Z`), or unmangled -- C, Go, assembly.
+enum symbol_language { LANG_CXX, LANG_RUST, LANG_UNMANGLED, LANG_KINDS };
+
+static enum symbol_language symbol_language(const char *name)
+{
+    if (name == NULL) {
+        return LANG_UNMANGLED;
+    }
+    if (strncmp(name, "_R", 2) == 0) {
+        return LANG_RUST;
+    }
+    if (strncmp(name, "_Z", 2) != 0) {
+        return LANG_UNMANGLED;
+    }
+    // Legacy Rust: a _ZN path ending in the 17h hash and E, before any
+    // compiler suffix such as .llvm.NNN.
+    const char *h = NULL;
+    for (const char *p = strstr(name, "17h"); p != NULL; p = strstr(p + 1, "17h")) {
+        h = p;
+    }
+    if (strncmp(name, "_ZN", 3) == 0 && h != NULL) {
+        bool hex = true;
+        for (int k = 0; k < 16 && hex; ++k) {
+            char c = h[3 + k];
+            hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        }
+        if (hex && h[19] == 'E' && (h[20] == '\0' || h[20] == '.')) {
+            return LANG_RUST;
+        }
+    }
+    return LANG_CXX;
+}
+
 // ==== --json for the verdict reports ===================================
 //
 // Each report the run asked for becomes one object in the file's document,
@@ -3042,7 +3077,8 @@ static const char *build_verdict_key(enum x86lint_build_verdict v)
 }
 
 static void json_properties(const x86lint_build *b, bool chk_fail_named,
-                            const char *table)
+                            const char *table, const size_t *lang_funcs,
+                            const size_t *lang_insns)
 {
     static const struct {
         enum x86lint_build_prop prop;
@@ -3058,6 +3094,33 @@ static void json_properties(const x86lint_build *b, bool chk_fail_named,
         printf(", \"%s\": {\"count\": %zu, \"verdict\": \"%s\"}",
             props[k].key, x86lint_build_count(b, props[k].prop),
             build_verdict_key(x86lint_build_verdict(b, props[k].prop)));
+    }
+    static const char *const fp_key[X86LINT_FP_CLASSES] = {
+        "gcc", "llvm", "inc_dec_only", "mixed", "none",
+    };
+    printf(", \"instructions\": %zu, \"fingerprints\": {",
+        x86lint_build_instructions(b));
+    for (int k = 0; k < X86LINT_FP_CLASSES; ++k) {
+        printf("%s\"%s\": {\"functions\": %zu, \"instructions\": %zu}",
+            k == 0 ? "" : ", ", fp_key[k],
+            x86lint_build_fingerprint_functions(b,
+                (enum x86lint_build_fingerprint) k),
+            x86lint_build_fingerprint_instructions(b,
+                (enum x86lint_build_fingerprint) k));
+    }
+    printf("}, \"languages\": ");
+    if (lang_funcs == NULL) {
+        printf("null");
+    } else {
+        static const char *const lang_key[LANG_KINDS] = {
+            "cxx", "rust", "unmangled",
+        };
+        printf("{");
+        for (int k = 0; k < LANG_KINDS; ++k) {
+            printf("%s\"%s\": {\"functions\": %zu, \"instructions\": %zu}",
+                k == 0 ? "" : ", ", lang_key[k], lang_funcs[k], lang_insns[k]);
+        }
+        printf("}");
     }
     printf("}");
 }
@@ -3154,6 +3217,9 @@ static int lint_file(const char *path)
     size_t nprop_funcs = 0;
     bool prop_fdes = false;             // prop_funcs is its own, from FDEs
     bool prop_chk_fail = false;         // -p: __stack_chk_fail is named
+    size_t lang_funcs[LANG_KINDS] = {0};    // -p: functions by mangling
+    size_t lang_insns[LANG_KINDS] = {0};
+    bool prop_named = false;            // -p's table carries names
     struct endbr_report erep;           // -e's verdict, for --json
     memset(&erep, 0, sizeof(erep));
     bool isa_have_needed = false;       // -i: the GNU property ISA words
@@ -3983,8 +4049,21 @@ static int lint_file(const char *path)
                 }
                 uint64_t n = size > shdr.sh_size - off
                     ? shdr.sh_size - off : size;
-                x86lint_build_scan_function_guard(prop_data, buf + off, n,
-                    guard_map != NULL ? guard_map + off : NULL);
+                size_t insns = x86lint_build_scan_function_guard(prop_data,
+                    buf + off, n, guard_map != NULL ? guard_map + off : NULL);
+                // The language of the group: Rust if any alias says so, else
+                // C++ if any is mangled, else unmangled.
+                enum symbol_language lang = LANG_UNMANGLED;
+                for (size_t a = s; a < e; ++a) {
+                    enum symbol_language l =
+                        symbol_language(prop_funcs[a].name);
+                    if (l == LANG_RUST ||
+                        (l == LANG_CXX && lang == LANG_UNMANGLED)) {
+                        lang = l;
+                    }
+                }
+                lang_funcs[lang]++;
+                lang_insns[lang] += insns;
             }
             free(guard_map);
         }
@@ -4335,6 +4414,24 @@ static int lint_file(const char *path)
         if (!json) {
             x86lint_build_print(prop_data, verbose);
         }
+        // Names exist only in a symbol table; FDEs and the exports-only
+        // .dynsym fallback say nothing worth tallying about languages.
+        prop_named = have_symtab;
+        if (!json && prop_named && x86lint_build_functions(prop_data) != 0) {
+            static const char *const lang_label[LANG_KINDS] = {
+                "C++ (_Z)", "Rust (_R, or _ZN with a 17h hash)",
+                "unmangled (C, Go, assembly)",
+            };
+            printf("  languages by symbol mangling:\n");
+            for (int k = 0; k < LANG_KINDS; ++k) {
+                printf("    %s: %zu function%s, %zu instructions (%.1f%%)\n",
+                    lang_label[k], lang_funcs[k], lang_funcs[k] == 1 ? "" : "s",
+                    lang_insns[k], x86lint_build_instructions(prop_data) != 0
+                        ? 100.0 * (double) lang_insns[k] /
+                          (double) x86lint_build_instructions(prop_data)
+                        : 0.0);
+            }
+        }
         if (!json && x86lint_build_functions(prop_data) != 0) {
             printf("  measured over %s%s\n", have_symtab
                 ? "the function symbols in " : "", have_symtab ? symtab_name
@@ -4403,7 +4500,9 @@ static int lint_file(const char *path)
         if (prop_audit) {
             json_properties(prop_data, prop_chk_fail,
                 !have_symtab ? (prop_fdes ? "eh_frame" : "dynsym")
-                : symtab_mini ? "minidebuginfo" : "symtab");
+                : symtab_mini ? "minidebuginfo" : "symtab",
+                prop_named ? lang_funcs : NULL,
+                prop_named ? lang_insns : NULL);
         }
         if (thunk_audit) {
             json_thunks(thunk_data);

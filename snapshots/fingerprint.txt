@@ -1,0 +1,15 @@
+build properties: 7 functions examined
+  stack protector: 2 of 7 functions (28.6%) -- -fstack-protector or -strong
+  frame pointers: 0 of 7 functions (0.0%) -- omitted (-fomit-frame-pointer, the default at -O2)
+  compiler fingerprints:
+    GCC (SUB-checked canary, or ADD/SUB 1): 2 functions (28.6%), 5 instructions (29.4%)
+    LLVM (canary reloaded for the check): 1 function (14.3%), 4 instructions (23.5%)
+    INC/DEC only (LLVM, Go, GCC optimizing for size, or assembly): 1 function (14.3%), 2 instructions (11.8%)
+    ADD/SUB 1 and INC/DEC: 1 function (14.3%), 3 instructions (17.6%)
+    no fingerprint: 2 functions (28.6%), 3 instructions (17.6%)
+  languages by symbol mangling:
+    C++ (_Z): 1 function, 2 instructions (11.8%)
+    Rust (_R, or _ZN with a 17h hash): 2 functions, 6 instructions (35.3%)
+    unmangled (C, Go, assembly): 4 functions, 9 instructions (52.9%)
+  measured over the function symbols in .symtab
+exit status: 0

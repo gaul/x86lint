@@ -1240,9 +1240,39 @@ void x86lint_build_scan_function(x86lint_build *build, const uint8_t *inst,
 // reads the guard. Such a read is evidence of protection on its own, with or
 // without __stack_chk_fail named: only the boot code sets the guard, and it
 // writes it. Fedora's kvm.ko read 0 protected functions without the map.
-void x86lint_build_scan_function_guard(x86lint_build *build,
-                                       const uint8_t *inst, size_t len,
-                                       const uint8_t *guard);
+// Returns the instructions decoded, so a caller can weigh its own per-function
+// classes (the driver's languages) by them.
+size_t x86lint_build_scan_function_guard(x86lint_build *build,
+                                         const uint8_t *inst, size_t len,
+                                         const uint8_t *guard);
+
+// Which compiler family a function's code looks like, from two habits that
+// differ between GCC and LLVM (clang, rustc) and survive stripping, which
+// .comment does not on Fedora. The stack-protector check is decisive: GCC
+// compares with `sub reg, fs:[0x28]` (`xor` before GCC 4.8), LLVM reloads the
+// guard and compares registers, at -O2 and -Os alike. Without a canary, GCC
+// adds or subtracts 1 where LLVM emits INC or DEC -- libLLVM has 106,862
+// INC r32 to 152 ADD 1, a GCC-built bash the converse -- but GCC emits INC
+// too in code it optimizes for size (-Os, __attribute__((cold)), the .cold
+// half of a PGO split), so INC/DEC alone is a class of its own and not an
+// LLVM verdict. A statistic over the functions, never a claim about the
+// binary: a mixed-language library is meant to come out mixed.
+enum x86lint_build_fingerprint {
+    X86LINT_FP_GCC,         // SUB-checked canary, or ADD/SUB 1 and no INC/DEC
+    X86LINT_FP_LLVM,        // canary reloaded for the check
+    X86LINT_FP_INCDEC,      // INC/DEC and no ADD/SUB 1: LLVM, Go, GCC for
+                            // size, or hand-written assembly
+    X86LINT_FP_MIXED,       // ADD/SUB 1 and INC/DEC, no canary to decide
+    X86LINT_FP_NONE,        // none of the habits
+};
+
+#define X86LINT_FP_CLASSES (X86LINT_FP_NONE + 1)
+
+size_t x86lint_build_fingerprint_functions(const x86lint_build *build,
+                                           enum x86lint_build_fingerprint fp);
+size_t x86lint_build_fingerprint_instructions(
+    const x86lint_build *build, enum x86lint_build_fingerprint fp);
+size_t x86lint_build_instructions(const x86lint_build *build);
 
 // Corroboration from the container: whether the image names
 // __stack_chk_fail, which a protected function calls when the guard does not

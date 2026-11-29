@@ -881,6 +881,62 @@ percpu_read:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# fingerprint: one function per compiler-fingerprint class, named so that the
+# manglings cover the three languages -p tallies. gcc_check compares the guard
+# by SUB, as GCC does at every level; _ZN...17h...E reloads it for a CMP, as
+# LLVM does; _Z5add_1v adds 1 the GCC way and _R...inc increments the LLVM
+# way; both_ways does both, and plain does neither. The handler is defined so
+# the image names one.
+cat >"$dir/fingerprint.s" <<'EOF'
+    .text
+    .globl _start
+    .type _start, @function
+_start:
+    .byte 0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00  # mov rax, fs:0x28
+    .byte 0x64, 0x48, 0x2b, 0x14, 0x25, 0x28, 0x00, 0x00, 0x00  # sub rdx, fs:0x28
+    .byte 0xc3
+    .size _start, . - _start
+    .globl _ZN4core3fmt5write17h0123456789abcdefE
+    .type _ZN4core3fmt5write17h0123456789abcdefE, @function
+_ZN4core3fmt5write17h0123456789abcdefE:
+    .byte 0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00  # mov rax, fs:0x28
+    .byte 0x64, 0x48, 0x8b, 0x0c, 0x25, 0x28, 0x00, 0x00, 0x00  # mov rcx, fs:0x28
+    .byte 0x48, 0x39, 0xc8                                      # cmp rax, rcx
+    .byte 0xc3
+    .size _ZN4core3fmt5write17h0123456789abcdefE, . - _ZN4core3fmt5write17h0123456789abcdefE
+    .globl _Z5add_1v
+    .type _Z5add_1v, @function
+_Z5add_1v:
+    .byte 0x83, 0xc0, 0x01                                      # add eax, 1
+    .byte 0xc3
+    .size _Z5add_1v, . - _Z5add_1v
+    .globl _RNvCs1234_5crate3inc
+    .type _RNvCs1234_5crate3inc, @function
+_RNvCs1234_5crate3inc:
+    .byte 0xff, 0xc0                                            # inc eax
+    .byte 0xc3
+    .size _RNvCs1234_5crate3inc, . - _RNvCs1234_5crate3inc
+    .globl both_ways
+    .type both_ways, @function
+both_ways:
+    .byte 0x83, 0xc0, 0x01                                      # add eax, 1
+    .byte 0xff, 0xc9                                            # dec ecx
+    .byte 0xc3
+    .size both_ways, . - both_ways
+    .globl plain
+    .type plain, @function
+plain:
+    .byte 0x31, 0xc0                                            # xor eax, eax
+    .byte 0xc3
+    .size plain, . - plain
+    .globl __stack_chk_fail
+    .type __stack_chk_fail, @function
+__stack_chk_fail:
+    .byte 0xc3
+    .size __stack_chk_fail, . - __stack_chk_fail
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # framePtr: three functions, of which one establishes a frame pointer the way a
 # compiler does, one opens with Go's stack-growth check before the same pair
 # (which a window of zero instructions would miss, as it missed 79% of
@@ -1126,7 +1182,7 @@ EOF
 
 for f in finding clean bmi notrack census isanote perfunc target advisory \
          jccpad jccraw jccmixed canary canarysetup frameptr deadcmp regs \
-         consts inline; do
+         consts inline fingerprint; do
     if ! cc -nostdlib -static -Wl,--build-id=none \
             -o "$dir/$f" "$dir/$f.s"; then
         echo "driver_test.sh: fixture build failed" >&2
@@ -1794,6 +1850,27 @@ run 0 -p "$dir/canaryjunk"
 expect 'warning: \.gnu_debugdata does not decode as MiniDebugInfo; its symbols are not used$'
 expect '^build properties: 0 functions examined$'
 
+# The compiler fingerprint, one function per class: the SUB-checked canary
+# and the ADD 1 are GCC's (with the handler, 3 of 7), the reloaded canary
+# LLVM's, INC alone and ADD-with-DEC their own classes, and two functions
+# show none. The manglings sort the same seven by language.
+run 0 -p "$dir/fingerprint"
+expect '^  compiler fingerprints:$'
+expect '^    GCC \(SUB-checked canary, or ADD/SUB 1\): 2 functions \(28\.6%\), '
+expect '^    LLVM \(canary reloaded for the check\): 1 function \(14\.3%\), '
+expect '^    INC/DEC only \(LLVM, Go, GCC optimizing for size, or assembly\): 1 function \(14\.3%\), '
+expect '^    ADD/SUB 1 and INC/DEC: 1 function \(14\.3%\), '
+expect '^    no fingerprint: 2 functions \(28\.6%\), '
+expect '^    C\+\+ \(_Z\): 1 function, 2 instructions '
+expect '^    Rust \(_R, or _ZN with a 17h hash\): 2 functions, 6 instructions '
+expect '^    unmangled \(C, Go, assembly\): 4 functions, 9 instructions '
+run 0 --json -p "$dir/fingerprint"
+expect '"fingerprints": \{"gcc": \{"functions": 2, "instructions": 5\}, "llvm": \{"functions": 1, "instructions": 4\}, '
+expect '"languages": \{"cxx": \{"functions": 1, "instructions": 2\}, "rust": \{"functions": 2, "instructions": 6\}, '
+# FDEs and the exports carry no names worth a language tally.
+run 0 --json -p "$dir/canaryfde.so"
+expect '"languages": null'
+
 # Nothing reads the guard at all.
 run 0 -p "$dir/clean"
 expect '^  stack protector: 0 of 1 function \(0\.0%\) -- no stack protector$'
@@ -1804,7 +1881,7 @@ run 0 -p -t skylake "$dir/canarysetup"
 # Under --json the audit is the document's "properties" object, with the
 # verdict as a key rather than the report's sentence.
 run 0 --json -p "$dir/canary"
-expect '^  "properties": \{"functions": 4, "table": "symtab", "stack_chk_fail_named": true, "stack_protector": \{"count": 2, "verdict": "partial"\}, "frame_pointers": \{"count": 0, "verdict": "absent"\}\}$'
+expect '^  "properties": \{"functions": 4, "table": "symtab", "stack_chk_fail_named": true, "stack_protector": \{"count": 2, "verdict": "partial"\}, "frame_pointers": \{"count": 0, "verdict": "absent"\}, "instructions": 7, '
 reject '^build properties' "property prose under --json"
 run 0 --json -p "$dir/canaryfde.so"
 expect '"table": "eh_frame"'
@@ -2000,6 +2077,7 @@ snapshot frameptr -p "$dir/frameptr"
 snapshot canary-setup -p -v "$dir/canarysetup"
 snapshot canary-hidden -p -v "$dir/canaryhidden.so"
 snapshot canary-fde -p "$dir/canaryfde.so"
+snapshot fingerprint -p "$dir/fingerprint"
 snapshot canary-none -p "$dir/clean"
 snapshot thunk-routed -s "$dir/thunkfull.o"
 snapshot thunk-hole -s "$dir/thunkhole.o"

@@ -9700,6 +9700,40 @@ static void build_test(void)
     assert(x86lint_build_functions(b) == 5);
     x86lint_build_destroy(b);
 
+    // The compiler fingerprint. The canary check decides where there is
+    // one -- GCC's SUB against the guard, LLVM's second load -- and ADD 1
+    // against INC decides where there is not.
+    static const uint8_t gcc_check[] = {
+        0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,  // mov rax, fs:0x28
+        0xff, 0xc0,                                            // inc eax
+        0x64, 0x48, 0x2b, 0x14, 0x25, 0x28, 0x00, 0x00, 0x00,  // sub rdx, fs:0x28
+        0xc3,
+    };
+    static const uint8_t llvm_check[] = {
+        0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,  // mov rax, fs:0x28
+        0x83, 0xc0, 0x01,                                      // add eax, 1
+        0x64, 0x48, 0x8b, 0x0c, 0x25, 0x28, 0x00, 0x00, 0x00,  // mov rcx, fs:0x28
+        0xc3,
+    };
+    static const uint8_t add_one[] = {0x48, 0x83, 0xe8, 0x01, 0xc3};  // sub rax, 1
+    static const uint8_t lock_inc[] = {0xf0, 0xff, 0x07, 0xc3};       // lock inc [rdi]
+    b = x86lint_build_create();
+    assert(b != NULL);
+    assert(x86lint_build_scan_function_guard(b, gcc_check, sizeof(gcc_check),
+        NULL) == 4);
+    x86lint_build_scan_function(b, llvm_check, sizeof(llvm_check));
+    x86lint_build_scan_function(b, add_one, sizeof(add_one));
+    x86lint_build_scan_function(b, lock_inc, sizeof(lock_inc));
+    x86lint_build_scan_function(b, plain, sizeof(plain));
+    assert(x86lint_build_fingerprint_functions(b, X86LINT_FP_GCC) == 2);
+    assert(x86lint_build_fingerprint_functions(b, X86LINT_FP_LLVM) == 1);
+    assert(x86lint_build_fingerprint_functions(b, X86LINT_FP_INCDEC) == 1);
+    assert(x86lint_build_fingerprint_functions(b, X86LINT_FP_MIXED) == 0);
+    assert(x86lint_build_fingerprint_functions(b, X86LINT_FP_NONE) == 1);
+    assert(x86lint_build_fingerprint_instructions(b, X86LINT_FP_GCC) == 6);
+    assert(x86lint_build_instructions(b) == 14);
+    x86lint_build_destroy(b);
+
     // The setup is a write: mov gs:[rip+0], rax with the field marked is
     // not a protected function, and leaves the userland rule standing.
     static const uint8_t percpu_store[] = {

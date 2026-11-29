@@ -1,5 +1,15 @@
 build properties: 1 function examined
   stack protector: 0 of 1 function (0.0%) -- no stack protector
   frame pointers: 0 of 1 function (0.0%) -- omitted (-fomit-frame-pointer, the default at -O2)
+  compiler fingerprints:
+    GCC (SUB-checked canary, or ADD/SUB 1): 0 functions (0.0%), 0 instructions (0.0%)
+    LLVM (canary reloaded for the check): 0 functions (0.0%), 0 instructions (0.0%)
+    INC/DEC only (LLVM, Go, GCC optimizing for size, or assembly): 0 functions (0.0%), 0 instructions (0.0%)
+    ADD/SUB 1 and INC/DEC: 0 functions (0.0%), 0 instructions (0.0%)
+    no fingerprint: 1 function (100.0%), 3 instructions (100.0%)
+  languages by symbol mangling:
+    C++ (_Z): 0 functions, 0 instructions (0.0%)
+    Rust (_R, or _ZN with a 17h hash): 0 functions, 0 instructions (0.0%)
+    unmangled (C, Go, assembly): 1 function, 3 instructions (100.0%)
   measured over the function symbols in .symtab
 exit status: 0

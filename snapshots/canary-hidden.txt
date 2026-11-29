@@ -2,5 +2,11 @@ build properties: 1 function examined
   stack protector: 0 of 1 function (0.0%) -- -fstack-protector or -strong, in code this sample does not cover (no examined function reads the guard, but __stack_chk_fail is named, so an unlisted function calls it)
   frame pointers: 0 of 1 function (0.0%) -- omitted (-fomit-frame-pointer, the default at -O2)
     __stack_chk_fail named in the symbol table
+  compiler fingerprints:
+    GCC (SUB-checked canary, or ADD/SUB 1): 0 functions (0.0%), 0 instructions (0.0%)
+    LLVM (canary reloaded for the check): 0 functions (0.0%), 0 instructions (0.0%)
+    INC/DEC only (LLVM, Go, GCC optimizing for size, or assembly): 0 functions (0.0%), 0 instructions (0.0%)
+    ADD/SUB 1 and INC/DEC: 0 functions (0.0%), 0 instructions (0.0%)
+    no fingerprint: 1 function (100.0%), 2 instructions (100.0%)
   measured over the exported functions in .dynsym (.symtab is stripped and there is no .eh_frame, so this is a biased sample of the binary's functions)
 exit status: 0

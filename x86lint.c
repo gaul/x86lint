@@ -6199,7 +6199,41 @@ struct x86lint_build {
     size_t count[X86LINT_BUILD_PROPS];
     bool chk_fail_named;
     bool percpu_guard;      // a relocated %gs read of the kernel's guard
+    size_t instructions;
+    size_t fp_functions[X86LINT_FP_CLASSES];
+    size_t fp_instructions[X86LINT_FP_CLASSES];
 };
+
+// ADD or SUB of the immediate 1, GCC's spelling of what LLVM writes as INC
+// or DEC (locked forms included: GCC's atomic increment is `lock add`).
+static bool is_add_sub_one(const xed_decoded_inst_t *xedd)
+{
+    switch (xed_decoded_inst_get_iclass(xedd)) {
+    case XED_ICLASS_ADD:
+    case XED_ICLASS_SUB:
+    case XED_ICLASS_ADD_LOCK:
+    case XED_ICLASS_SUB_LOCK:
+        break;
+    default:
+        return false;
+    }
+    return xed_operand_values_has_immediate(
+               xed_decoded_inst_operands_const(xedd)) &&
+        xed_decoded_inst_get_signed_immediate(xedd) == 1;
+}
+
+static bool is_inc_dec(const xed_decoded_inst_t *xedd)
+{
+    switch (xed_decoded_inst_get_iclass(xedd)) {
+    case XED_ICLASS_INC:
+    case XED_ICLASS_DEC:
+    case XED_ICLASS_INC_LOCK:
+    case XED_ICLASS_DEC_LOCK:
+        return true;
+    default:
+        return false;
+    }
+}
 
 x86lint_build *x86lint_build_create(void)
 {
@@ -6310,14 +6344,21 @@ void x86lint_build_scan_function(x86lint_build *build, const uint8_t *inst,
     x86lint_build_scan_function_guard(build, inst, len, NULL);
 }
 
-void x86lint_build_scan_function_guard(x86lint_build *build,
-                                       const uint8_t *inst, size_t len,
-                                       const uint8_t *guard)
+size_t x86lint_build_scan_function_guard(x86lint_build *build,
+                                         const uint8_t *inst, size_t len,
+                                         const uint8_t *guard)
 {
     if (build == NULL) {
-        return;
+        return 0;
     }
     build->functions++;
+    // The fingerprint's evidence: how the guard is checked, and how 1 is
+    // added. See enum x86lint_build_fingerprint.
+    size_t insns = 0;
+    size_t guard_loads = 0;
+    bool guard_arith = false;
+    bool add_one = false;
+    bool inc_dec = false;
     bool canary = false;
     // Frame-pointer prologue state: how many instructions in we are, whether
     // the one before this was the `push`, and whether anything has already
@@ -6351,15 +6392,68 @@ void x86lint_build_scan_function_guard(x86lint_build *build,
         // measuring it against the first dozen instructions -- which looked
         // reasonable enough to get written first -- undercounted bash by 35%.
         size_t n = xed_decoded_inst_get_length(&xedd);
-        bool percpu = !canary && guard != NULL &&
+        bool percpu = guard != NULL &&
             reads_percpu_guard(&xedd, guard + i, n);
-        if (!canary && (percpu || touches_stack_guard(&xedd))) {
+        bool reads_guard = percpu || touches_stack_guard(&xedd);
+        if (!canary && reads_guard) {
             canary = true;
             build->count[X86LINT_BUILD_CANARY]++;
         }
         build->percpu_guard |= percpu;
+        if (reads_guard) {
+            xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&xedd);
+            if (ic == XED_ICLASS_SUB || ic == XED_ICLASS_XOR) {
+                guard_arith = true;
+            } else if (ic == XED_ICLASS_MOV) {
+                ++guard_loads;
+            }
+        }
+        add_one |= is_add_sub_one(&xedd);
+        inc_dec |= is_inc_dec(&xedd);
+        ++insns;
         i += n;
     }
+    enum x86lint_build_fingerprint fp;
+    if (guard_arith) {
+        fp = X86LINT_FP_GCC;
+    } else if (guard_loads >= 2) {
+        fp = X86LINT_FP_LLVM;
+    } else if (add_one && inc_dec) {
+        fp = X86LINT_FP_MIXED;
+    } else if (add_one) {
+        fp = X86LINT_FP_GCC;
+    } else if (inc_dec) {
+        fp = X86LINT_FP_INCDEC;
+    } else {
+        fp = X86LINT_FP_NONE;
+    }
+    build->fp_functions[fp]++;
+    build->fp_instructions[fp] += insns;
+    build->instructions += insns;
+    return insns;
+}
+
+size_t x86lint_build_fingerprint_functions(const x86lint_build *build,
+                                           enum x86lint_build_fingerprint fp)
+{
+    if (build == NULL || (int) fp < 0 || (int) fp >= X86LINT_FP_CLASSES) {
+        return 0;
+    }
+    return build->fp_functions[fp];
+}
+
+size_t x86lint_build_fingerprint_instructions(
+    const x86lint_build *build, enum x86lint_build_fingerprint fp)
+{
+    if (build == NULL || (int) fp < 0 || (int) fp >= X86LINT_FP_CLASSES) {
+        return 0;
+    }
+    return build->fp_instructions[fp];
+}
+
+size_t x86lint_build_instructions(const x86lint_build *build)
+{
+    return build == NULL ? 0 : build->instructions;
 }
 
 void x86lint_build_set_evidence(x86lint_build *build, bool chk_fail_named)
@@ -6493,6 +6587,29 @@ void x86lint_build_print(const x86lint_build *build, bool verbose)
         // partial verdict names both flags and does not choose.
         printf("    __stack_chk_fail %s in the symbol table\n",
             build->chk_fail_named ? "named" : "absent");
+    }
+    // The compiler fingerprint: a share of functions and of instructions per
+    // class, never a verdict (see enum x86lint_build_fingerprint).
+    static const struct {
+        enum x86lint_build_fingerprint fp;
+        const char *label;
+    } fps[] = {
+        {X86LINT_FP_GCC, "GCC (SUB-checked canary, or ADD/SUB 1)"},
+        {X86LINT_FP_LLVM, "LLVM (canary reloaded for the check)"},
+        {X86LINT_FP_INCDEC, "INC/DEC only (LLVM, Go, GCC optimizing for "
+                            "size, or assembly)"},
+        {X86LINT_FP_MIXED, "ADD/SUB 1 and INC/DEC"},
+        {X86LINT_FP_NONE, "no fingerprint"},
+    };
+    printf("  compiler fingerprints:\n");
+    for (size_t k = 0; k < sizeof fps / sizeof fps[0]; ++k) {
+        size_t nf = build->fp_functions[fps[k].fp];
+        size_t ni = build->fp_instructions[fps[k].fp];
+        printf("    %s: %zu function%s (%.1f%%), %zu instructions (%.1f%%)\n",
+            fps[k].label, nf, nf == 1 ? "" : "s",
+            100.0 * (double) nf / (double) build->functions, ni,
+            build->instructions != 0
+                ? 100.0 * (double) ni / (double) build->instructions : 0.0);
     }
 }
 

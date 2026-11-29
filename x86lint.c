@@ -6173,6 +6173,7 @@ struct x86lint_build {
     size_t functions;
     size_t count[X86LINT_BUILD_PROPS];
     bool chk_fail_named;
+    bool percpu_guard;      // a relocated %gs read of the kernel's guard
 };
 
 x86lint_build *x86lint_build_create(void)
@@ -6196,6 +6197,38 @@ static bool touches_stack_guard(const xed_decoded_inst_t *xedd)
         if (xed_decoded_inst_get_seg_reg(xedd, i) == STACK_GUARD_SEGMENT &&
             xed_decoded_inst_get_memory_displacement(xedd, i) ==
                 STACK_GUARD_DISPLACEMENT) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether an instruction reads the kernel's per-CPU stack guard. The kernel
+// compiles with -mstack-protector-guard-reg=gs and
+// -mstack-protector-guard-symbol, so the guard is `%gs:__stack_chk_guard(%rip)`
+// (modules reference it as __ref_stack_chk_guard): a %gs access whose
+// displacement the linker fills in, and which the bytes alone cannot tell from
+// any other per-CPU variable -- kvm.ko reads ten through %gs, the guard in
+// 1,107 of its 1,957 such accesses. The caller
+// marks where relocations against the guard symbol begin, and an instruction
+// is the guard read when one of its own bytes is marked and it reads memory
+// through %gs without writing it. A write is the boot code setting the guard
+// up (this_cpu_write in boot_init_stack_canary), not a frame protected by it.
+static bool reads_percpu_guard(const xed_decoded_inst_t *xedd,
+                               const uint8_t *guard, size_t len)
+{
+    bool marked = false;
+    for (size_t b = 1; b < len && !marked; ++b) {
+        marked = guard[b] != 0;
+    }
+    if (!marked) {
+        return false;
+    }
+    unsigned n = xed_decoded_inst_number_of_memory_operands(xedd);
+    for (unsigned i = 0; i < n; ++i) {
+        if (xed_decoded_inst_get_seg_reg(xedd, i) == XED_REG_GS &&
+            xed_decoded_inst_mem_read(xedd, i) &&
+            !xed_decoded_inst_mem_written(xedd, i)) {
             return true;
         }
     }
@@ -6249,6 +6282,13 @@ static bool writes_rbp(const xed_decoded_inst_t *xedd)
 void x86lint_build_scan_function(x86lint_build *build, const uint8_t *inst,
                                  size_t len)
 {
+    x86lint_build_scan_function_guard(build, inst, len, NULL);
+}
+
+void x86lint_build_scan_function_guard(x86lint_build *build,
+                                       const uint8_t *inst, size_t len,
+                                       const uint8_t *guard)
+{
     if (build == NULL) {
         return;
     }
@@ -6285,11 +6325,15 @@ void x86lint_build_scan_function(x86lint_build *build, const uint8_t *inst,
         // load is scheduled wherever the register pressure allows, and
         // measuring it against the first dozen instructions -- which looked
         // reasonable enough to get written first -- undercounted bash by 35%.
-        if (!canary && touches_stack_guard(&xedd)) {
+        size_t n = xed_decoded_inst_get_length(&xedd);
+        bool percpu = !canary && guard != NULL &&
+            reads_percpu_guard(&xedd, guard + i, n);
+        if (!canary && (percpu || touches_stack_guard(&xedd))) {
             canary = true;
             build->count[X86LINT_BUILD_CANARY]++;
         }
-        i += xed_decoded_inst_get_length(&xedd);
+        build->percpu_guard |= percpu;
+        i += n;
     }
 }
 
@@ -6342,8 +6386,13 @@ enum x86lint_build_verdict x86lint_build_verdict(const x86lint_build *build,
     // and some do: ld.so reads it in exactly one function, being where the
     // guard is set up for everyone else, and names no handler at all. Without
     // this the audit called that binary -fstack-protector on the strength of
-    // one initializer.
-    if (prop == X86LINT_BUILD_CANARY && !build->chk_fail_named) {
+    // one initializer. The kernel's guard is the exception: a relocated %gs
+    // read of it is a frame being protected, since the setup is a write, and
+    // a module can protect a function without naming the handler --
+    // ae4dma.ko's one protected function is a worker loop that never returns,
+    // so the guard it stores is never checked.
+    if (prop == X86LINT_BUILD_CANARY && !build->chk_fail_named &&
+        !build->percpu_guard) {
         return X86LINT_BUILD_ABSENT;
     }
     return n == build->functions ? X86LINT_BUILD_ALL : X86LINT_BUILD_PARTIAL;

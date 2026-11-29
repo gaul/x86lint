@@ -1473,6 +1473,20 @@ functions, neither reads the guard, and the code `.dynsym` does not list holds
 sample of two. The report now says the protection is in code the sample does
 not cover, and names the handler as the reason it knows.
 
+The kernel keeps its guard elsewhere. A kernel object reads the per-CPU
+guard as `%gs:__stack_chk_guard(%rip)` (`__ref_stack_chk_guard` in a module),
+a displacement the linker fills in and the bytes cannot tell from any other
+per-CPU variable: kvm.ko reads ten of them through `%gs`. So in a relocatable
+object the audit also counts a `%gs` read whose field is relocated against
+the guard symbol. That moved Fedora's kvm.ko from 0 to 534 of its 4,573
+functions, matching objdump's count of functions referencing the guard, and
+across the 4,886 modules of a Fedora 7.3 kernel 3,614 modules now read
+`-fstack-protector or -strong` where none did. Such a read is protection
+evidence by itself, without `__stack_chk_fail` named, because the kernel's
+setup writes the guard rather than reading it: ae4dma.ko protects one
+function, a worker loop that never returns, so it checks no guard and names
+no handler.
+
 Which functions `-strong` protects is not decidable from the bytes -- it turns
 on having a local array or an address-taken local -- so the partial verdict
 names both flags and does not choose between them. The audit is informational

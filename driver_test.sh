@@ -859,6 +859,28 @@ api:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# canarygs: a kernel object's guard. The kernel reads the per-CPU guard as
+# %gs:__ref_stack_chk_guard(%rip) in a module, which only the relocation tells
+# apart from any other per-CPU read -- percpu_read loads another %gs variable
+# the same way and must not count.
+cat >"$dir/canarygs.s" <<'EOF'
+    .text
+    .globl guarded
+    .type guarded, @function
+guarded:
+    movq %gs:__ref_stack_chk_guard(%rip), %rax
+    call __stack_chk_fail
+    ret
+    .size guarded, . - guarded
+    .globl percpu_read
+    .type percpu_read, @function
+percpu_read:
+    movq %gs:this_cpu_off(%rip), %rax
+    ret
+    .size percpu_read, . - percpu_read
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # framePtr: three functions, of which one establishes a frame pointer the way a
 # compiler does, one opens with Go's stack-growth check before the same pair
 # (which a window of zero instructions would miss, as it missed 79% of
@@ -1151,6 +1173,7 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
    ! cc -shared -nostdlib -Wl,--build-id=none,-s \
         -o "$dir/ifuncstrip.so" "$dir/ifunc.s" ||
    ! cc -c -o "$dir/clean.o" "$dir/clean.s" ||
+   ! cc -c -o "$dir/canarygs.o" "$dir/canarygs.s" ||
    ! cc -c -o "$dir/jccpad.o" "$dir/jccpad.s" ||
    ! cc -c -o "$dir/reloc.o" "$dir/reloc.s" ||
    ! cc -c -o "$dir/thunkfull.o" "$dir/thunkfull.s" ||
@@ -1690,6 +1713,12 @@ run 0 -p "$dir/canaryfde.so"
 expect '^build properties: 2 functions examined$'
 expect '^  stack protector: 1 of 2 functions \(50\.0%\) -- -fstack-protector or -strong$'
 expect '^  measured over the function entries in \.eh_frame \(\.symtab is stripped\)$'
+
+# A kernel object reads its guard through %gs at a relocated displacement,
+# so the relocation against the guard symbol is the signal: one of the two
+# functions reads it, and the other %gs read is an ordinary per-CPU variable.
+run 0 -p "$dir/canarygs.o"
+expect '^  stack protector: 1 of 2 functions \(50\.0%\) -- -fstack-protector or -strong$'
 
 # Nothing reads the guard at all.
 run 0 -p "$dir/clean"

@@ -1178,7 +1178,9 @@ enum x86lint_build_prop {
     // TLS layout's tcbhead_t.stack_guard, which is what -fstack-protector
     // and its variants compile to. Another libc placing the guard elsewhere
     // would not be recognized; that is measured against glibc, musl and the
-    // rest being unverified here.
+    // rest being unverified here. Or it reads the kernel's per-CPU guard
+    // through %gs, which only a relocation identifies: see
+    // x86lint_build_scan_function_guard.
     X86LINT_BUILD_CANARY,
     // The function establishes a frame pointer: a `push rbp` immediately
     // followed by `mov rbp, rsp`, near enough its entry to be the prologue.
@@ -1222,6 +1224,20 @@ void x86lint_build_destroy(x86lint_build *build);
 // An undecodable byte is skipped and the sweep resyncs.
 void x86lint_build_scan_function(x86lint_build *build, const uint8_t *inst,
                                  size_t len);
+
+// The same, with a map of where the guard symbol is relocated in: guard[i]
+// is nonzero where a relocation against __stack_chk_guard (or the kernel
+// modules' __ref_stack_chk_guard) begins at inst[i], and NULL means none.
+// The kernel reads its guard as `%gs:sym(%rip)`, a per-CPU access whose
+// displacement the linker fills in, so in a module the relocation is the only
+// thing telling the guard from any other per-CPU variable. An instruction
+// that reads memory through %gs, without writing it, and holds a marked field
+// reads the guard. Such a read is evidence of protection on its own, with or
+// without __stack_chk_fail named: only the boot code sets the guard, and it
+// writes it. Fedora's kvm.ko read 0 protected functions without the map.
+void x86lint_build_scan_function_guard(x86lint_build *build,
+                                       const uint8_t *inst, size_t len,
+                                       const uint8_t *guard);
 
 // Corroboration from the container: whether the image names
 // __stack_chk_fail, which a protected function calls when the guard does not

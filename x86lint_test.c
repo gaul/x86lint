@@ -9664,6 +9664,55 @@ static void build_test(void)
         X86LINT_BUILD_PARTIAL);
     x86lint_build_destroy(b);
 
+    // The kernel's guard: mov rax, gs:[rip+0], whose displacement a
+    // relocation against the guard symbol fills in. Only the map says it is
+    // the guard -- the same bytes unmarked are any other per-CPU variable --
+    // and a marked field in an instruction not addressing through %gs is
+    // not a guard read either.
+    static const uint8_t percpu[] = {
+        0x65, 0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00,
+        0xc3,
+    };
+    static const uint8_t percpu_marks[sizeof(percpu)] = {[4] = 1};
+    static const uint8_t ds_load[] = {      // mov rax, [rip+0]
+        0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00,
+        0xc3,
+    };
+    static const uint8_t ds_marks[sizeof(ds_load)] = {[3] = 1};
+    b = x86lint_build_create();
+    assert(b != NULL);
+    x86lint_build_scan_function(b, percpu, sizeof(percpu));
+    assert(x86lint_build_count(b, X86LINT_BUILD_CANARY) == 0);
+    x86lint_build_scan_function_guard(b, percpu, sizeof(percpu), NULL);
+    assert(x86lint_build_count(b, X86LINT_BUILD_CANARY) == 0);
+    x86lint_build_scan_function_guard(b, ds_load, sizeof(ds_load), ds_marks);
+    assert(x86lint_build_count(b, X86LINT_BUILD_CANARY) == 0);
+    x86lint_build_scan_function_guard(b, percpu, sizeof(percpu),
+        percpu_marks);
+    assert(x86lint_build_count(b, X86LINT_BUILD_CANARY) == 1);
+    // A relocated %gs read of the guard is protection without a named
+    // handler: the kernel's setup writes the guard and never reads it.
+    assert(x86lint_build_verdict(b, X86LINT_BUILD_CANARY) ==
+        X86LINT_BUILD_PARTIAL);
+    // The %fs:0x28 test does not need the map.
+    x86lint_build_scan_function_guard(b, guarded, sizeof(guarded), NULL);
+    assert(x86lint_build_count(b, X86LINT_BUILD_CANARY) == 2);
+    assert(x86lint_build_functions(b) == 5);
+    x86lint_build_destroy(b);
+
+    // The setup is a write: mov gs:[rip+0], rax with the field marked is
+    // not a protected function, and leaves the userland rule standing.
+    static const uint8_t percpu_store[] = {
+        0x65, 0x48, 0x89, 0x05, 0x00, 0x00, 0x00, 0x00,
+        0xc3,
+    };
+    b = x86lint_build_create();
+    assert(b != NULL);
+    x86lint_build_scan_function_guard(b, percpu_store, sizeof(percpu_store),
+        percpu_marks);
+    assert(x86lint_build_count(b, X86LINT_BUILD_CANARY) == 0);
+    x86lint_build_destroy(b);
+
     // The converse: a handler named and no examined function reading the
     // guard means the protected functions are outside the sample -- a
     // stripped library whose exports are wrappers -- not that there are none.

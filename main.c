@@ -536,6 +536,96 @@ static uint8_t *relocated_field_starts(FILE *f, const Elf64_Shdr *shdrs,
     return map;
 }
 
+// The kernel's stack guard, for -p: which symbols of a relocatable object's
+// .symtab name it. A kernel object reads the guard as `%gs:sym(%rip)`, so
+// the relocation against the symbol is what identifies the read (see
+// x86lint_build_scan_function_guard). The kernel proper defines
+// __stack_chk_guard; modules reach it through __ref_stack_chk_guard.
+#define GUARD_SYMS_MAX 4
+struct guard_syms {
+    uint64_t symtab;            // the SHT_SYMTAB the indices belong to
+    uint32_t idx[GUARD_SYMS_MAX];
+    size_t n;
+};
+
+static void find_guard_syms(FILE *f, const Elf64_Shdr *shdrs, uint64_t shnum,
+                            uint64_t file_size, struct guard_syms *g)
+{
+    g->n = 0;
+    for (uint64_t i = 0; i < shnum; ++i) {
+        const Elf64_Shdr *sh = &shdrs[i];
+        if (sh->sh_type != SHT_SYMTAB || sh->sh_entsize != sizeof(Elf64_Sym) ||
+            sh->sh_link >= shnum) {
+            continue;
+        }
+        Elf64_Sym *syms = (Elf64_Sym *) load_section(f, sh, file_size);
+        char *strs = (char *) load_section(f, &shdrs[sh->sh_link], file_size);
+        if (syms != NULL && strs != NULL) {
+            uint64_t strs_size = shdrs[sh->sh_link].sh_size;
+            strs[strs_size - 1] = '\0';
+            size_t nsyms = sh->sh_size / sizeof(Elf64_Sym);
+            for (size_t s = 1; s < nsyms && g->n < GUARD_SYMS_MAX; ++s) {
+                const char *nm = syms[s].st_name < strs_size
+                    ? strs + syms[s].st_name : "";
+                if (strcmp(nm, "__stack_chk_guard") == 0 ||
+                    strcmp(nm, "__ref_stack_chk_guard") == 0) {
+                    g->idx[g->n++] = (uint32_t) s;
+                }
+            }
+            g->symtab = i;
+        }
+        free(syms);
+        free(strs);
+        return;     // an ET_REL object has one .symtab
+    }
+}
+
+// One byte per byte of section `shndx`, nonzero where a relocation against
+// one of the guard symbols begins; NULL where there is none (or on failure,
+// which only loses the kernel-guard recognition: the %fs:0x28 test needs no
+// map). ET_REL only, where r_offset is section-relative.
+static uint8_t *guard_reloc_starts(FILE *f, const Elf64_Shdr *shdrs,
+                                   const struct rela_index *ix,
+                                   uint64_t shndx, uint64_t sec_size,
+                                   uint64_t file_size,
+                                   const struct guard_syms *g)
+{
+    uint8_t *map = NULL;
+    if (g->n == 0) {
+        return NULL;
+    }
+    for (uint32_t i = ix->head[shndx]; i != RELA_NONE; i = ix->next[i]) {
+        const Elf64_Shdr *sh = &shdrs[i];
+        if (sh->sh_entsize != sizeof(Elf64_Rela) || sh->sh_size == 0 ||
+            sh->sh_link != g->symtab) {
+            continue;
+        }
+        uint8_t *buf = load_section(f, sh, file_size);
+        if (buf == NULL) {
+            break;
+        }
+        size_t n = sh->sh_size / sizeof(Elf64_Rela);
+        for (size_t r = 0; r < n; ++r) {
+            Elf64_Rela rela;
+            memcpy(&rela, buf + r * sizeof(rela), sizeof(rela));
+            uint32_t sym = (uint32_t) ELF64_R_SYM(rela.r_info);
+            bool hit = false;
+            for (size_t k = 0; k < g->n && !hit; ++k) {
+                hit = g->idx[k] == sym;
+            }
+            if (!hit || rela.r_offset >= sec_size) {
+                continue;
+            }
+            if (map == NULL && (map = calloc(sec_size, 1)) == NULL) {
+                break;
+            }
+            map[rela.r_offset] = 1;
+        }
+        free(buf);
+    }
+    return map;
+}
+
 // Which speculation-thunk family a symbol name belongs to: 1 a return thunk,
 // 2 an indirect-branch thunk, 0 neither. The names are the compilers' own --
 // GCC's -mindirect-branch=thunk[-extern] emits __x86_indirect_thunk_<reg> and
@@ -2768,6 +2858,7 @@ int main(int argc, char **argv)
     struct func_sym *prop_funcs = NULL;    // -p's table: funcs, or the FDEs
     size_t nprop_funcs = 0;
     bool prop_fdes = false;             // prop_funcs is its own, from FDEs
+    struct guard_syms guard = {0, {0}, 0};   // -p: the kernel's guard symbols
     char **strtabs = NULL;      // the loaded symbol string tables, which
     size_t nstrtabs = 0;        // func_sym names point into
     x86lint_func_range *attr = NULL;
@@ -3259,6 +3350,9 @@ int main(int argc, char **argv)
                 "audit\n", path);
             goto out;
         }
+        if (ehdr.e_type == ET_REL) {
+            find_guard_syms(f, shdrs, shnum, file_size, &guard);
+        }
     }
 
     if (thunk_audit) {
@@ -3523,6 +3617,10 @@ int main(int argc, char **argv)
         // functions. The run is sorted by address, so aliases are adjacent;
         // the widest of them gives the range.
         if (prop_audit) {
+            uint8_t *guard_map = by_shndx
+                ? guard_reloc_starts(f, shdrs, &rela, i, shdr.sh_size,
+                                     file_size, &guard)
+                : NULL;
             size_t count;
             size_t first = funcs_in_section(prop_funcs, nprop_funcs, &shdr,
                 i, by_shndx, &count);
@@ -3549,8 +3647,10 @@ int main(int argc, char **argv)
                 }
                 uint64_t n = size > shdr.sh_size - off
                     ? shdr.sh_size - off : size;
-                x86lint_build_scan_function(prop_data, buf + off, n);
+                x86lint_build_scan_function_guard(prop_data, buf + off, n,
+                    guard_map != NULL ? guard_map + off : NULL);
             }
+            free(guard_map);
         }
 
         // The thunk audit counts the instructions a routed build does not

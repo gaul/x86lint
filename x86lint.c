@@ -6205,6 +6205,8 @@ struct x86lint_build {
     size_t stack_probed;
     size_t stack_unprobed;
     bool go_abi;            // the zeroed-registers row is not measured
+    x86lint_branch_fn branch_fn;    // x86lint_build_set_branch_fn
+    void *branch_ctx;
     size_t aligned_functions;
     size_t function_align[3];   // at 16, 32, 64
     size_t loop_heads;
@@ -6440,10 +6442,51 @@ size_t x86lint_build_scan_cold_fragment(x86lint_build *build,
     return build_scan(build, inst, len, X86LINT_BUILD_NO_VADDR, guard, true);
 }
 
+size_t x86lint_build_scan_cold_fragment_at(x86lint_build *build,
+                                           const uint8_t *inst, size_t len,
+                                           uint64_t vaddr,
+                                           const uint8_t *guard)
+{
+    return build_scan(build, inst, len, vaddr, guard, true);
+}
+
 static int u64_order(const void *a, const void *b)
 {
     uint64_t x = *(const uint64_t *) a, y = *(const uint64_t *) b;
     return x < y ? -1 : x > y ? 1 : 0;
+}
+
+// Report one decoded instruction at `site` to `fn` if it is a call or jmp to
+// a known place: x86lint_branches_scan's per-instruction step, shared with
+// the build-property scan so -p decodes the code once.
+static void report_branch(const xed_decoded_inst_t *xedd, uint64_t site,
+                          x86lint_branch_fn fn, void *ctx)
+{
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(xedd);
+    bool call = ic == XED_ICLASS_CALL_NEAR;
+    if (!call && ic != XED_ICLASS_JMP) {
+        return;
+    }
+    uint64_t next = site + xed_decoded_inst_get_length(xedd);
+    const xed_inst_t *xi = xed_decoded_inst_inst(xedd);
+    bool rel = false;
+    for (unsigned k = 0; k < xed_inst_noperands(xi); ++k) {
+        if (xed_operand_name(xed_inst_operand(xi, k)) == XED_OPERAND_RELBR) {
+            rel = true;
+        }
+    }
+    if (rel) {
+        fn(ctx, call ? X86LINT_BRANCH_CALL : X86LINT_BRANCH_JMP, site,
+           next + (uint64_t) (int64_t)
+               xed_decoded_inst_get_branch_displacement(xedd));
+    } else if (xed_decoded_inst_number_of_memory_operands(xedd) >= 1 &&
+               // operand 0 is the slot; a CALL's push is a second
+               xed_decoded_inst_get_base_reg(xedd, 0) == XED_REG_RIP &&
+               xed_decoded_inst_get_index_reg(xedd, 0) == XED_REG_INVALID) {
+        fn(ctx, call ? X86LINT_BRANCH_CALL_MEM : X86LINT_BRANCH_JMP_MEM, site,
+           next + (uint64_t) (int64_t)
+               xed_decoded_inst_get_memory_displacement(xedd, 0));
+    }
 }
 
 // One function, or with `fragment` one cold fragment: the fragment's
@@ -6509,6 +6552,10 @@ static size_t build_scan(x86lint_build *build, const uint8_t *inst,
         // measuring it against the first dozen instructions -- which looked
         // reasonable enough to get written first -- undercounted bash by 35%.
         size_t n = xed_decoded_inst_get_length(&xedd);
+        if (build->branch_fn != NULL && vaddr != X86LINT_BUILD_NO_VADDR) {
+            report_branch(&xedd, vaddr + i, build->branch_fn,
+                          build->branch_ctx);
+        }
         bool percpu = guard != NULL &&
             reads_percpu_guard(&xedd, guard + i, n);
         bool reads_guard = percpu || touches_stack_guard(&xedd);
@@ -6673,6 +6720,15 @@ void x86lint_build_set_go_abi(x86lint_build *build, bool go_abi)
 {
     if (build != NULL) {
         build->go_abi = go_abi;
+    }
+}
+
+void x86lint_build_set_branch_fn(x86lint_build *build, x86lint_branch_fn fn,
+                                 void *ctx)
+{
+    if (build != NULL) {
+        build->branch_fn = fn;
+        build->branch_ctx = ctx;
     }
 }
 
@@ -6957,31 +7013,8 @@ size_t x86lint_branches_scan(const uint8_t *inst, size_t len, uint64_t vaddr,
         }
         size_t n = xed_decoded_inst_get_length(&xedd);
         ++insns;
-        xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&xedd);
-        bool call = ic == XED_ICLASS_CALL_NEAR;
-        if (fn != NULL && (call || ic == XED_ICLASS_JMP)) {
-            uint64_t next = vaddr + i + n;
-            const xed_inst_t *xi = xed_decoded_inst_inst(&xedd);
-            bool rel = false;
-            for (unsigned k = 0; k < xed_inst_noperands(xi); ++k) {
-                if (xed_operand_name(xed_inst_operand(xi, k)) ==
-                    XED_OPERAND_RELBR) {
-                    rel = true;
-                }
-            }
-            if (rel) {
-                fn(ctx, call ? X86LINT_BRANCH_CALL : X86LINT_BRANCH_JMP,
-                   vaddr + i, next + (uint64_t) (int64_t)
-                       xed_decoded_inst_get_branch_displacement(&xedd));
-            } else if (xed_decoded_inst_number_of_memory_operands(&xedd) >= 1 &&
-                       // operand 0 is the slot; a CALL's push is a second
-                       xed_decoded_inst_get_base_reg(&xedd, 0) == XED_REG_RIP &&
-                       xed_decoded_inst_get_index_reg(&xedd, 0) ==
-                           XED_REG_INVALID) {
-                fn(ctx, call ? X86LINT_BRANCH_CALL_MEM : X86LINT_BRANCH_JMP_MEM,
-                   vaddr + i, next + (uint64_t) (int64_t)
-                       xed_decoded_inst_get_memory_displacement(&xedd, 0));
-            }
+        if (fn != NULL) {
+            report_branch(&xedd, vaddr + i, fn, ctx);
         }
         i += n;
     }

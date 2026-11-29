@@ -3392,6 +3392,17 @@ static void call_tally_cb(void *ctx, enum x86lint_branch_kind kind,
     }
 }
 
+// Report the calls in a section's bytes [from, to) that no function scan
+// covered; `addr` is the section's address.
+static void sweep_calls(struct call_tally *t, const uint8_t *buf,
+                        uint64_t addr, uint64_t from, uint64_t to)
+{
+    if (to > from) {
+        x86lint_branches_scan(buf + from, to - from, addr + from,
+            call_tally_cb, t);
+    }
+}
+
 // The source language a function symbol's mangling names, for -p beside the
 // compiler fingerprint: Rust (v0 `_R`, or legacy `_ZN...17h<16 hex>E`, as
 // tools/split.py classifies), C++ (`_Z`), or unmangled -- C, Go, assembly.
@@ -4725,11 +4736,19 @@ static int lint_file(const char *path)
         // addresses -- and counting each name would weigh that body as many
         // functions. The run is sorted by address, so aliases are adjacent;
         // the widest of them gives the range.
-        if (fortify_measured) {
-            x86lint_branches_scan(buf, shdr.sh_size, shdr.sh_addr, call_tally_cb,
-                &fortify);
-        }
+        //
+        // The call-site rows (FORTIFY, self-calls) want every call in the
+        // section, and the function scans report the calls they decode
+        // (x86lint_build_set_branch_fn) rather than a second pass decoding
+        // the section again: Fedora's libxul took 29.3 s with that pass and
+        // takes 16.6 s without it, for the same report.
+        // Below `swept` every byte has been reported. What no function covers
+        // -- glue, unsized symbols, the gaps between -- is swept apart, and
+        // where one function's range overlaps the last, the overlap is not
+        // reported twice. The rows are measured only in a linked image, where
+        // each function's address is its own.
         if (prop_audit) {
+            uint64_t swept = 0;
             uint8_t *guard_map = by_shndx
                 ? mark_reloc_starts(f, shdrs, &rela, i, shdr.sh_size,
                                     file_size, &marks)
@@ -4769,18 +4788,39 @@ static int lint_file(const char *path)
                         strstr(prop_funcs[a].name, ".cold") != NULL;
                 }
                 const uint8_t *gm = guard_map != NULL ? guard_map + off : NULL;
+                if (fortify_measured) {
+                    sweep_calls(&fortify, buf, shdr.sh_addr, swept, off);
+                    swept = off > swept ? off : swept;
+                    x86lint_build_set_branch_fn(prop_data,
+                        off == swept ? call_tally_cb : NULL, &fortify);
+                }
+                size_t insns;
                 if (cold) {
-                    x86lint_build_scan_cold_fragment(prop_data, buf + off, n,
-                        gm);
+                    insns = x86lint_build_scan_cold_fragment_at(prop_data,
+                        buf + off, n,
+                        by_shndx ? X86LINT_BUILD_NO_VADDR : fn->value, gm);
+                } else {
+                    // The address the alignment rows need: a linked image's,
+                    // or a relocatable section's offset where the section's
+                    // own alignment preserves the residue mod 64.
+                    uint64_t at = !by_shndx ? fn->value
+                        : shdr.sh_addralign >= 64 ? off
+                        : X86LINT_BUILD_NO_VADDR;
+                    insns = x86lint_build_scan_function_at(prop_data,
+                        buf + off, n, at, gm);
+                }
+                if (fortify_measured && off + n > swept) {
+                    // An overlapping function's scan reported nothing; its
+                    // bytes past the last end are swept.
+                    if (off < swept) {
+                        sweep_calls(&fortify, buf, shdr.sh_addr, swept,
+                            off + n);
+                    }
+                    swept = off + n;
+                }
+                if (cold) {
                     continue;
                 }
-                // The address the alignment rows need: a linked image's, or
-                // a relocatable section's offset where the section's own
-                // alignment preserves the residue mod 64.
-                uint64_t at = !by_shndx ? fn->value
-                    : shdr.sh_addralign >= 64 ? off : X86LINT_BUILD_NO_VADDR;
-                size_t insns = x86lint_build_scan_function_at(prop_data,
-                    buf + off, n, at, gm);
                 // The language of the group: Rust if any alias says so, else
                 // C++ if any is mangled, else unmangled.
                 enum symbol_language lang = LANG_UNMANGLED;
@@ -4794,6 +4834,10 @@ static int lint_file(const char *path)
                 }
                 lang_funcs[lang]++;
                 lang_insns[lang] += insns;
+            }
+            if (fortify_measured) {
+                sweep_calls(&fortify, buf, shdr.sh_addr, swept, shdr.sh_size);
+                x86lint_build_set_branch_fn(prop_data, NULL, NULL);
             }
             free(guard_map);
         }

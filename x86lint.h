@@ -1368,6 +1368,12 @@ size_t x86lint_build_loop_heads_aligned(const x86lint_build *build);
 size_t x86lint_build_scan_cold_fragment(x86lint_build *build,
                                         const uint8_t *inst, size_t len,
                                         const uint8_t *guard);
+// The same, with the fragment's address, for the branch callback below; a
+// fragment's address is never measured for alignment.
+size_t x86lint_build_scan_cold_fragment_at(x86lint_build *build,
+                                           const uint8_t *inst, size_t len,
+                                           uint64_t vaddr,
+                                           const uint8_t *guard);
 size_t x86lint_build_fragments(const x86lint_build *build);
 size_t x86lint_build_fragment_instructions(const x86lint_build *build);
 size_t x86lint_build_fingerprint_fragments(const x86lint_build *build,
@@ -1380,6 +1386,18 @@ size_t x86lint_build_fingerprint_fragments(const x86lint_build *build,
 // otherwise reads 44 functions zeroing. The driver recognizes Go by its
 // .note.go.buildid or .gopclntab section.
 void x86lint_build_set_go_abi(x86lint_build *build, bool go_abi);
+
+// Report each call and jmp the scans decode to `fn`, exactly as
+// x86lint_branches_scan would, so a driver resolving call targets need not
+// decode the code a second time: that pass took -p on Fedora's libxul from
+// 16.6 s to 29.3 s.
+// Only the scans given an address report -- x86lint_build_scan_function_at
+// and x86lint_build_scan_cold_fragment_at with a vaddr other than
+// X86LINT_BUILD_NO_VADDR -- and sites and targets are relative to that
+// address. The scans cover only the ranges they are given, so bytes outside
+// every function are the caller's to sweep. NULL stops the reports.
+void x86lint_build_set_branch_fn(x86lint_build *build, x86lint_branch_fn fn,
+                                 void *ctx);
 size_t x86lint_build_stack_unprobed(const x86lint_build *build);
 
 // Corroboration from the container: whether the image names

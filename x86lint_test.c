@@ -10260,6 +10260,76 @@ static void model_check_test(void)
     assert(iforms > 1000);
 }
 
+// The build scan's branch reports (x86lint_build_set_branch_fn), which let
+// -p resolve calls without decoding the code twice, must be exactly what
+// x86lint_branches_scan reports for the same bytes.
+struct branch_log {
+    size_t n;
+    enum x86lint_branch_kind kind[8];
+    uint64_t site[8], target[8];
+};
+
+static void branch_log_cb(void *ctx, enum x86lint_branch_kind kind,
+                          uint64_t site, uint64_t target)
+{
+    struct branch_log *log = ctx;
+    assert(log->n < 8);
+    log->kind[log->n] = kind;
+    log->site[log->n] = site;
+    log->target[log->n] = target;
+    log->n++;
+}
+
+static void build_branches_test(void)
+{
+    static const uint8_t code[] = {
+        0xe8, 0x10, 0x00, 0x00, 0x00,               // call 0x1015
+        0xff, 0x15, 0x20, 0x00, 0x00, 0x00,         // call [rip+0x20]
+        0xeb, 0x02,                                 // jmp 0x100f
+        0xff, 0xe0,                                 // jmp rax: no target
+        0xff, 0x25, 0x30, 0x00, 0x00, 0x00,         // jmp [rip+0x30]
+        0xc3,                                       // ret
+    };
+    struct branch_log swept = {0}, scanned = {0}, frag = {0}, none = {0};
+    assert(x86lint_branches_scan(code, sizeof(code), 0x1000, branch_log_cb,
+        &swept) == 6);
+    assert(swept.n == 4);
+    assert(swept.kind[0] == X86LINT_BRANCH_CALL && swept.site[0] == 0x1000 &&
+        swept.target[0] == 0x1015);
+    assert(swept.kind[1] == X86LINT_BRANCH_CALL_MEM &&
+        swept.site[1] == 0x1005 && swept.target[1] == 0x102b);
+    assert(swept.kind[2] == X86LINT_BRANCH_JMP && swept.target[2] == 0x100f);
+    assert(swept.kind[3] == X86LINT_BRANCH_JMP_MEM &&
+        swept.site[3] == 0x100f && swept.target[3] == 0x1045);
+
+    x86lint_build *b = x86lint_build_create();
+    assert(b != NULL);
+    x86lint_build_set_branch_fn(b, branch_log_cb, &scanned);
+    assert(x86lint_build_scan_function_at(b, code, sizeof(code), 0x1000,
+        NULL) == 6);
+    assert(memcmp(&scanned, &swept, sizeof(swept)) == 0);
+    // A cold fragment's calls are calls too.
+    x86lint_build_set_branch_fn(b, branch_log_cb, &frag);
+    x86lint_build_scan_cold_fragment_at(b, code, sizeof(code), 0x1000, NULL);
+    assert(memcmp(&frag, &swept, sizeof(swept)) == 0);
+    // Without an address there is nothing to report against, and a NULL
+    // callback stops the reports.
+    x86lint_build_set_branch_fn(b, branch_log_cb, &none);
+    x86lint_build_scan_function_at(b, code, sizeof(code),
+        X86LINT_BUILD_NO_VADDR, NULL);
+    x86lint_build_scan_function(b, code, sizeof(code));
+    x86lint_build_scan_cold_fragment(b, code, sizeof(code), NULL);
+    x86lint_build_set_branch_fn(b, NULL, NULL);
+    x86lint_build_scan_function_at(b, code, sizeof(code), 0x1000, NULL);
+    assert(none.n == 0);
+    // The reports change no count: the six scans are four functions and two
+    // fragments either way.
+    assert(x86lint_build_functions(b) == 4);
+    assert(x86lint_build_fragments(b) == 2);
+    x86lint_build_destroy(b);
+    x86lint_build_set_branch_fn(NULL, branch_log_cb, &none);
+}
+
 int main(int argc, char *argv[])
 {
     xed_tables_init();
@@ -10372,6 +10442,7 @@ int main(int argc, char *argv[])
     inline_test();
     mask_relocated_test();
     build_test();
+    build_branches_test();
     thunk_test();
     jcc_test();
     model_check_test();

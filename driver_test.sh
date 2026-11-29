@@ -957,6 +957,32 @@ api:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# fortifygap: calls where the function scans that report them (-p decodes
+# each function once and takes its calls from that pass) do not reach on
+# their own. inner starts inside outer and ends past it, so the call they
+# share must count once and the one past outer's end still counts; glue has
+# no symbol at all, so its call is in no function. memcpy and strcpy plain,
+# __memcpy_chk and __printf_chk checked: 2 of 4, 2 of 3 functions.
+cat >"$dir/fortifygap.s" <<'EOF'
+    .text
+    .globl outer
+    .type outer, @function
+outer:
+    call memcpy@PLT
+    .globl inner
+    .type inner, @function
+inner:
+    call __memcpy_chk@PLT
+    ret
+    .size outer, . - outer
+    call strcpy@PLT
+    ret
+    .size inner, . - inner
+    call __printf_chk@PLT
+    ret
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # kernelrows: a relocatable object shaped like a kernel module's code. zeroed
 # opens with ENDBR64 and zeroes two dead registers before returning through
 # the return thunk, as Ubuntu's ZERO_CALL_USED_REGS build does; tailcall
@@ -1410,6 +1436,8 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
         -o "$dir/ifunc.so" "$dir/ifunc.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
         -o "$dir/fortify.so" "$dir/fortify.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none \
+        -o "$dir/fortifygap.so" "$dir/fortifygap.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
         -o "$dir/coldsplit.so" "$dir/coldsplit.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
@@ -2083,6 +2111,12 @@ expect '^    __printf_chk: 1 checked, 0 plain$'
 expect '^    __strcpy_chk: 0 checked, 1 plain$'
 run 0 --json -p "$dir/fortify.so"
 expect '"fortify": \{"checked_calls": 2, "plain_calls": 3, "verdict": "partial", '
+# Overlapping functions and code in none: each call counted once, none lost.
+run 0 -p -v "$dir/fortifygap.so"
+expect '^  FORTIFY: 2 of 4 calls to fortifiable functions checked \(50\.0%\), 2 of 3 functions -- _FORTIFY_SOURCE '
+expect '^    __memcpy_chk: 1 checked, 1 plain$'
+expect '^    __printf_chk: 1 checked, 0 plain$'
+expect '^    __strcpy_chk: 0 checked, 1 plain$'
 run 0 -p "$dir/canaryfde.so"
 expect '^  FORTIFY: 0 of 0 calls to fortifiable functions checked -- no call to a fortifiable function$'
 run 0 -p "$dir/canarygs.o"

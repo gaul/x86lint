@@ -827,6 +827,45 @@ hidden:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# canarycxx: canaryfde with the protected function's CFI shaped as C++
+# emits it -- a personality routine reached through an indirect DW.ref slot
+# (encoding 0x9b) and an LSDA. That CIE is the one every function with a
+# landing pad uses, so a parser that cannot skip the indirect pointer loses
+# all of them: half of Ubuntu's stripped cmake, and most of its canaries.
+cat >"$dir/canarycxx.s" <<'EOF'
+    .text
+    .globl api
+    .type api, @function
+api:
+    .cfi_startproc
+    .byte 0x31, 0xc0                    # xor eax, eax
+    .byte 0xc3                          # ret
+    .cfi_endproc
+    .size api, . - api
+    .type hidden, @function
+hidden:
+    .cfi_startproc
+    .cfi_personality 0x9b, pers_ref
+    .cfi_lsda 0x1b, lsda
+    .byte 0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00  # mov rax, fs:0x28
+    call __stack_chk_fail@PLT
+    .byte 0xc3                          # ret
+    .cfi_endproc
+    .size hidden, . - hidden
+    .type pers, @function
+pers:
+    .byte 0xc3                          # ret
+    .size pers, . - pers
+    .section .data.rel.local, "aw"
+    .p2align 3
+pers_ref:
+    .quad pers
+    .section .gcc_except_table, "a"
+lsda:
+    .byte 0xff, 0xff, 0x01, 0x00
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # ifunc: two resolvers spelled with three IFUNC symbols -- pick and its local
 # alias pick_alias share one, as glibc's memcpy and __memcpy do -- of which
 # only the exported pick survives stripping in .dynsym. The local resolver is
@@ -1432,6 +1471,8 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
         -o "$dir/canaryhidden.so" "$dir/canaryhidden.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none,-s \
         -o "$dir/canaryfde.so" "$dir/canaryfde.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none,-s \
+        -o "$dir/canarycxx.so" "$dir/canarycxx.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
         -o "$dir/ifunc.so" "$dir/ifunc.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
@@ -2050,6 +2091,11 @@ run 0 -p "$dir/canaryfde.so"
 expect '^build properties: 2 functions examined$'
 expect '^  stack protector: 1 of 2 functions \(50\.0%\) -- -fstack-protector or -strong$'
 expect '^  measured over the function entries in \.eh_frame \(\.symtab is stripped\)$'
+# The same with the protected function's CIE carrying an indirect C++
+# personality: its FDE is still read.
+run 0 -p "$dir/canarycxx.so"
+expect '^build properties: 2 functions examined$'
+expect '^  stack protector: 1 of 2 functions \(50\.0%\) -- -fstack-protector or -strong$'
 
 # A kernel object reads its guard through %gs at a relocated displacement,
 # so the relocation against the guard symbol is the signal: one of the two

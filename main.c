@@ -2329,14 +2329,21 @@ static size_t parse_eh_frame_fragments(const uint8_t *buf, uint64_t size,
                         break;
                     case 'P': {
                         // Personality: an encoding byte then a pointer
-                        // in that encoding, skipped by reading it.
+                        // in that encoding, skipped by reading it. C++
+                        // encodes it indirect (0x9b: through a DW.ref
+                        // slot), which read_eh_pointer refuses because it
+                        // cannot follow the slot; nothing here needs the
+                        // value, so read it without the indirection.
+                        // Refusing it dropped every FDE of the CIE -- every
+                        // function with a landing pad, half of Ubuntu's
+                        // stripped cmake.
                         if (off >= next) {
                             usable = false;
                             break;
                         }
                         uint8_t penc = buf[off++];
                         uint64_t ignored;
-                        if (!read_eh_pointer(buf, next, &off, penc,
+                        if (!read_eh_pointer(buf, next, &off, penc & 0x7f,
                                              sec_vaddr + off, &ignored)) {
                             usable = false;
                         }

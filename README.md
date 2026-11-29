@@ -1647,7 +1647,13 @@ Three more properties read off a function's entry, exits and frame:
 - **Stack-clash probes** -- of the functions moving RSP down by more than a
   page, how many do it a page at a time and touch each page (`sub rsp,
   4096` then `or qword [rsp], 0`, or LLVM's `mov`), as
-  `-fstack-clash-protection` compiles it.
+  `-fstack-clash-protection` compiles it. A partial reading does not say
+  why the rest go unprobed. They can be assembly, which the flag does not
+  reach (openblas's kernels), code built without the flag, or frames the
+  compiler itself left unprobed. Fedora 45's GCC 16 builds of tar,
+  libsodium, libicuuc and libaom allocate seven frames of 0x1010-0x1020
+  bytes in one unprobed `sub`, in units whose recorded flags include
+  `-fstack-clash-protection`; Ubuntu 26.10's GCC 15 builds have none.
 
 The first two tell the two distributions' kernels apart. Across all 4,886
 modules of Fedora 45's 7.3.6 kernel, 210,350 of 617,235 functions open with

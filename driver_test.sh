@@ -2184,7 +2184,7 @@ expect '^  ENDBR64 at entry: 0 of 4 functions \(0\.0%\) -- none '
 expect '^  zeroed call-used registers: 0 of 4 functions \(0\.0%\) -- none '
 # Stack-clash probes over the frames past a page: one probed, one not.
 run 0 -p "$dir/stackclash"
-expect '^  stack-clash probes: 1 of 2 functions allocating more than a page \(50\.0%\) -- partly probed '
+expect '^  stack-clash probes: 1 of 2 functions allocating more than a page \(50\.0%\) -- partly probed \(the rest are assembly, code built without -fstack-clash-protection, or frames the compiler left unprobed\)$'
 run 0 --json -p "$dir/stackclash"
 expect '"stack_clash": \{"probed": 1, "unprobed": 1\}'
 run 0 -p "$dir/clean"

@@ -6959,7 +6959,8 @@ void x86lint_build_print(const x86lint_build *build, bool verbose)
     printf(" -- %s\n", probes == 0 ? "no frame of more than a page"
         : build->stack_probed == 0 ? "unprobed (no -fstack-clash-protection)"
         : build->stack_unprobed == 0 ? "probed (-fstack-clash-protection)"
-        : "partly probed (some code built without -fstack-clash-protection)");
+        : "partly probed (the rest are assembly, code built without "
+          "-fstack-clash-protection, or frames the compiler left unprobed)");
     if (verbose) {
         // The corroborating signal, which the verdict above already rests on.
         // Which functions -strong protects is not decidable from the bytes --

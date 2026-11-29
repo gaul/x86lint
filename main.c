@@ -2700,6 +2700,9 @@ int main(int argc, char **argv)
     uint64_t exec_bytes = 0;
     struct func_sym *funcs = NULL;
     size_t nfuncs = 0;
+    struct func_sym *prop_funcs = NULL;    // -p's table: funcs, or the FDEs
+    size_t nprop_funcs = 0;
+    bool prop_fdes = false;             // prop_funcs is its own, from FDEs
     char **strtabs = NULL;      // the loaded symbol string tables, which
     size_t nstrtabs = 0;        // func_sym names point into
     x86lint_func_range *attr = NULL;
@@ -3105,6 +3108,64 @@ int main(int argc, char **argv)
         }
     }
 
+    // -p's denominator on a stripped binary. The exports in .dynsym are a
+    // biased sample -- Fedora's libxul exports 2 functions where .eh_frame
+    // describes 307,434, and an `ls` whose one export is protected reads
+    // 100% -- while an FDE is emitted for every compiled function, internal
+    // ones included, and survives stripping because the unwinder needs it.
+    // So where .symtab is gone the audit walks the FDEs instead, and keeps
+    // .dynsym only for an image with no usable .eh_frame (hand-written
+    // assembly without CFI). Each FDE's pc_begin is a function's entry, which
+    // is what the frame-pointer test measures from. A hot/cold split gives the
+    // cold part an FDE of its own, as GCC gives it a symbol of its own, so
+    // the two tables count fragments alike. Starts are deduplicated: the
+    // table is a set of functions, and two FDEs for one entry would weigh it
+    // twice. Relocatable objects keep .symtab, which they always have.
+    prop_funcs = funcs;
+    nprop_funcs = nfuncs;
+    if (prop_audit && !have_symtab && ehdr.e_type != ET_REL) {
+        struct evidence_build fdes = {NULL, 0, 0};
+        for (uint64_t i = 0; i < shnum; ++i) {
+            const char *nm = shstrtab != NULL &&
+                shdrs[i].sh_name < shstrtab_size
+                ? shstrtab + shdrs[i].sh_name : "";
+            if (shdrs[i].sh_type != SHT_PROGBITS ||
+                strcmp(nm, ".eh_frame") != 0) {
+                continue;
+            }
+            uint8_t *frame = load_section(f, &shdrs[i], file_size);
+            if (frame != NULL) {
+                parse_eh_frame(frame, shdrs[i].sh_size, shdrs[i].sh_addr,
+                    &fdes);
+                free(frame);
+            }
+        }
+        if (fdes.n != 0) {
+            qsort(fdes.r, fdes.n, sizeof(*fdes.r), evidence_cmp);
+            prop_funcs = malloc(fdes.n * sizeof(*prop_funcs));
+            if (prop_funcs == NULL) {
+                free(fdes.r);
+                fprintf(stderr, "%s: failed to allocate the .eh_frame "
+                    "function table\n", path);
+                goto out;
+            }
+            nprop_funcs = 0;
+            for (size_t r = 0; r < fdes.n; ++r) {
+                if (nprop_funcs != 0 &&
+                    prop_funcs[nprop_funcs - 1].value == fdes.r[r].start) {
+                    continue;
+                }
+                prop_funcs[nprop_funcs].value = fdes.r[r].start;
+                prop_funcs[nprop_funcs].size = fdes.r[r].end - fdes.r[r].start;
+                prop_funcs[nprop_funcs].shndx = 0;
+                prop_funcs[nprop_funcs].name = NULL;
+                ++nprop_funcs;
+            }
+            prop_fdes = true;
+        }
+        free(fdes.r);
+    }
+
     xed_tables_init();
     xed_set_verbosity(0);
 
@@ -3393,23 +3454,24 @@ int main(int argc, char **argv)
         // together.
         if (prop_audit) {
             size_t count;
-            size_t first = funcs_in_section(funcs, nfuncs, &shdr, i,
-                by_shndx, &count);
+            size_t first = funcs_in_section(prop_funcs, nprop_funcs, &shdr,
+                i, by_shndx, &count);
             for (size_t s = first; s < first + count; ++s) {
+                const struct func_sym *fn = &prop_funcs[s];
                 uint64_t off;
                 if (by_shndx) {
-                    if (funcs[s].value >= shdr.sh_size) {
+                    if (fn->value >= shdr.sh_size) {
                         continue;
                     }
-                    off = funcs[s].value;
+                    off = fn->value;
                 } else {
-                    off = funcs[s].value - shdr.sh_addr;
+                    off = fn->value - shdr.sh_addr;
                 }
-                if (funcs[s].size == 0) {
+                if (fn->size == 0) {
                     continue;   // unsized: no range to measure a property over
                 }
-                uint64_t n = funcs[s].size > shdr.sh_size - off
-                    ? shdr.sh_size - off : funcs[s].size;
+                uint64_t n = fn->size > shdr.sh_size - off
+                    ? shdr.sh_size - off : fn->size;
                 x86lint_build_scan_function(prop_data, buf + off, n);
             }
         }
@@ -3756,8 +3818,11 @@ int main(int argc, char **argv)
         if (x86lint_build_functions(prop_data) != 0) {
             printf("  measured over %s\n", have_symtab
                 ? "the function symbols in .symtab"
-                : "the exported functions in .dynsym (.symtab is stripped, so "
-                  "this is a biased sample of the binary's functions)");
+                : prop_fdes
+                ? "the function entries in .eh_frame (.symtab is stripped)"
+                : "the exported functions in .dynsym (.symtab is stripped "
+                  "and there is no .eh_frame, so this is a biased sample of "
+                  "the binary's functions)");
         }
     }
 
@@ -3829,6 +3894,9 @@ int main(int argc, char **argv)
         thunk_errors != 0;
 
 out:
+    if (prop_fdes) {
+        free(prop_funcs);
+    }
     x86lint_build_destroy(prop_data);
     x86lint_thunk_destroy(thunk_data);
     x86lint_jcc_destroy(jcc_data);

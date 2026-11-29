@@ -2041,9 +2041,9 @@ What the split changes:
 
 **`-p` cannot see libxul**: `.symtab` is stripped and `.dynsym` exports
 two functions, so the coverage fractions are meaningless there while
-`.eh_frame` describes 307,434 functions. The census already uses FDEs as
-code evidence; `-p` should take its denominator from them when the symbol
-table is gone.
+`.eh_frame` describes 307,434 functions. Done 2026-11-28: where `.symtab`
+is gone `-p` now measures over the FDEs, and keeps `.dynsym` only for an
+image without a usable `.eh_frame`.
 
 ### Whole-image audits the instruction checks cannot make
 

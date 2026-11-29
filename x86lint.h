@@ -1157,9 +1157,11 @@ size_t x86lint_thunk_instructions(const x86lint_thunk *thunk);
 //
 // The other audits here describe a whole image from a sweep of its bytes.
 // These properties are per function and only meaningful as a *fraction* of
-// them, which makes the function symbols part of the measurement rather than
-// an optimization: a stripped binary has no denominator and gets no verdict.
-// That is the one contract this shares with nothing else in the tool.
+// them, which makes the function table part of the measurement rather than
+// an optimization: a binary with no table at all has no denominator and gets
+// no verdict. That is the one contract this shares with nothing else in the
+// tool. The driver takes the table from .symtab, else from the FDEs of
+// .eh_frame, else from the exports of .dynsym.
 //
 // It is informational and never sets the exit status. Coverage here is a
 // policy choice rather than a defect at any level -- partial stack-protector

@@ -798,6 +798,30 @@ hidden:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# canaryfde: the same two functions with CFI, so the stripped object keeps
+# an .eh_frame that lists the local one .dynsym omits. Where .symtab is gone
+# -p measures over the FDEs, and the protected function is in the sample.
+cat >"$dir/canaryfde.s" <<'EOF'
+    .text
+    .globl api
+    .type api, @function
+api:
+    .cfi_startproc
+    .byte 0x31, 0xc0                    # xor eax, eax
+    .byte 0xc3                          # ret
+    .cfi_endproc
+    .size api, . - api
+    .type hidden, @function
+hidden:
+    .cfi_startproc
+    .byte 0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00  # mov rax, fs:0x28
+    call __stack_chk_fail@PLT
+    .byte 0xc3                          # ret
+    .cfi_endproc
+    .size hidden, . - hidden
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # framePtr: three functions, of which one establishes a frame pointer the way a
 # compiler does, one opens with Go's stack-growth check before the same pair
 # (which a window of zero instructions would miss, as it missed 79% of
@@ -1083,6 +1107,8 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
         -o "$dir/cetcrtlost.so" "$dir/cetcrtlost.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none,-s \
         -o "$dir/canaryhidden.so" "$dir/canaryhidden.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none,-s \
+        -o "$dir/canaryfde.so" "$dir/canaryfde.s" ||
    ! cc -c -o "$dir/clean.o" "$dir/clean.s" ||
    ! cc -c -o "$dir/jccpad.o" "$dir/jccpad.s" ||
    ! cc -c -o "$dir/reloc.o" "$dir/reloc.s" ||
@@ -1606,9 +1632,16 @@ run 0 -p "$dir/canaryhidden.so"
 expect '^build properties: 1 function examined$'
 expect '^  stack protector: 0 of 1 function \(0\.0%\) -- -fstack-protector or -strong, in code this sample does not cover \(no examined function reads the guard, but __stack_chk_fail is named, so an unlisted function calls it\)$'
 reject ' -- no stack protector$' "a false claim on a biased sample"
-expect 'measured over the exported functions in \.dynsym'
+expect 'measured over the exported functions in \.dynsym \(\.symtab is stripped and there is no \.eh_frame'
 run 0 -p -v "$dir/canaryhidden.so"
 expect '^    __stack_chk_fail named in the symbol table$'
+
+# With CFI the stripped object still describes both functions, and -p counts
+# the FDEs rather than the one export: the protected function is measured.
+run 0 -p "$dir/canaryfde.so"
+expect '^build properties: 2 functions examined$'
+expect '^  stack protector: 1 of 2 functions \(50\.0%\) -- -fstack-protector or -strong$'
+expect '^  measured over the function entries in \.eh_frame \(\.symtab is stripped\)$'
 
 # Nothing reads the guard at all.
 run 0 -p "$dir/clean"
@@ -1808,6 +1841,7 @@ snapshot canary-partial -p -v "$dir/canary"
 snapshot frameptr -p "$dir/frameptr"
 snapshot canary-setup -p -v "$dir/canarysetup"
 snapshot canary-hidden -p -v "$dir/canaryhidden.so"
+snapshot canary-fde -p "$dir/canaryfde.so"
 snapshot canary-none -p "$dir/clean"
 snapshot thunk-routed -s "$dir/thunkfull.o"
 snapshot thunk-hole -s "$dir/thunkhole.o"

@@ -1421,9 +1421,9 @@ which is why it is the case with clean semantics.
 
 `x86lint -p` reports build properties that a function's own code reveals, as
 fractions of the functions rather than facts about the image. That makes the
-symbol table part of the measurement rather than an optimization: a stripped
-binary has no denominator, which is the one contract this shares with nothing
-else here.
+function table part of the measurement rather than an optimization: a binary
+with no table at all has no denominator, which is the one contract this shares
+with nothing else here.
 
 It answers two questions so far: what fraction of functions carry a stack
 canary, and what fraction keep a frame pointer.
@@ -1477,10 +1477,15 @@ and never sets the exit status: coverage is a policy choice rather than a
 defect at any level, and partial coverage is precisely what `-strong` means.
 
 Two things to know about the denominator. `.symtab` is preferred; where it has
-been stripped -- most distro binaries -- the audit measures over `.dynsym`
-instead and says so, because exported functions are a biased sample of a
-library's but a biased fraction still answers the question where no sample
-answers nothing. And the guard load is not a prologue-only phenomenon: GCC
+been stripped -- most distro binaries -- the audit measures over the function
+entries in `.eh_frame` instead and says so. An FDE is emitted for every
+compiled function, internal or exported, and `strip` keeps it because the
+unwinder needs it. Against the `.symtab` that Fedora's MiniDebugInfo restores,
+the FDEs gave 13.2% against 13.2% for libcrypto and 34.4% against 34.1% for
+libLLVM. Only an image with no usable `.eh_frame` -- assembly without CFI --
+still falls back to `.dynsym`, whose exports are a biased sample: Fedora's
+libxul exports two functions, and an earlier version measured it over those.
+And the guard load is not a prologue-only phenomenon: GCC
 schedules it wherever the register pressure allows, and the first version of
 this measured only the first dozen instructions of each function, which
 undercounted `/bin/bash` by 35%.

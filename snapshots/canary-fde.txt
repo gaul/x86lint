@@ -1,0 +1,5 @@
+build properties: 2 functions examined
+  stack protector: 1 of 2 functions (50.0%) -- -fstack-protector or -strong
+  frame pointers: 0 of 2 functions (0.0%) -- omitted (-fomit-frame-pointer, the default at -O2)
+  measured over the function entries in .eh_frame (.symtab is stripped)
+exit status: 0

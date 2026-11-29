@@ -863,6 +863,48 @@ into the final link, so the question is only answerable for executables and
 shared objects. The library exports the single-site predicate
 (`check_endbr64_target`); the evidence collection lives in the driver.
 
+The annotation-lost verdict says that an input object withheld the marker,
+not which one: the per-object notes are merged away at link.
+`tools/cetblame.py BINARY [DEBUGINFO]` names it from the debug info, which
+debuginfod serves for a distribution binary. It splits the binary's
+functions by compilation unit, reads each GCC unit's `-fcf-protection` from
+its producer string (GCC records its command line by default), and counts
+the functions that open with `ENDBR64`. It names assembly units with no pads,
+Go units, compiler units built without the flag, and units with no recorded
+flags and no pads (clang, rustc). It then lists the functions no unit covers,
+which come from objects assembled without `-g`. On 2026-11-29 it attributed
+every Fedora 45 binary that loses IBT at link and has a debuginfod entry (14
+of 16; ffmpeg and x264 come from RPM Fusion). It also attributed 12 of Ubuntu
+26.10's 15, using Ubuntu's debuginfod and dbgsym packages. Not one GCC unit
+in either distribution lacked `-fcf-protection`, so the distributions' flags
+reach every C file. The losses are all code those flags do not govern:
+
+* assembly with no pads: btrfs's `crc32c-pcl-intel-asm_64.S` and
+  libfreeblpriv3's `intel-aes.S`, `intel-gcm.S` and two more (both
+  distributions); libjvm's `linux_x86_64.S` and `safefetch_linux_x86_64.S`
+  (both); libvpx's NASM (both); 105 NASM files in Ubuntu's libavcodec; the
+  BLAKE3 `.S` files in Ubuntu's libLLVM;
+* assembly with no debug info: libaom (245 unpadded functions), and libdav1d
+  and x264 (about 1,550-1,900 each, the SHSTK-only assembly described
+  above); the AES-NI, VPAES, GCM and Padlock perlasm in Fedora's libgnutls;
+  V8's embedded builtins in Fedora's libnode (2,304 `Builtins_*`, plus its
+  stack-scanning trampoline); and libpython's JIT shim `_PyJIT_Entry`;
+* Rust built without `-Zcf-protection`: two functions of `gitcore` in
+  Fedora's git, YJIT and ZJIT in Fedora's libruby (163 units, 2,478
+  functions), SpiderMonkey's Rust crates in libmozjs (38 units, 2,680), and
+  the Rust in perf;
+* Go: podman's 1,000-odd packages, plus cgo's `gcc_amd64.S`;
+* C without the distribution's flags: the libbpf that perf builds with its
+  own makefile, with no `-g` and no pads (Fedora 627 functions).
+
+Ubuntu's libgmp is the one binary left unattributed: all 64 of its assembly
+units carry pads and every C unit has `-fcf-protection=full`, so the input
+that withheld the marker is a padded assembly file with no property note.
+The debug info cannot show which; the tool lists those units as what is
+left. What it cannot see at all is an input with neither code nor debug
+info, such as an `objcopy`'d data blob. The linker's `-z cet-report=warning`
+names every such input, given the build.
+
 ## ISA census (`-i`, `--isa`)
 
 `x86lint -i` replaces the lint scan with a census: every instruction in the
@@ -1779,6 +1821,10 @@ built separately with `XED_PATH=/path/to/xed make tools` (which also builds
   FDEs. The tool's header records the measurements; the census's
   evidence labeling (the `unevidenced` annotations and `code evidence`
   line) is what they argued into existence.
+* `tools/cetblame.py` names the compilation units that cost a linked binary
+  its IBT or SHSTK marker, from the debug info: see
+  [ENDBR64 verification](#endbr64-cet-ibt-verification--e---endbr). It needs
+  only Python and readelf, and fetches debug info with `debuginfod-find`.
 * `tools/split.py` splits a mixed C++/Rust binary's findings by language.
   It takes `x86lint -v` or `tools/shapescan` output and attributes each
   finding to the function containing it, and the function to C++ or Rust by

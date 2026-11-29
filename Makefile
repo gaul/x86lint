@@ -69,11 +69,13 @@ tools/defuse: tools/defuse.c tools/corpus.c tools/corpus.h
 	$(CC) $(CFLAGS) -I ${XED_PATH}/kits/xed-install/include/ \
 		tools/defuse.c tools/corpus.c $(TOOL_LIBS) -o $@
 
-# Run the unit suite, the ELF-driver smoke test and the JIT-converter tests.
+# Run the unit suite, the ELF-driver smoke test, the JIT-converter tests and
+# the CET-attribution tool's tests.
 check: all
 	./x86lint_test
 	./driver_test.sh
 	./jit_test.sh
+	./cetblame_test.sh
 
 # Run x86lint's advice: tools/rwfuzz applies each finding's rewrite to random
 # programs and runs original and rewrite natively (rwfuzz_test.sh). Not part of

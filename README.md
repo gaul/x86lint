@@ -1538,6 +1538,33 @@ schedules it wherever the register pressure allows, and the first version of
 this measured only the first dozen instructions of each function, which
 undercounted `/bin/bash` by 35%.
 
+### Function edges: ENDBR64, zeroed registers, stack-clash probes
+
+Three more properties read off a function's entry, exits and frame:
+
+- **ENDBR64 at entry** -- the landing pad `-fcf-protection=branch` and the
+  kernel's `X86_KERNEL_IBT` put on every function that can be reached
+  indirectly. GCC leaves a static function whose address is never taken
+  bare, so the reading is some against none. `-e` checks the
+  indirect-branch targets themselves; this is the share of the functions.
+- **Zeroed call-used registers** -- a call-clobbered register that holds no
+  return value (RCX, RSI, RDI, R8-R11) zeroed immediately before a return,
+  which is what `-fzero-call-used-regs=used-gpr`, the kernel's
+  `ZERO_CALL_USED_REGS`, does and nothing else has reason to. In a module a
+  return is a `jmp` relocated against a return thunk, which the relocation
+  identifies. Not measured on a Go binary, whose register ABI returns
+  values in those registers.
+- **Stack-clash probes** -- of the functions moving RSP down by more than a
+  page, how many do it a page at a time and touch each page (`sub rsp,
+  4096` then `or qword [rsp], 0`, or LLVM's `mov`), as
+  `-fstack-clash-protection` compiles it.
+
+The first two tell the two distributions' kernels apart. Across all 4,886
+modules of Fedora 45's 7.3.6 kernel, 210,350 of 617,235 functions open with
+ENDBR64 and none zeroes before returning. Across Ubuntu 26.10's 6,953, none
+of 735,633 functions opens with ENDBR64 and 309,272 zero before returning.
+Fedora's bash, libLLVM and cc1 probe every frame larger than a page.
+
 ### FORTIFY
 
 `-D_FORTIFY_SOURCE` redirects a call to `memcpy`, `sprintf`, `read` and the

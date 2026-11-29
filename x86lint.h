@@ -1224,9 +1224,37 @@ enum x86lint_build_prop {
     // Fedora's binaries report 26-46% and /bin/go 84% where an ordinary -O2
     // object reports none at all.
     X86LINT_BUILD_FRAME_PTR,
+    // The function opens with ENDBR64, the landing pad indirect branch
+    // tracking needs: -fcf-protection=branch, or the kernel's X86_KERNEL_IBT.
+    // A build with it pads every function that can be reached indirectly,
+    // which is not every function -- GCC leaves a static one whose address
+    // is never taken bare -- so, like frame pointers, the reading is some
+    // against none. Fedora's kvm.ko pads its functions; Ubuntu's, built
+    // without kernel IBT, pads none. -e checks the indirect-branch targets
+    // themselves; this is the share of the functions.
+    X86LINT_BUILD_ENDBR,
+    // The function zeroes a call-clobbered register no return value uses --
+    // RCX, RSI, RDI, R8-R11 -- immediately before returning, which is what
+    // -fzero-call-used-regs=used-gpr (the kernel's ZERO_CALL_USED_REGS) does
+    // and no other code generation has reason to: the register is dead. A
+    // return is RET, or in a relocatable object a jump relocated against a
+    // return thunk, which is how a kernel built with them returns (the
+    // driver marks those relocations: X86LINT_BUILD_MARK_RETURN). Ubuntu
+    // 26.10's modules zero in 309,272 of their 735,633 functions, Fedora
+    // 45's in none of 617,235; in turn no Ubuntu module function opens with
+    // ENDBR64. Hand-written crypto clearing secrets is the other code that
+    // zeroes.
+    X86LINT_BUILD_ZERO_REGS,
 };
 
-#define X86LINT_BUILD_PROPS (X86LINT_BUILD_FRAME_PTR + 1)
+#define X86LINT_BUILD_PROPS (X86LINT_BUILD_ZERO_REGS + 1)
+
+// The flags of the per-byte map x86lint_build_scan_function_guard takes:
+// what a relocation starting at that byte is against.
+enum x86lint_build_mark {
+    X86LINT_BUILD_MARK_GUARD = 1u << 0,     // the kernel's stack guard
+    X86LINT_BUILD_MARK_RETURN = 1u << 1,    // a return thunk
+};
 
 enum x86lint_build_verdict {
     X86LINT_BUILD_UNKNOWN,   // no function symbols: no denominator
@@ -1251,9 +1279,11 @@ void x86lint_build_destroy(x86lint_build *build);
 void x86lint_build_scan_function(x86lint_build *build, const uint8_t *inst,
                                  size_t len);
 
-// The same, with a map of where the guard symbol is relocated in: guard[i]
-// is nonzero where a relocation against __stack_chk_guard (or the kernel
-// modules' __ref_stack_chk_guard) begins at inst[i], and NULL means none.
+// The same, with a map of what is relocated in: guard[i] holds enum
+// x86lint_build_mark flags for a relocation beginning at inst[i] --
+// X86LINT_BUILD_MARK_GUARD where it is against __stack_chk_guard (or the
+// kernel modules' __ref_stack_chk_guard), X86LINT_BUILD_MARK_RETURN where
+// it is against a return thunk -- and NULL means none.
 // The kernel reads its guard as `%gs:sym(%rip)`, a per-CPU access whose
 // displacement the linker fills in, so in a module the relocation is the only
 // thing telling the guard from any other per-CPU variable. An instruction
@@ -1294,6 +1324,25 @@ size_t x86lint_build_fingerprint_functions(const x86lint_build *build,
 size_t x86lint_build_fingerprint_instructions(
     const x86lint_build *build, enum x86lint_build_fingerprint fp);
 size_t x86lint_build_instructions(const x86lint_build *build);
+
+// Stack-clash protection (-fstack-clash-protection), measured over the
+// functions it concerns: those allocating more than a page of stack at once.
+// A protected build allocates a page at a time and touches each page as it
+// goes -- `sub rsp, 4096` and then `or qword [rsp], 0` (GCC) or `mov qword
+// [rsp], 0` (LLVM) -- so a function holding that pair probes, and one that
+// moves RSP down by more than a page in one SUB with no probe does not.
+// Functions with smaller frames are in neither count: no guard page can be
+// jumped by them.
+size_t x86lint_build_stack_probed(const x86lint_build *build);
+
+// Declare that the image follows Go's register ABI, which returns values in
+// RCX, RDI, RSI and R8-R11 as well as RAX and RBX: there a register zeroed
+// before RET is a result of 0, not a dead register, so the zeroed-registers
+// row is not measured (its verdict reads unknown). /usr/lib/golang/bin/go
+// otherwise reads 44 functions zeroing. The driver recognizes Go by its
+// .note.go.buildid or .gopclntab section.
+void x86lint_build_set_go_abi(x86lint_build *build, bool go_abi);
+size_t x86lint_build_stack_unprobed(const x86lint_build *build);
 
 // Corroboration from the container: whether the image names
 // __stack_chk_fail, which a protected function calls when the guard does not

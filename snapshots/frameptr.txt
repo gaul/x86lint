@@ -1,6 +1,9 @@
 build properties: 3 functions examined
   stack protector: 0 of 3 functions (0.0%) -- no stack protector
   frame pointers: 2 of 3 functions (66.7%) -- kept (-fno-omit-frame-pointer; leaves that need no frame have none)
+  ENDBR64 at entry: 0 of 3 functions (0.0%) -- none (not built with -fcf-protection=branch or kernel IBT)
+  zeroed call-used registers: 0 of 3 functions (0.0%) -- none (no -fzero-call-used-regs)
+  stack-clash probes: 0 of 0 functions allocating more than a page -- no frame of more than a page
   compiler fingerprints:
     GCC (SUB-checked canary, or ADD/SUB 1): 0 functions (0.0%), 0 instructions (0.0%)
     LLVM (canary reloaded for the check): 0 functions (0.0%), 0 instructions (0.0%)

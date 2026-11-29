@@ -957,6 +957,76 @@ api:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# kernelrows: a relocatable object shaped like a kernel module's code. zeroed
+# opens with ENDBR64 and zeroes two dead registers before returning through
+# the return thunk, as Ubuntu's ZERO_CALL_USED_REGS build does; tailcall
+# zeroes RCX to pass 0 to the function it jumps to, which is no return;
+# retval zeroes RAX, the return value; r8 zeroes R8 before a plain RET.
+cat >"$dir/kernelrows.s" <<'EOF'
+    .text
+    .globl zeroed
+    .type zeroed, @function
+zeroed:
+    endbr64
+    xorl %edx, %edx
+    xorl %esi, %esi
+    xorl %edi, %edi
+    jmp __x86_return_thunk
+    .size zeroed, . - zeroed
+    .globl tailcall
+    .type tailcall, @function
+tailcall:
+    xorl %ecx, %ecx
+    jmp other_function
+    .size tailcall, . - tailcall
+    .globl retval
+    .type retval, @function
+retval:
+    xorl %eax, %eax
+    ret
+    .size retval, . - retval
+    .globl r8
+    .type r8, @function
+r8:
+    xorl %r8d, %r8d
+    ret
+    .size r8, . - r8
+    .section .note.GNU-stack, "", @progbits
+EOF
+
+# stackclash: frames past a page. probed allocates a page at a time and
+# touches each, as -fstack-clash-protection compiles it; unprobed drops RSP
+# by two pages at once; small allocates less than a page and is in neither
+# count.
+cat >"$dir/stackclash.s" <<'EOF'
+    .text
+    .globl _start
+    .type _start, @function
+_start:
+    subq $4096, %rsp
+    orq $0, (%rsp)
+    subq $4096, %rsp
+    orq $0, (%rsp)
+    addq $8192, %rsp
+    ret
+    .size _start, . - _start
+    .globl unprobed
+    .type unprobed, @function
+unprobed:
+    subq $8192, %rsp
+    addq $8192, %rsp
+    ret
+    .size unprobed, . - unprobed
+    .globl small
+    .type small, @function
+small:
+    subq $256, %rsp
+    addq $256, %rsp
+    ret
+    .size small, . - small
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # framePtr: three functions, of which one establishes a frame pointer the way a
 # compiler does, one opens with Go's stack-growth check before the same pair
 # (which a window of zero instructions would miss, as it missed 79% of
@@ -1202,7 +1272,7 @@ EOF
 
 for f in finding clean bmi notrack census isanote perfunc target advisory \
          jccpad jccraw jccmixed canary canarysetup frameptr deadcmp regs \
-         consts inline fingerprint; do
+         consts inline fingerprint stackclash; do
     if ! cc -nostdlib -static -Wl,--build-id=none \
             -o "$dir/$f" "$dir/$f.s"; then
         echo "driver_test.sh: fixture build failed" >&2
@@ -1252,6 +1322,7 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
         -o "$dir/ifuncstrip.so" "$dir/ifunc.s" ||
    ! cc -c -o "$dir/clean.o" "$dir/clean.s" ||
    ! cc -c -o "$dir/canarygs.o" "$dir/canarygs.s" ||
+   ! cc -c -o "$dir/kernelrows.o" "$dir/kernelrows.s" ||
    ! cc -c -o "$dir/jccpad.o" "$dir/jccpad.s" ||
    ! cc -c -o "$dir/reloc.o" "$dir/reloc.s" ||
    ! cc -c -o "$dir/thunkfull.o" "$dir/thunkfull.s" ||
@@ -1910,6 +1981,24 @@ expect '^  FORTIFY: 0 of 0 calls to fortifiable functions checked -- no call to 
 run 0 -p "$dir/canarygs.o"
 reject 'FORTIFY' "a FORTIFY row for a relocatable object"
 
+# The function-edge rows. ENDBR64 opens one of the four; a dead register is
+# zeroed before two returns -- through the return thunk, which only the
+# relocation identifies, and a plain RET -- while zeroing an argument for a
+# tail call or the return value is not the policy.
+run 0 -p "$dir/kernelrows.o"
+expect '^  ENDBR64 at entry: 1 of 4 functions \(25\.0%\) -- padded '
+expect '^  zeroed call-used registers: 2 of 4 functions \(50\.0%\) -- zeroed before returning '
+run 0 -p "$dir/canary"
+expect '^  ENDBR64 at entry: 0 of 4 functions \(0\.0%\) -- none '
+expect '^  zeroed call-used registers: 0 of 4 functions \(0\.0%\) -- none '
+# Stack-clash probes over the frames past a page: one probed, one not.
+run 0 -p "$dir/stackclash"
+expect '^  stack-clash probes: 1 of 2 functions allocating more than a page \(50\.0%\) -- partly probed '
+run 0 --json -p "$dir/stackclash"
+expect '"stack_clash": \{"probed": 1, "unprobed": 1\}'
+run 0 -p "$dir/clean"
+expect '^  stack-clash probes: 0 of 0 functions allocating more than a page -- no frame of more than a page$'
+
 # Nothing reads the guard at all.
 run 0 -p "$dir/clean"
 expect '^  stack protector: 0 of 1 function \(0\.0%\) -- no stack protector$'
@@ -1920,7 +2009,7 @@ run 0 -p -t skylake "$dir/canarysetup"
 # Under --json the audit is the document's "properties" object, with the
 # verdict as a key rather than the report's sentence.
 run 0 --json -p "$dir/canary"
-expect '^  "properties": \{"functions": 4, "table": "symtab", "stack_chk_fail_named": true, "stack_protector": \{"count": 2, "verdict": "partial"\}, "frame_pointers": \{"count": 0, "verdict": "absent"\}, "instructions": 7, '
+expect '^  "properties": \{"functions": 4, "table": "symtab", "stack_chk_fail_named": true, "stack_protector": \{"count": 2, "verdict": "partial"\}, "frame_pointers": \{"count": 0, "verdict": "absent"\}, "endbr_at_entry": \{"count": 0, "verdict": "absent"\}, "zeroed_call_used_registers": \{"count": 0, "verdict": "absent"\}, "stack_clash": \{"probed": 0, "unprobed": 0\}, "instructions": 7, '
 reject '^build properties' "property prose under --json"
 run 0 --json -p "$dir/canaryfde.so"
 expect '"table": "eh_frame"'

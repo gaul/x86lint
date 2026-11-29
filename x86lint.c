@@ -6202,7 +6202,69 @@ struct x86lint_build {
     size_t instructions;
     size_t fp_functions[X86LINT_FP_CLASSES];
     size_t fp_instructions[X86LINT_FP_CLASSES];
+    size_t stack_probed;
+    size_t stack_unprobed;
+    bool go_abi;            // the zeroed-registers row is not measured
 };
+
+// A register zeroed by the idiom -- XOR or SUB of itself, at 32 or 64 bits
+// -- or XED_REG_INVALID.
+static xed_reg_enum_t zeroed_register(const xed_decoded_inst_t *xedd)
+{
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(xedd);
+    if (ic != XED_ICLASS_XOR && ic != XED_ICLASS_SUB) {
+        return XED_REG_INVALID;
+    }
+    xed_reg_enum_t r0 = xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0);
+    xed_reg_enum_t r1 = xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG1);
+    if (r0 == XED_REG_INVALID || r0 != r1) {
+        return XED_REG_INVALID;
+    }
+    return xed_get_largest_enclosing_register(r0);
+}
+
+// The call-clobbered registers no return value lives in: zeroing one just
+// before returning is dead to the caller, so only a zeroing policy does it.
+static bool is_dead_on_return(xed_reg_enum_t r)
+{
+    switch (r) {
+    case XED_REG_RCX:
+    case XED_REG_RSI:
+    case XED_REG_RDI:
+    case XED_REG_R8:
+    case XED_REG_R9:
+    case XED_REG_R10:
+    case XED_REG_R11:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// `sub rsp, imm`: the immediate, or 0 for anything else.
+static int64_t rsp_sub_immediate(const xed_decoded_inst_t *xedd)
+{
+    if (xed_decoded_inst_get_iclass(xedd) != XED_ICLASS_SUB ||
+        xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0) != XED_REG_RSP ||
+        !xed_operand_values_has_immediate(
+            xed_decoded_inst_operands_const(xedd))) {
+        return 0;
+    }
+    return xed_decoded_inst_get_signed_immediate(xedd);
+}
+
+// A stack probe: OR or MOV of the immediate 0 into memory addressed by RSP.
+static bool is_stack_probe(const xed_decoded_inst_t *xedd)
+{
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(xedd);
+    return (ic == XED_ICLASS_OR || ic == XED_ICLASS_MOV) &&
+        xed_decoded_inst_number_of_memory_operands(xedd) >= 1 &&
+        xed_decoded_inst_get_base_reg(xedd, 0) == XED_REG_RSP &&
+        xed_decoded_inst_mem_written(xedd, 0) &&
+        xed_operand_values_has_immediate(
+            xed_decoded_inst_operands_const(xedd)) &&
+        xed_decoded_inst_get_signed_immediate(xedd) == 0;
+}
 
 // ADD or SUB of the immediate 1, GCC's spelling of what LLVM writes as INC
 // or DEC (locked forms included: GCC's atomic increment is `lock add`).
@@ -6278,7 +6340,7 @@ static bool reads_percpu_guard(const xed_decoded_inst_t *xedd,
 {
     bool marked = false;
     for (size_t b = 1; b < len && !marked; ++b) {
-        marked = guard[b] != 0;
+        marked = (guard[b] & X86LINT_BUILD_MARK_GUARD) != 0;
     }
     if (!marked) {
         return false;
@@ -6359,6 +6421,14 @@ size_t x86lint_build_scan_function_guard(x86lint_build *build,
     bool guard_arith = false;
     bool add_one = false;
     bool inc_dec = false;
+    // The three properties of a function's edges and frame.
+    bool endbr = false;
+    bool zero_regs = false;
+    bool zeroed_pending = false;    // a dead register zeroed since the last
+                                    // other instruction
+    bool probed = false;
+    bool big_frame = false;
+    bool after_page_sub = false;
     bool canary = false;
     // Frame-pointer prologue state: how many instructions in we are, whether
     // the one before this was the `push`, and whether anything has already
@@ -6410,8 +6480,51 @@ size_t x86lint_build_scan_function_guard(x86lint_build *build,
         }
         add_one |= is_add_sub_one(&xedd);
         inc_dec |= is_inc_dec(&xedd);
+
+        xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&xedd);
+        if (insns == 0 && ic == XED_ICLASS_ENDBR64) {
+            endbr = true;
+        }
+        // A return: RET, or a jump relocated against a return thunk.
+        bool marked_return = false;
+        for (size_t b = 1; guard != NULL && b < n; ++b) {
+            marked_return |= (guard[i + b] & X86LINT_BUILD_MARK_RETURN) != 0;
+        }
+        bool is_return = ic == XED_ICLASS_RET_NEAR ||
+            (ic == XED_ICLASS_JMP && marked_return);
+        xed_reg_enum_t z = zeroed_register(&xedd);
+        if (is_return) {
+            zero_regs |= zeroed_pending;
+            zeroed_pending = false;
+        } else if (z != XED_REG_INVALID) {
+            // The run of zeroings before the exit may zero RAX and RDX too;
+            // it needs one register nothing returns in.
+            zeroed_pending |= is_dead_on_return(z);
+        } else {
+            zeroed_pending = false;
+        }
+        // Stack-clash probes: a page-sized SUB followed by its probe.
+        int64_t sub = rsp_sub_immediate(&xedd);
+        if (after_page_sub && is_stack_probe(&xedd)) {
+            probed = true;
+        }
+        after_page_sub = sub == 4096;
+        if (sub > 4096) {
+            big_frame = true;
+        }
         ++insns;
         i += n;
+    }
+    if (endbr) {
+        build->count[X86LINT_BUILD_ENDBR]++;
+    }
+    if (zero_regs && !build->go_abi) {
+        build->count[X86LINT_BUILD_ZERO_REGS]++;
+    }
+    if (probed) {
+        build->stack_probed++;
+    } else if (big_frame) {
+        build->stack_unprobed++;
     }
     enum x86lint_build_fingerprint fp;
     if (guard_arith) {
@@ -6456,6 +6569,23 @@ size_t x86lint_build_instructions(const x86lint_build *build)
     return build == NULL ? 0 : build->instructions;
 }
 
+void x86lint_build_set_go_abi(x86lint_build *build, bool go_abi)
+{
+    if (build != NULL) {
+        build->go_abi = go_abi;
+    }
+}
+
+size_t x86lint_build_stack_probed(const x86lint_build *build)
+{
+    return build == NULL ? 0 : build->stack_probed;
+}
+
+size_t x86lint_build_stack_unprobed(const x86lint_build *build)
+{
+    return build == NULL ? 0 : build->stack_unprobed;
+}
+
 void x86lint_build_set_evidence(x86lint_build *build, bool chk_fail_named)
 {
     if (build != NULL) {
@@ -6482,7 +6612,8 @@ enum x86lint_build_verdict x86lint_build_verdict(const x86lint_build *build,
                                                  enum x86lint_build_prop prop)
 {
     if (build == NULL || build->functions == 0 || (int) prop < 0 ||
-        (int) prop >= X86LINT_BUILD_PROPS) {
+        (int) prop >= X86LINT_BUILD_PROPS ||
+        (prop == X86LINT_BUILD_ZERO_REGS && build->go_abi)) {
         return X86LINT_BUILD_UNKNOWN;
     }
     size_t n = build->count[prop];
@@ -6580,6 +6711,31 @@ void x86lint_build_print(const x86lint_build *build, bool verbose)
         "omitted (-fomit-frame-pointer, the default at -O2)",
         "kept (-fno-omit-frame-pointer; leaves that need no frame have none)",
         "kept in every function", NULL);
+    build_print_prop(build, X86LINT_BUILD_ENDBR, "ENDBR64 at entry",
+        "none (not built with -fcf-protection=branch or kernel IBT)",
+        "padded (-fcf-protection=branch or kernel IBT; a function never "
+        "reached indirectly may go bare)",
+        "every function padded", NULL);
+    if (build->go_abi) {
+        printf("  zeroed call-used registers: not measured (Go's register "
+            "ABI returns values in them)\n");
+    } else build_print_prop(build, X86LINT_BUILD_ZERO_REGS,
+        "zeroed call-used registers",
+        "none (no -fzero-call-used-regs)",
+        "zeroed before returning (-fzero-call-used-regs, or assembly "
+        "clearing secrets)",
+        "every function zeroes", NULL);
+    size_t probes = build->stack_probed + build->stack_unprobed;
+    printf("  stack-clash probes: %zu of %zu function%s allocating more than "
+        "a page", build->stack_probed, probes, probes == 1 ? "" : "s");
+    if (probes != 0) {
+        printf(" (%.1f%%)", 100.0 * (double) build->stack_probed /
+            (double) probes);
+    }
+    printf(" -- %s\n", probes == 0 ? "no frame of more than a page"
+        : build->stack_probed == 0 ? "unprobed (no -fstack-clash-protection)"
+        : build->stack_unprobed == 0 ? "probed (-fstack-clash-protection)"
+        : "partly probed (some code built without -fstack-clash-protection)");
     if (verbose) {
         // The corroborating signal, which the verdict above already rests on.
         // Which functions -strong protects is not decidable from the bytes --

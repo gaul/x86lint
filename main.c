@@ -4187,6 +4187,16 @@ static int lint_file(const char *path)
         callees_owned = true;
     }
 
+    // -e needs link-time target evidence, which a relocatable object does
+    // not have. Refuse it here, before the scan: refused after it, the
+    // error cut a --json document off after its findings, leaving it
+    // unparseable.
+    if (endbr && ehdr.e_type == ET_REL) {
+        fprintf(stderr,
+            "%s: -e requires a linked executable or shared object\n", path);
+        goto out;
+    }
+
     // -f: keep only the named function. Sized symbols only (an unsized
     // assembly label has no known extent) and deduplicated by address --
     // the same function appears in .symtab and .dynsym, and legitimately

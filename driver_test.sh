@@ -2017,6 +2017,10 @@ reject '^Optimization opportunities by function:$' \
 # Relocatable objects have no link-time target evidence: tool failure.
 run 2 -e "$dir/clean.o"
 expect 'requires a linked executable or shared object'
+# Refused before the scan, so --json prints no truncated document.
+run 2 --json -e "$dir/finding.o"
+expect 'requires a linked executable or shared object'
+reject '"findings"' "a --json document cut off by the -e refusal"
 
 # An unlinked object's immediates and displacements are not values, and a
 # peephole that reads one is reasoning about a number that will not be there at

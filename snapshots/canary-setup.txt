@@ -17,4 +17,5 @@ build properties: 1 function examined
     unmangled (C, Go, assembly): 1 function, 2 instructions (100.0%)
   measured over the function symbols in .symtab
   FORTIFY: 0 of 0 calls to fortifiable functions checked -- no call to a fortifiable function
+  self-calls through the PLT or GOT: not measured (an executable's own functions cannot be interposed)
 exit status: 0

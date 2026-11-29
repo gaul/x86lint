@@ -1618,6 +1618,28 @@ two counts. bash's 29 functions match objdump's `@plt` call targets
 exactly. A relocatable object's calls are still relocations, and the row is
 not measured there.
 
+### Interposable self-calls
+
+A shared library compiled `-fPIC` keeps every exported function preemptible
+unless told otherwise, so a call from inside the library to one of its own
+exports goes through its PLT entry or GOT slot, where the loader could
+redirect it. `-fno-semantic-interposition`, `-Bsymbolic` and hidden aliases
+make those calls direct. `-p` counts, of the calls the same call-site pass
+resolves to the object's own exports, how many still take the indirect path:
+
+```console
+$ ./x86lint -p /usr/lib64/libzstd.so.1 | grep self-calls
+  self-calls through the PLT or GOT: 651 of 651 calls to the object's own exported functions (100.0%; 651 PLT, 0 GOT) -- interposable (-fsemantic-interposition, GCC's -fPIC default)
+$ ./x86lint -p /usr/lib64/libLLVM.so.23.1 | grep self-calls
+  self-calls through the PLT or GOT: 0 of 325713 calls to the object's own exported functions (0.0%; 0 PLT, 0 GOT) -- bound directly (-fno-semantic-interposition, -Bsymbolic, or hidden aliases)
+```
+
+libzstd's 651 match objdump's count of calls to its own exports at `@plt`.
+glibc's 1,640 of 7,649 are deliberate: `malloc` and its siblings are called
+through the PLT so that a replacement allocator interposes them. An
+executable, ET_EXEC or a PIE without a `DT_SONAME`, binds its own functions
+whatever the flags, and the row is not measured there.
+
 ### Compiler fingerprints and languages
 
 Fedora strips `.comment`, so which compiler built a binary has to come from

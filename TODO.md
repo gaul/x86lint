@@ -2781,7 +2781,7 @@ the next one can be picked by size.
 | Inlining census | Direct calls to functions of at most 16 body bytes, and why they survived | Go 22.6%, libc 2.4% by symbol size before the census; see "Inlining census" for the measured version | **Done** as `x86lint -n` |
 | `jmp` to a `ret` | A tail jump that lands on a bare `ret`, where a `ret` would do | libLLVM 3,950, Go 342, GCC 0 | Small and clang-only; probably not worth a check |
 | GCC frame-pointer layout | Whether aggregates nearest RBP (spills behind) is GCC's frame-pointer path specifically | Two-line reproduction in `framescan`'s calibration | Open question from "Frame layout" |
-| PLT self-calls | Of the calls into the PLT, those whose entry resolves to a function this object defines: GCC's semantic-interposition cost, which the inlining controls show hides in that bucket rather than as direct calls | one-TU `-fPIC` control: 7 of 8 calls; corpus share unmeasured | Follow-up to `-n`: walk `.rela.plt` to `.dynsym` as the ENDBR audit does |
+| PLT self-calls | Of the calls into the PLT, those whose entry resolves to a function this object defines: GCC's semantic-interposition cost, which the inlining controls show hides in that bucket rather than as direct calls | one-TU `-fPIC` control: 7 of 8 calls; libzstd 651 of 651, libstdc++ 14,651 of 14,667, libLLVM 0 of 325,713 | **Done 2026-11-28** as a `-p` row over the call resolver, PLT and GOT alike; data references through the GOT are not counted |
 
 ## Investigated and closed (2026-08 sweep)
 

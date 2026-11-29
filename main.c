@@ -3048,6 +3048,8 @@ struct call_resolver {
     struct evidence_build stubs;        // the PLT sections' ranges
     const struct func_sym *funcs;       // sorted by address, with names
     size_t nfuncs;
+    uint64_t *exports;                  // the defined .dynsym functions'
+    size_t nexports;                    // addresses, sorted
     char *dynstr;
     Elf64_Sym *dynsym;
     size_t ndynsym;
@@ -3115,6 +3117,18 @@ static void call_resolver_build(struct call_resolver *r, FILE *f,
     }
     uint64_t dynstr_size = dynsym_idx < shnum
         ? sh[sh[dynsym_idx].sh_link].sh_size : 0;
+    if (r->ndynsym != 0 &&
+        (r->exports = malloc(r->ndynsym * sizeof(*r->exports))) != NULL) {
+        for (size_t k = 1; k < r->ndynsym; ++k) {
+            unsigned t = ELF64_ST_TYPE(r->dynsym[k].st_info);
+            if ((t == STT_FUNC || t == STT_GNU_IFUNC) &&
+                r->dynsym[k].st_shndx != SHN_UNDEF &&
+                r->dynsym[k].st_value != 0) {
+                r->exports[r->nexports++] = r->dynsym[k].st_value;
+            }
+        }
+        qsort(r->exports, r->nexports, sizeof(*r->exports), u64_cmp);
+    }
     size_t cap = 0;
     for (uint64_t i = 0; dynsym_idx < shnum && i < shnum; ++i) {
         if (sh[i].sh_type != SHT_RELA || sh[i].sh_link != dynsym_idx ||
@@ -3177,6 +3191,7 @@ static void call_resolver_build(struct call_resolver *r, FILE *f,
 
 static void call_resolver_free(struct call_resolver *r)
 {
+    free(r->exports);
     free(r->got);
     free(r->plt);
     free(r->stubs.r);
@@ -3324,27 +3339,50 @@ static int fortify_index(const char *name, bool *checked)
     return hit != NULL ? (int) (hit - fortify_chk) : -1;
 }
 
-// -p's FORTIFY row: calls to each fortifiable function, checked and plain.
+// -p's call-site rows, tallied in one pass over the code. FORTIFY: calls to
+// each fortifiable function, checked and plain.
 // The fraction cannot reach 100% under _FORTIFY_SOURCE, because a call whose
 // bounds the compiler proved safe stays plain -- GCC rewrites memcpy into
 // __memcpy_chk only where it cannot -- so, as with frame pointers, the
 // reading is some checked calls against none.
-struct fortify_tally {
+//
+// Interposable self-calls: of the calls to a function this object exports,
+// those that still go through its own PLT entry or GOT slot. A shared
+// library compiled -fPIC without -fno-semantic-interposition, linked without
+// -Bsymbolic, keeps every exported function preemptible, so a call to one
+// from inside the library takes the indirect path the loader can redirect;
+// a direct call means the build bound it. Calls to local functions are in
+// neither count: nothing can interpose them.
+struct call_tally {
     const struct call_resolver *r;
     size_t checked[FORTIFY_FUNCS];
     size_t plain[FORTIFY_FUNCS];
+    size_t self_direct;         // straight to an exported function
+    size_t self_plt;            // through its PLT entry
+    size_t self_got;            // through its GOT slot (-fno-plt)
 };
 
-static void print_fortify(const struct fortify_tally *t, bool verbose);
+static void print_fortify(const struct call_tally *t, bool verbose);
 
-static void fortify_cb(void *ctx, enum x86lint_branch_kind kind,
+static void call_tally_cb(void *ctx, enum x86lint_branch_kind kind,
                        uint64_t site, uint64_t target)
 {
     (void) site;
-    struct fortify_tally *t = ctx;
+    struct call_tally *t = ctx;
     bool import, defined, checked;
-    int k = fortify_index(call_resolve(t->r, kind, target, &import, &defined),
-        &checked);
+    const char *name = call_resolve(t->r, kind, target, &import, &defined);
+    if (import && defined) {
+        if (kind == X86LINT_BRANCH_CALL_MEM || kind == X86LINT_BRANCH_JMP_MEM) {
+            t->self_got++;
+        } else {
+            t->self_plt++;
+        }
+    } else if (!import && (kind == X86LINT_BRANCH_CALL ||
+                           kind == X86LINT_BRANCH_JMP) &&
+               u64_contains(t->r->exports, t->r->nexports, target)) {
+        t->self_direct++;
+    }
+    int k = fortify_index(name, &checked);
     if (k >= 0) {
         if (checked) {
             t->checked[k]++;
@@ -3389,7 +3427,7 @@ static enum symbol_language symbol_language(const char *name)
     return LANG_CXX;
 }
 
-static void print_fortify(const struct fortify_tally *t, bool verbose)
+static void print_fortify(const struct call_tally *t, bool verbose)
 {
     size_t checked = 0, plain = 0, funcs_checked = 0, funcs = 0;
     for (size_t k = 0; k < FORTIFY_FUNCS; ++k) {
@@ -3417,6 +3455,32 @@ static void print_fortify(const struct fortify_tally *t, bool verbose)
             }
         }
     }
+}
+
+static void print_self_calls(const struct call_tally *t, bool executable)
+{
+    if (executable) {
+        // Interposition replaces a library's symbol; nothing preempts an
+        // executable's own definitions, so its direct calls say nothing.
+        printf("  self-calls through the PLT or GOT: not measured (an "
+            "executable's own functions cannot be interposed)\n");
+        return;
+    }
+    size_t via = t->self_plt + t->self_got;
+    size_t all = via + t->self_direct;
+    printf("  self-calls through the PLT or GOT: %zu of %zu calls to the "
+        "object's own exported functions", via, all);
+    if (all != 0) {
+        printf(" (%.1f%%; %zu PLT, %zu GOT)", 100.0 * (double) via /
+            (double) all, t->self_plt, t->self_got);
+    }
+    printf(" -- %s\n", all == 0
+        ? "no call to an exported function of its own"
+        : via == 0 ? "bound directly (-fno-semantic-interposition, "
+                     "-Bsymbolic, or hidden aliases)"
+        : t->self_direct == 0 ? "interposable (-fsemantic-interposition, "
+                                "GCC's -fPIC default)"
+        : "partly interposable (some objects bound their calls, some not)");
 }
 
 // ==== --json for the verdict reports ===================================
@@ -3567,7 +3631,7 @@ static const char *build_verdict_key(enum x86lint_build_verdict v)
 }
 
 static void json_properties(const x86lint_build *b,
-                            const struct fortify_tally *fortify,
+                            const struct call_tally *fortify, bool executable,
                             bool chk_fail_named,
                             const char *table, const size_t *lang_funcs,
                             const size_t *lang_insns)
@@ -3640,6 +3704,13 @@ static void json_properties(const x86lint_build *b,
             first = false;
         }
         printf("}}");
+    }
+    if (fortify != NULL && !executable) {
+        printf(", \"self_calls\": {\"direct\": %zu, \"plt\": %zu, "
+            "\"got\": %zu}", fortify->self_direct, fortify->self_plt,
+            fortify->self_got);
+    } else {
+        printf(", \"self_calls\": null");
     }
     printf(", \"languages\": ");
     if (lang_funcs == NULL) {
@@ -3759,9 +3830,10 @@ static int lint_file(const char *path)
     size_t ncold_starts = 0;
     struct call_resolver resolver;      // -p: which function a call reaches
     memset(&resolver, 0, sizeof(resolver));
-    struct fortify_tally fortify;       // -p: calls to fortifiable functions
+    struct call_tally fortify;       // -p: calls to fortifiable functions
     memset(&fortify, 0, sizeof(fortify));
     bool fortify_measured = false;
+    bool executable = false;            // -p: self-calls are not measured
     struct endbr_report erep;           // -e's verdict, for --json
     memset(&erep, 0, sizeof(erep));
     bool isa_have_needed = false;       // -i: the GNU property ISA words
@@ -4350,6 +4422,30 @@ static int lint_file(const char *path)
                 shstrtab_size, file_size, funcs, funcs != NULL ? nfuncs : 0);
             fortify.r = &resolver;
             fortify_measured = true;
+            // An executable: ET_EXEC, or a PIE -- which asks for a loader,
+            // or says DF_1_PIE in its dynamic section when it has none --
+            // unless it names itself with DT_SONAME, as a library that can
+            // also be run does (libc.so.6 has an interpreter).
+            bool pie = false, soname = false;
+            for (uint64_t i = 0; i < shnum; ++i) {
+                pie |= shstrtab != NULL && shdrs[i].sh_name < shstrtab_size &&
+                    strcmp(shstrtab + shdrs[i].sh_name, ".interp") == 0;
+                if (shdrs[i].sh_type != SHT_DYNAMIC ||
+                    shdrs[i].sh_entsize != sizeof(Elf64_Dyn)) {
+                    continue;
+                }
+                Elf64_Dyn *dyn = (Elf64_Dyn *) load_section(f, &shdrs[i],
+                    file_size);
+                size_t ndyn = dyn != NULL
+                    ? shdrs[i].sh_size / sizeof(Elf64_Dyn) : 0;
+                for (size_t k = 0; k < ndyn && dyn[k].d_tag != DT_NULL; ++k) {
+                    pie |= dyn[k].d_tag == DT_FLAGS_1 &&
+                        (dyn[k].d_un.d_val & DF_1_PIE) != 0;
+                    soname |= dyn[k].d_tag == DT_SONAME;
+                }
+                free(dyn);
+            }
+            executable = ehdr.e_type == ET_EXEC || (pie && !soname);
         }
     }
 
@@ -4623,7 +4719,7 @@ static int lint_file(const char *path)
         // functions. The run is sorted by address, so aliases are adjacent;
         // the widest of them gives the range.
         if (fortify_measured) {
-            x86lint_branches_scan(buf, shdr.sh_size, shdr.sh_addr, fortify_cb,
+            x86lint_branches_scan(buf, shdr.sh_size, shdr.sh_addr, call_tally_cb,
                 &fortify);
         }
         if (prop_audit) {
@@ -5065,6 +5161,7 @@ static int lint_file(const char *path)
         }
         if (!json && fortify_measured) {
             print_fortify(&fortify, verbose);
+            print_self_calls(&fortify, executable);
         }
     }
 
@@ -5125,6 +5222,7 @@ static int lint_file(const char *path)
         }
         if (prop_audit) {
             json_properties(prop_data, fortify_measured ? &fortify : NULL,
+                executable,
                 prop_chk_fail,
                 !have_symtab ? (prop_fdes ? "eh_frame" : "dynsym")
                 : symtab_mini ? "minidebuginfo" : "symtab",

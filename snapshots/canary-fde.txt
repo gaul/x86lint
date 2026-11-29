@@ -12,4 +12,5 @@ build properties: 2 functions examined
     no fingerprint: 2 functions (100.0%), 5 instructions (100.0%)
   measured over the function entries in .eh_frame (.symtab is stripped)
   FORTIFY: 0 of 0 calls to fortifiable functions checked -- no call to a fortifiable function
+  self-calls through the PLT or GOT: 0 of 0 calls to the object's own exported functions -- no call to an exported function of its own
 exit status: 0

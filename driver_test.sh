@@ -1061,6 +1061,31 @@ hot.cold:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# selfcall: a library calling its own exported function three ways -- through
+# its PLT entry and its GOT slot, as semantic interposition requires, and
+# directly through a hidden alias, as -fno-semantic-interposition compiles
+# it. Linked -Bsymbolic (selfcallsym.so) the linker binds the first two
+# directly as well.
+cat >"$dir/selfcall.s" <<'EOF'
+    .text
+    .globl exported
+    .type exported, @function
+exported:
+    ret
+    .size exported, . - exported
+    .set exported_local, exported
+    .hidden exported_local
+    .globl caller
+    .type caller, @function
+caller:
+    call exported@PLT
+    call *exported@GOTPCREL(%rip)
+    call exported_local
+    ret
+    .size caller, . - caller
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # framePtr: three functions, of which one establishes a frame pointer the way a
 # compiler does, one opens with Go's stack-growth check before the same pair
 # (which a window of zero instructions would miss, as it missed 79% of
@@ -1354,6 +1379,10 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
         -o "$dir/fortify.so" "$dir/fortify.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
         -o "$dir/coldsplit.so" "$dir/coldsplit.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none \
+        -o "$dir/selfcall.so" "$dir/selfcall.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none,-Bsymbolic \
+        -o "$dir/selfcallsym.so" "$dir/selfcall.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none,-s \
         -o "$dir/coldsplit-s.so" "$dir/coldsplit.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none,-s \
@@ -2056,6 +2085,18 @@ expect '^  cold fragments: 1 \(3 instructions\) set apart from the functions '
 expect 'measured over the function entries in \.eh_frame'
 run 0 --json -p "$dir/coldsplit-s.so"
 expect '"cold_fragments": \{"count": 1, "instructions": 3, "fingerprints": \{"gcc": 0, "llvm": 0, "inc_dec_only": 1, '
+
+# Interposable self-calls: two of the three calls to the library's own export
+# go through its PLT and GOT. -Bsymbolic binds them, and an executable's own
+# functions are never interposed, so there the row is not measured.
+run 0 -p "$dir/selfcall.so"
+expect '^  self-calls through the PLT or GOT: 2 of 3 calls to the object.s own exported functions \(66\.7%; 1 PLT, 1 GOT\) -- partly interposable '
+run 0 -p "$dir/selfcallsym.so"
+expect '^  self-calls through the PLT or GOT: 0 of 3 calls to the object.s own exported functions \(0\.0%; 0 PLT, 0 GOT\) -- bound directly '
+run 0 --json -p "$dir/selfcall.so"
+expect '"self_calls": \{"direct": 1, "plt": 1, "got": 1\}'
+run 0 -p "$dir/cetgood"
+expect '^  self-calls through the PLT or GOT: not measured \(an executable.s own functions cannot be interposed\)$'
 
 # Nothing reads the guard at all.
 run 0 -p "$dir/clean"

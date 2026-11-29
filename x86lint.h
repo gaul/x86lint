@@ -1208,20 +1208,23 @@ enum x86lint_build_prop {
     // through %gs, which only a relocation identifies: see
     // x86lint_build_scan_function_guard.
     X86LINT_BUILD_CANARY,
-    // The function establishes a frame pointer: a `push rbp` immediately
-    // followed by `mov rbp, rsp`, near enough its entry to be the prologue.
-    // Both halves are required -- 1,031 of bash's functions start with
-    // `push rbp` and only 753 follow it with the `mov`, the rest using rbp as
-    // an ordinary callee-saved register -- and "near enough" is four
-    // instructions rather than zero, because a prologue can be preceded by
-    // things that do not touch rbp: a CET `endbr64`, or Go's stack-growth
-    // check, which is two or three instructions and moved /bin/go's measured
-    // share from 4.8% to 84.0% once allowed for.
+    // The function establishes a frame pointer: a `push rbp` followed by
+    // `mov rbp, rsp`, near enough its entry to be the prologue. Both halves
+    // are required -- 1,031 of bash's functions start with `push rbp` and
+    // only 753 follow it with the `mov`, the rest using rbp as an ordinary
+    // callee-saved register -- and "near enough" is four instructions rather
+    // than zero, because a prologue can be preceded by things that do not
+    // touch rbp: a CET `endbr64`, or Go's stack-growth check, which is two or
+    // three instructions and moved /bin/go's measured share from 4.8% to
+    // 84.0% once allowed for. The two need not be adjacent: GCC schedules
+    // other work between them in a third of its frames, and requiring the
+    // pair read bash's share as 48.8% where it is 67.8%. What comes between
+    // may not write RSP or RBP, or branch.
     //
     // A frame-pointer build never reaches every function, since a leaf that
     // needs no frame does not get one even under -fno-omit-frame-pointer, so
     // this property's useful reading is a nonzero share against a zero one:
-    // Fedora's binaries report 26-46% and /bin/go 84% where an ordinary -O2
+    // Fedora's GCC builds report 50-72% and /bin/go 83% where an ordinary -O2
     // object reports none at all.
     X86LINT_BUILD_FRAME_PTR,
     // The function opens with ENDBR64, the landing pad indirect branch

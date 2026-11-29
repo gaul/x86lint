@@ -9854,8 +9854,49 @@ static void build_test(void)
         x86lint_build_destroy(b);
     }
 
+    // GCC schedules other work between the two halves, as in a third of its
+    // frames: still a frame. Another push between them moves rsp off the
+    // saved rbp, and a branch leaves the mov on one path only: neither is.
+    // The gap is bounded, and pinned from both sides.
+    static const uint8_t scheduled[] = {
+        0xf3, 0x0f, 0x1e, 0xfa,         // endbr64
+        0x55,                           // push rbp
+        0xbf, 0x14, 0x00, 0x00, 0x00,   // mov edi, 0x14
+        0x48, 0x8b, 0x05, 0, 0, 0, 0,   // mov rax, [rip]
+        0x48, 0x89, 0xe5,               // mov rbp, rsp
+        0xc3,
+    };
+    static const uint8_t pushed[] = {
+        0x55, 0x53,                     // push rbp ; push rbx
+        0x48, 0x89, 0xe5, 0xc3,         // mov rbp, rsp ; ret
+    };
+    static const uint8_t branched[] = {
+        0x55, 0x74, 0x00,               // push rbp ; je .+0
+        0x48, 0x89, 0xe5, 0xc3,         // mov rbp, rsp ; ret
+    };
+    b = x86lint_build_create();
+    assert(b != NULL);
+    x86lint_build_scan_function(b, scheduled, sizeof(scheduled));
+    assert(x86lint_build_count(b, X86LINT_BUILD_FRAME_PTR) == 1);
+    x86lint_build_scan_function(b, pushed, sizeof(pushed));
+    x86lint_build_scan_function(b, branched, sizeof(branched));
+    assert(x86lint_build_count(b, X86LINT_BUILD_FRAME_PTR) == 1);
+    x86lint_build_destroy(b);
+    for (int gap = 16; gap <= 17; ++gap) {
+        uint8_t buf[1 + 17 + 4];
+        buf[0] = 0x55;                  // push rbp
+        memset(buf + 1, 0x90, (size_t) gap);    // nop
+        memcpy(buf + 1 + gap, (const uint8_t[]) {0x48, 0x89, 0xe5, 0xc3}, 4);
+        b = x86lint_build_create();
+        assert(b != NULL);
+        x86lint_build_scan_function(b, buf, (size_t) gap + 5);
+        assert(x86lint_build_count(b, X86LINT_BUILD_FRAME_PTR) ==
+            (gap == 16 ? 1u : 0u));
+        x86lint_build_destroy(b);
+    }
+
     // An assignment to rbp before the pair means the pair is not establishing
-    // the frame, whatever it looks like.
+    // the frame, whatever it looks like. So does one between its halves.
     static const uint8_t clobbered[] = {
         0x48, 0x89, 0xc5,               // mov rbp, rax
         0x55, 0x48, 0x89, 0xe5,         // push rbp ; mov rbp, rsp
@@ -9863,7 +9904,15 @@ static void build_test(void)
     };
     b = x86lint_build_create();
     assert(b != NULL);
+    static const uint8_t clobbered_between[] = {
+        0x55,                           // push rbp
+        0x48, 0x89, 0xc5,               // mov rbp, rax
+        0x48, 0x89, 0xe5,               // mov rbp, rsp
+        0xc3,
+    };
     x86lint_build_scan_function(b, clobbered, sizeof(clobbered));
+    x86lint_build_scan_function(b, clobbered_between,
+        sizeof(clobbered_between));
     assert(x86lint_build_count(b, X86LINT_BUILD_FRAME_PTR) == 0);
     assert(x86lint_build_verdict(b, X86LINT_BUILD_FRAME_PTR) ==
         X86LINT_BUILD_ABSENT);

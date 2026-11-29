@@ -6376,6 +6376,16 @@ static bool reads_percpu_guard(const xed_decoded_inst_t *xedd,
 // reports none at any window.
 #define FRAME_PROLOGUE_WINDOW 4
 
+// How many instructions may come between the `push rbp` and the `mov rbp,
+// rsp` that completes the frame. GCC schedules independent work into the
+// gap -- `push rbp ; mov edi, 0x14 ; mov rbp, rsp ; call malloc` -- and does
+// so for a third of its frames: 1,189 of bash's 1,652 have the pair adjacent,
+// and 463 have one to nine instructions between, as do 32-49% of the frames
+// in glibc, gdb, git, qemu and libnode. The longest gap measured across them
+// is eleven. Whatever comes between must write neither RSP (another push
+// would leave rbp pointing past the saved rbp) nor RBP, and must not branch.
+#define FRAME_PUSH_GAP 16
+
 static bool is_push_rbp(const xed_decoded_inst_t *xedd)
 {
     return xed_decoded_inst_get_iclass(xedd) == XED_ICLASS_PUSH &&
@@ -6389,11 +6399,13 @@ static bool is_mov_rbp_rsp(const xed_decoded_inst_t *xedd)
         xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG1) == XED_REG_RSP;
 }
 
-// Whether an instruction writes RBP at any width, which disqualifies anything
-// after it from being the frame establishment: a `push rbp ; mov rbp, rsp`
-// that follows some other assignment to rbp is not a prologue. PUSH reads the
-// register and does not write it, so the pair itself is never caught by this.
-static bool writes_rbp(const xed_decoded_inst_t *xedd)
+// Whether an instruction writes `reg` (a 64-bit GPR) at any width. For RBP,
+// that disqualifies anything after it from being the frame establishment: a
+// `push rbp ; mov rbp, rsp` that follows some other assignment to rbp is not
+// a prologue. PUSH reads rbp and does not write it, so the push is never
+// caught by this; it does write RSP, as every stack operation (PUSH, POP,
+// CALL) does.
+static bool writes_gpr(const xed_decoded_inst_t *xedd, xed_reg_enum_t reg)
 {
     const xed_inst_t *xi = xed_decoded_inst_inst(xedd);
     unsigned n = xed_inst_noperands(xi);
@@ -6403,8 +6415,11 @@ static bool writes_rbp(const xed_decoded_inst_t *xedd)
         if (!xed_operand_is_register(name) || !xed_operand_written(op)) {
             continue;
         }
-        if (xed_get_largest_enclosing_register(
-                xed_decoded_inst_get_reg(xedd, name)) == XED_REG_RBP) {
+        xed_reg_enum_t r = xed_decoded_inst_get_reg(xedd, name);
+        // XED names a stack operation's update of RSP with a pseudo-register.
+        if (xed_get_largest_enclosing_register(r) == reg ||
+            (reg == XED_REG_RSP &&
+             (r == XED_REG_STACKPUSH || r == XED_REG_STACKPOP))) {
             return true;
         }
     }
@@ -6521,11 +6536,12 @@ static size_t build_scan(x86lint_build *build, const uint8_t *inst,
     bool big_frame = false;
     bool after_page_sub = false;
     bool canary = false;
-    // Frame-pointer prologue state: how many instructions in we are, whether
-    // the one before this was the `push`, and whether anything has already
-    // written rbp -- after which no later pair is the frame establishment.
+    // Frame-pointer prologue state: how many instructions in we are, how
+    // many have passed since a `push rbp` still waiting for its `mov` (or
+    // none waiting), and whether anything has already written rbp -- after
+    // which no later pair is the frame establishment.
     size_t index = 0;
-    bool prev_push_rbp = false;
+    size_t push_gap = SIZE_MAX;
     bool rbp_clobbered = false;
     bool frame = false;
     for (size_t i = 0; i < len; ) {
@@ -6535,15 +6551,24 @@ static size_t build_scan(x86lint_build *build, const uint8_t *inst,
             ++i;
             continue;
         }
-        if (!frame && !rbp_clobbered && index <= FRAME_PROLOGUE_WINDOW) {
-            if (prev_push_rbp && is_mov_rbp_rsp(&xedd)) {
-                frame = true;
-            } else {
-                prev_push_rbp = index < FRAME_PROLOGUE_WINDOW &&
-                    is_push_rbp(&xedd);
-                if (!prev_push_rbp && writes_rbp(&xedd)) {
+        if (!frame && !rbp_clobbered) {
+            if (push_gap != SIZE_MAX) {
+                xed_category_enum_t cat = xed_decoded_inst_get_category(&xedd);
+                if (is_mov_rbp_rsp(&xedd)) {
+                    frame = true;
+                } else if (writes_gpr(&xedd, XED_REG_RBP)) {
                     rbp_clobbered = true;
+                } else if (writes_gpr(&xedd, XED_REG_RSP) ||
+                           cat == XED_CATEGORY_COND_BR ||
+                           cat == XED_CATEGORY_UNCOND_BR ||
+                           cat == XED_CATEGORY_RET ||
+                           ++push_gap > FRAME_PUSH_GAP) {
+                    push_gap = SIZE_MAX;
                 }
+            } else if (index < FRAME_PROLOGUE_WINDOW && is_push_rbp(&xedd)) {
+                push_gap = 0;
+            } else if (writes_gpr(&xedd, XED_REG_RBP)) {
+                rbp_clobbered = true;
             }
         }
         ++index;

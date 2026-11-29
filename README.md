@@ -1711,13 +1711,22 @@ maintains frame pointers throughout as having none. An assignment to `rbp`
 before the pair disqualifies it, since a pair following one is not establishing
 a frame.
 
+The two halves need not be adjacent. GCC schedules independent work between
+them -- `push rbp ; mov edi, 0x14 ; mov rbp, rsp ; call malloc` -- in a third of
+its frames, and requiring the pair read bash at 48.8% and qemu at 36.6% where
+they are 67.8% and 72.0%. Up to 16 instructions may come between (the longest
+gap measured across glibc, bash, gdb, git, qemu and libnode is 11), provided
+none writes `rsp` or `rbp` or branches: another push would leave `rbp` pointing
+past the saved `rbp`. Clang and rustc emit the pair adjacent, and Fedora's
+libLLVM still reads 2 of 129,134.
+
 The reading is a nonzero share against a zero one, not a high one: a leaf that
 needs no frame does not get one even under `-fno-omit-frame-pointer`, so no
-real build reaches 100%. Fedora's binaries report 26-46%, `/bin/go` 84%, and an
-ordinary `-O2` object none at all. This is why the finding population x86lint
-reports on libxul includes 34,930 `mov rbp, rsp` writes killed by a later
-`pop rbp`: that is a build-flag artifact rather than dead code, and this line
-is what says so.
+real build reaches 100%. Fedora's GCC builds report 50-72% (glibc, bash, gdb,
+qemu), `/bin/go` 83%, and an ordinary `-O2` object none at all. This is why
+the finding population x86lint reports on libxul includes 34,930 `mov rbp, rsp`
+writes killed by a later `pop rbp`: that is a build-flag artifact rather than
+dead code, and this line is what says so.
 
 ## Mining tools
 

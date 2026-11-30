@@ -915,6 +915,34 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   MOV RBX, [RSP+0x70]; ADD RCX, RBX` (a Go site) it would read RBX
   before the load
 
+## MOV copy foldable
+
+* `4D89CB 4D89DF 49C1EF0C 4D31DF 478D1C27` (MOV R11, R9; MOV R15, R11; SHR
+  R15, 12; XOR R15, R11; LEA R11D, [R15+R12]) -- V8's stub-cache hash in
+  `LoadIC_Megamorphic`: R11 is a copy of R9 that is read twice and then
+  overwritten, and R9 is intact throughout, so both readers can read R9 and
+  the copy disappears (MOV R15, R9; SHR R15, 12; XOR R15, R9; LEA ...). A
+  copy of a copy (MOV RBX, RAX; MOV RCX, RBX, RBX then dead) is the
+  one-reader case. The walk past the copy is bounded by the
+  missing-APX-NDD window (`APX_NDD_WINDOW`) and ends at the first write of
+  the copy, which must overwrite all of it without reading it, or at a
+  conditional branch past which the copy is dead down both successors. On
+  the way, every read of the copy must be an explicit operand -- an
+  implicit one, such as a shift's CL, has a fixed register -- no
+  instruction may write the source, and none may transfer control; a
+  direct branch onto the span reaches the readers without the copy and
+  refuses it. A 32-bit copy zero-extends, so its readers may read it at
+  most 32 bits wide and not as an address register; an 8-bit reader in an
+  instruction that also names AH-DH is refused, since the source's low
+  byte may need a REX prefix those registers exclude; a 16- or 8-bit copy
+  merges into its destination and is never this finding; and a copy of RSP
+  is refused, because XED spells a push's update of RSP with a
+  pseudo-register. Weighted by a JetStream 3 profile (`tools/jitperf.py`),
+  the finding names 1.5% of the instructions V8's bytecode handlers execute
+  (`MOV RDX, RBP` in `Ldar` and `Star`) and 0.5% of its builtins', but
+  almost none of TurboFan's JavaScript code; clang's bash and glibc have 4
+  sites each
+
 ## OR foldable into memory (only with `-m v8`)
 
 * `8B4E6B 4C09F1 448B414F` (MOV ECX, [RSI+0x6B]; OR RCX, R14; MOV R8D,

@@ -5568,13 +5568,14 @@ static void check_load_compare_fold_test(void)
     ASSERT_FINDINGS(store, "load foldable into compare", 0);
 
     // mov ecx, edx ; test ecx, ecx -- register to register, so there is no
-    // memory operand to fold.
+    // memory operand to fold. (The copy itself folds: test edx, edx.)
     static const uint8_t reg_move[] = {
         0x89, 0xD1,        // mov ecx, edx
         0x85, 0xC9,        // test ecx, ecx
         0x89, 0xD1,        // mov ecx, edx
     };
-    ASSERT_FINDINGS(reg_move, "load foldable into compare", 0);
+    ASSERT_FINDINGS_AMONG(reg_move, "load foldable into compare", 0, 1);
+    ASSERT_FINDINGS_AMONG(reg_move, "MOV copy foldable", 1, 1);
 
     // mov ecx, [rsi] ; test ecx, ecx ; mov edx, ecx -- the loaded value is read
     // after the compare, so the fold would lose it.
@@ -6069,6 +6070,161 @@ static void check_mov_add_lea_test(void)
     assert(count_findings(gap_flags_live, sizeof(gap_flags_live),
                           "MOV+ADD foldable to LEA", &total,
                           X86LINT_EXT_APX) == 0);
+}
+
+// Multi-instruction peephole: mov B, A whose readers could all read A, B
+// dying after them. check_instructions reports it against the copy. RET keeps
+// every register live (it may be a return value), so each positive case kills
+// B with a mov immediate before returning.
+static void check_mov_copy_foldable_test(void)
+{
+    // One reader, a copy of the copy: mov rbx, rax ; mov rcx, rbx ->
+    // mov rcx, rax.
+    static const uint8_t basic[] = {
+        0x48, 0x89, 0xC3,              // mov rbx, rax
+        0x48, 0x89, 0xD9,              // mov rcx, rbx
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1 (B dead)
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(basic, "MOV copy foldable", 1);
+
+    // A 32-bit copy read at 32 bits: mov ecx, eax.
+    static const uint8_t narrow[] = {
+        0x89, 0xC3,                    // mov ebx, eax
+        0x89, 0xD9,                    // mov ecx, ebx
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(narrow, "MOV copy foldable", 1);
+
+    // V8's stub-cache hash in LoadIC_Megamorphic: two readers, then the
+    // copy's register is overwritten by the lea.
+    static const uint8_t stub_cache[] = {
+        0x4D, 0x89, 0xCB,              // mov r11, r9
+        0x4D, 0x89, 0xDF,              // mov r15, r11
+        0x49, 0xC1, 0xEF, 0x0C,        // shr r15, 12
+        0x4D, 0x31, 0xDF,              // xor r15, r11
+        0x47, 0x8D, 0x1C, 0x27,        // lea r11d, [r15+r12]
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(stub_cache, "MOV copy foldable", 1);
+
+    // An instruction that neither reads B nor writes A may sit between the
+    // readers.
+    static const uint8_t gap[] = {
+        0x48, 0x89, 0xC3,              // mov rbx, rax
+        0x31, 0xD2,                    // xor edx, edx
+        0x48, 0x89, 0xD9,              // mov rcx, rbx
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(gap, "MOV copy foldable", 1);
+
+    // Readers of every kind: a source operand, and a 64-bit copy as an
+    // address register.
+    static const uint8_t readers[] = {
+        0x48, 0x89, 0xC3,              // mov rbx, rax
+        0x48, 0x01, 0xDA,              // add rdx, rbx
+        0x8B, 0x0B,                    // mov ecx, [rbx]
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(readers, "MOV copy foldable", 1);
+
+    // B dead down both successors of the conditional branch ending the span.
+    static const uint8_t branch_dead[] = {
+        0x48, 0x89, 0xC3,              // mov rbx, rax
+        0x48, 0x89, 0xD9,              // mov rcx, rbx
+        0x74, 0x06,                    // jz +6
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+        0xC3,                          // ret
+        0xBB, 0x02, 0x00, 0x00, 0x00,  // mov ebx, 2
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(branch_dead, "MOV copy foldable", 1);
+
+    // B escapes through the RET: deleting the copy would change it.
+    static const uint8_t b_live[] = {
+        0x48, 0x89, 0xC3,  // mov rbx, rax
+        0x48, 0x89, 0xD9,  // mov rcx, rbx
+        0xC3,              // ret
+    };
+    ASSERT_FINDINGS(b_live, "MOV copy foldable", 0);
+
+    // A 32-bit copy zero-extended A; a 64-bit read of B is not A.
+    static const uint8_t wide_read[] = {
+        0x89, 0xC3,                    // mov ebx, eax
+        0x48, 0x89, 0xD9,              // mov rcx, rbx
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(wide_read, "MOV copy foldable", 0);
+
+    // Nor is it an address register, which is 64 bits.
+    static const uint8_t narrow_address[] = {
+        0x89, 0xC3,                    // mov ebx, eax
+        0x8B, 0x13,                    // mov edx, [rbx]
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(narrow_address, "MOV copy foldable", 0);
+
+    // An implicit read has a fixed register: shl rdx, cl needs RCX.
+    static const uint8_t implicit_read[] = {
+        0x48, 0x89, 0xC1,              // mov rcx, rax
+        0x48, 0xD3, 0xE2,              // shl rdx, cl
+        0xB9, 0x01, 0x00, 0x00, 0x00,  // mov ecx, 1
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(implicit_read, "MOV copy foldable", 0);
+
+    // A in the span is written: the reader after it would see the new value.
+    static const uint8_t writes_a[] = {
+        0x48, 0x89, 0xC3,              // mov rbx, rax
+        0x31, 0xC0,                    // xor eax, eax
+        0x48, 0x89, 0xD9,              // mov rcx, rbx
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(writes_a, "MOV copy foldable", 0);
+
+    // A round trip writes A.
+    static const uint8_t round_trip[] = {
+        0x48, 0x89, 0xC3,              // mov rbx, rax
+        0x48, 0x89, 0xD8,              // mov rax, rbx
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(round_trip, "MOV copy foldable", 0);
+
+    // A 16-bit copy merges into its destination. (The narrow move raises a
+    // finding of its own.)
+    static const uint8_t word[] = {
+        0x66, 0x89, 0xC3,              // mov bx, ax
+        0x66, 0x89, 0xD9,              // mov cx, bx
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS_AMONG(word, "MOV copy foldable", 0, 1);
+
+    // A direct branch onto a reader reaches it with B unwritten.
+    static const uint8_t edge[] = {
+        0xEB, 0x03,                    // jmp +3 (to the reader)
+        0x48, 0x89, 0xC3,              // mov rbx, rax
+        0x48, 0x89, 0xD9,              // mov rcx, rbx
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(edge, "MOV copy foldable", 0);
+
+    // A copy of RSP: a push in the span would move it unseen.
+    static const uint8_t from_rsp[] = {
+        0x48, 0x89, 0xE3,              // mov rbx, rsp
+        0x48, 0x89, 0xD9,              // mov rcx, rbx
+        0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(from_rsp, "MOV copy foldable", 0);
 }
 
 // Multi-instruction peephole: shl reg, k ; sar reg, k sign-extends the low
@@ -10461,6 +10617,7 @@ int main(int argc, char *argv[])
     check_add_lea_fold_test();
     check_mulx_fold_test();
     check_mov_add_lea_test();
+    check_mov_copy_foldable_test();
     check_shift_pair_extend_test();
     check_cmp_one_branch_test();
     check_setcc_branch_test();

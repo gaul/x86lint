@@ -256,6 +256,7 @@ with the corpus populations that argue for or against each, live in
 | [missing SHLX/SHRX/SARX (only with `-m bmi2`)](analyses.md#missing-shlxshrxsarx-only-with--m-bmi2) | `SHLX`/`SHRX`/`SARX`, which write no flags |
 | [MOV constant foldable](analyses.md#mov-constant-foldable) | fold the constant into the consumer's immediate |
 | [MOV+ADD foldable to LEA](analyses.md#movadd-foldable-to-lea) | one non-destructive `LEA` |
+| [MOV copy foldable](analyses.md#mov-copy-foldable) | the copy's readers read its source; delete the copy |
 | [OR foldable into memory (only with `-m v8`)](analyses.md#or-foldable-into-memory-only-with--m-v8) | fold V8's decompressed pointer into the consumer's addressing mode |
 | [oversized ADD/SUB 128](analyses.md#oversized-addsub-128) | the imm8 form of the opposite operation |
 | [oversized ADD/SUB one](analyses.md#oversized-addsub-one) | `INC`/`DEC`, while CF is dead |

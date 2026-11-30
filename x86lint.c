@@ -10074,6 +10074,172 @@ static bool mov_add_foldable_to_lea(const uint8_t *inst, size_t len,
     return false;
 }
 
+// Multi-instruction peephole. mov B, A copies a register that is still
+// intact wherever the copy is read; when B dies after its last read, every
+// reader can read A instead and the copy goes away:
+//
+//   mov r11, r9 ; mov r15, r11 ; shr r15, 12 ; xor r15, r11 ; lea r11d, ..
+//     ->  mov r15, r9 ; shr r15, 12 ; xor r15, r9 ; lea r11d, ..
+//   mov r9d, r8d ; mov ecx, r9d ; mov r9d, 1   ->   mov ecx, r8d ; mov r9d, 1
+//
+// Register allocators leave this behind when a value is copied to meet one
+// constraint and then read in place; the first line is V8's stub-cache hash in
+// LoadIC_Megamorphic (a TurboFan-compiled builtin) on JetStream 3. A copy of a
+// copy is the one-reader case. Move elimination makes the copy cheap to
+// execute, but not free: it still takes a slot at decode and rename.
+//
+// `mov_rr` is the already-decoded copy ending at `next_offset`; on a match
+// the function returns true and the caller reports against it, the
+// instruction that disappears.
+//
+// The walk past the copy is bounded by the APX NDD fold's window
+// (APX_NDD_WINDOW, x86lint.h) and ends at the first instruction that writes
+// B. Every instruction before it that reads B must read it only through
+// explicit operands -- a register operand or a memory base or index -- since
+// only those can be respelled as A; an implicit read (the CL of a shift, the
+// RCX of REP) has a fixed register. No instruction in the span may write A,
+// which the respelled readers read later than the copy did, and none may
+// transfer control, except a conditional branch that ends the span early.
+// A direct branch onto anything in the span reaches the readers without the
+// copy done, so it suppresses the finding.
+//
+// Soundness. The copy must be a 32- or 64-bit GPR move, B != A, and A not
+// RSP (XED reports a push's or pop's update of RSP through a
+// pseudo-register, which the write test below would not see; a copy of the
+// stack pointer is rarely a temporary's anyway). After a 64-bit copy B
+// equals A; after a 32-bit one B holds A's low half zero-extended, so a
+// reader may then read B at most 32 bits wide, and not as an address
+// register, which is 64 bits. A read of an 8-bit B in an instruction that
+// also names AH, BH, CH or DH is refused, since A's low byte may need the
+// REX prefix those registers cannot share. B must be dead after the readers:
+// either the instruction ending the span overwrites all of it (a 32- or
+// 64-bit write, reg_kill_iclass) without reading it, or the span ends at a
+// conditional branch past which reg_live_after_branch shows B dead on both
+// successors. A partial write, or a write that also reads B, refuses the
+// fold. At least one reader is required -- a copy nothing reads is a dead
+// write, not this finding. Copies leave the flags alone, so nothing about
+// them moves.
+static bool mov_copy_foldable(const uint8_t *inst, size_t len,
+                              const uint8_t *branch_targets,
+                              size_t next_offset,
+                              const xed_decoded_inst_t *mov_rr)
+{
+    // The copy: mov B, A -- register to register, 32 or 64 bits.
+    if (xed_decoded_inst_get_iclass(mov_rr) != XED_ICLASS_MOV ||
+        xed_decoded_inst_number_of_memory_operands(mov_rr) != 0 ||
+        xed_operand_values_has_immediate(
+            xed_decoded_inst_operands_const(mov_rr))) {
+        return false;
+    }
+    xed_reg_enum_t b = xed_decoded_inst_get_reg(mov_rr, XED_OPERAND_REG0);
+    xed_reg_enum_t a = xed_decoded_inst_get_reg(mov_rr, XED_OPERAND_REG1);
+    if (xed_reg_class(b) != XED_REG_CLASS_GPR ||
+        xed_reg_class(a) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    unsigned copy_bits = xed_get_register_width_bits64(b);
+    xed_reg_enum_t b_enc = xed_get_largest_enclosing_register(b);
+    xed_reg_enum_t a_enc = xed_get_largest_enclosing_register(a);
+    if (copy_bits < 32 || a_enc == b_enc || a_enc == XED_REG_RSP) {
+        return false;
+    }
+
+    int readers = 0;
+    size_t cur = next_offset;
+    for (int slot = 0; slot < APX_NDD_WINDOW - 1; ++slot) {
+        if (cur >= len) {
+            return false;
+        }
+        xed_decoded_inst_t use;
+        decode_init(&use);
+        if (xed_decode(&use, inst + cur, len - cur) != XED_ERROR_NONE) {
+            return false;
+        }
+        size_t after = cur + xed_decoded_inst_get_length(&use);
+
+        xed_category_enum_t category = xed_decoded_inst_get_category(&use);
+        if (category == XED_CATEGORY_COND_BR) {
+            // The span ends here; B must die down both successors.
+            return readers > 0 &&
+                   !branch_target_in(branch_targets, next_offset, cur) &&
+                   !reg_live_after_branch(inst, len, cur, b_enc);
+        }
+        if (category == XED_CATEGORY_CALL ||
+            category == XED_CATEGORY_RET ||
+            category == XED_CATEGORY_UNCOND_BR ||
+            category == XED_CATEGORY_SYSCALL ||
+            category == XED_CATEGORY_SYSRET ||
+            category == XED_CATEGORY_INTERRUPT) {
+            return false;
+        }
+
+        bool reads_b = false, writes_b = false, kills_b = false;
+        bool high_byte = false, narrow_b_read = false;
+        const xed_inst_t *xi = xed_decoded_inst_inst(&use);
+        unsigned nops = xed_inst_noperands(xi);
+        for (unsigned i = 0; i < nops; ++i) {
+            const xed_operand_t *operand = xed_inst_operand(xi, i);
+            xed_operand_enum_t name = xed_operand_name(operand);
+            if (!xed_operand_is_register(name)) {
+                continue;
+            }
+            xed_reg_enum_t r = xed_decoded_inst_get_reg(&use, name);
+            if (r == XED_REG_AH || r == XED_REG_BH || r == XED_REG_CH ||
+                r == XED_REG_DH) {
+                high_byte = true;
+            }
+            xed_reg_enum_t enc = xed_get_largest_enclosing_register(r);
+            if (enc == a_enc && xed_operand_written(operand)) {
+                return false;
+            }
+            if (enc != b_enc) {
+                continue;
+            }
+            unsigned bits = xed_get_register_width_bits64(r);
+            if (xed_operand_written(operand)) {
+                writes_b = true;
+                kills_b = bits >= 32 &&
+                    reg_kill_iclass(xed_decoded_inst_get_iclass(&use));
+            }
+            if (xed_operand_read(operand)) {
+                if (xed_operand_operand_visibility(operand) !=
+                        XED_OPVIS_EXPLICIT || bits > copy_bits) {
+                    return false;
+                }
+                reads_b = true;
+                narrow_b_read |= bits == 8;
+            }
+        }
+        int nmem = xed_decoded_inst_number_of_memory_operands(&use);
+        for (int m = 0; m < nmem; ++m) {
+            if (xed_get_largest_enclosing_register(
+                    xed_decoded_inst_get_base_reg(&use, m)) == b_enc ||
+                xed_get_largest_enclosing_register(
+                    xed_decoded_inst_get_index_reg(&use, m)) == b_enc) {
+                if (copy_bits != 64) {
+                    return false;
+                }
+                reads_b = true;
+            }
+        }
+        if (narrow_b_read && high_byte) {
+            return false;
+        }
+
+        if (writes_b) {
+            // The end of B's value: it must be overwritten whole, and not
+            // read on the way.
+            return kills_b && !reads_b && readers > 0 &&
+                   !branch_target_in(branch_targets, next_offset, after);
+        }
+        if (reads_b) {
+            ++readers;
+        }
+        cur = after;
+    }
+    return false;
+}
+
 // Multi-instruction peephole. shl reg, k followed by sar reg, k on the same
 // register shifts the low m = width - k bits to the top and arithmetic-shifts
 // them back: it sign-extends the low m bits in place. When m is a register
@@ -14755,6 +14921,16 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // Reported against the mov (at `offset`). See mov_add_foldable_to_lea.
         if (mov_add_foldable_to_lea(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "MOV+ADD foldable to LEA", offset, &xedd,
+                inst + offset);
+            ++errors;
+        }
+
+        // Multi-instruction peephole: mov B, A whose readers could all read
+        // A, B dying after them, is a copy the readers do not need. Reported
+        // against the mov (at `offset`), the one that disappears. See
+        // mov_copy_foldable.
+        if (mov_copy_foldable(inst, len, branch_targets, next, &xedd)) {
+            emit_finding(&sink, "MOV copy foldable", offset, &xedd,
                 inst + offset);
             ++errors;
         }

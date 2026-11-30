@@ -124,6 +124,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1303,7 +1304,42 @@ static void plant_fold(struct gen *g)
     int w = chance(&g->rng, 60) ? 64 : 32;
     static const char *const ALU[] = {"add", "sub", "and", "or", "xor", "cmp",
                                       "test", "mov"};
-    switch (rnd(&g->rng, 16)) {
+    switch (rnd(&g->rng, 17)) {
+    case 16: { // a copy read in place, the copy often dead afterwards
+        // B is r and A is s. The readers are drawn from several kinds; one
+        // that writes A, or a filler instruction, tests the refusals.
+        int c = body_reg_other(g, r);
+        ADD("mov %s, %s", gpr(r, w), gpr(s, w));
+        int nreaders = 1 + (int) rnd(&g->rng, 3);
+        for (int k = 0; k < nreaders; ++k) {
+            switch (rnd(&g->rng, 6)) {
+            case 0:
+                ADD("mov %s, %s", gpr(c, w), gpr(r, w));
+                break;
+            case 1:
+                ADD("add %s, %s", gpr(c, w), gpr(r, w));
+                break;
+            case 2:
+                ADD("cmp %s, %d", gpr(r, w), (int) rnd(&g->rng, 64));
+                break;
+            case 3:
+                ADD("lea %s, [%s+%d]", gpr(c, 64), gpr(r, 64),
+                    (int) rnd(&g->rng, 64));
+                break;
+            case 4:
+                ADD("xor %s, %s", gpr(chance(&g->rng, 20) ? s : c, w),
+                    gpr(r, w));
+                break;
+            default:
+                gen_filler(g);
+                break;
+            }
+        }
+        if (chance(&g->rng, 70)) {
+            ADD("mov %s, 7", gpr(r, 32));
+        }
+        break;
+    }
     case 14: { // a LOCK CMPXCHG retry loop around one bitwise op
         static const int CW[] = {64, 64, 32, 32, 16, 8};
         int cw = CW[rnd(&g->rng, 6)];
@@ -4376,6 +4412,66 @@ static bool rw_mov_add_lea(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// Respell every name of GPR `from` in `text` as the same width of `to`.
+static void rename_gpr(const char *text, int from, int to, char *out,
+                       size_t outlen)
+{
+    size_t o = 0;
+    for (const char *p = text; *p != '\0' && o + 1 < outlen;) {
+        if (isalnum((unsigned char) *p)) {
+            char tok[16];
+            size_t n = 0;
+            while (isalnum((unsigned char) p[n]) && n + 1 < sizeof(tok)) {
+                tok[n] = p[n];
+                ++n;
+            }
+            tok[n] = '\0';
+            int num, bits;
+            const char *w = tok;
+            if (gpr_parse(tok, &num, &bits) && num == from) {
+                w = gpr(to, bits);
+            }
+            o += (size_t) snprintf(out + o, outlen - o, "%s", w);
+            p += n;
+        } else {
+            out[o++] = *p++;
+        }
+    }
+    out[o < outlen ? o : outlen - 1] = '\0';
+}
+
+// mov B, A ; readers of B ; B overwritten  ->  the readers reading A
+static bool rw_mov_copy_fold(const struct view *v, int i, struct prog *out,
+                             char *why, size_t whylen)
+{
+    struct ins in;
+    ins_parse(itext(v, i), &in);
+    int b, bbits, a, abits;
+    if (strcmp(in.mn, "mov") != 0 || !reg_op(in.op[0], &b, &bbits) ||
+        !reg_op(in.op[1], &a, &abits)) {
+        FAIL("not MOV reg, reg");
+    }
+    // The readers: every instruction touching B up to the one that writes
+    // it, or to a branch.
+    int renamed = 0;
+    for (int j = next_insn(v, i); j >= 0; j = next_insn(v, j)) {
+        if (itext(v, j)[0] == 'j' || writes_gpr(v, j, b)) {
+            break;
+        }
+        if (touches_gpr(v, j, b)) {
+            char t[sizeof(out->it[j].text)];
+            rename_gpr(itext(v, j), b, a, t, sizeof(t));
+            item_set(&out->it[j], "%s", t);
+            ++renamed;
+        }
+    }
+    if (renamed == 0) {
+        FAIL("no reader of the copy");
+    }
+    delete_item(out, i);
+    return true;
+}
+
 // mov R, [m] ; consumer reading R  ->  consumer reading [m]
 static bool load_fold(const struct view *v, int i, struct prog *out,
                       char *why, size_t whylen, int src_operand,
@@ -4690,6 +4786,7 @@ static const struct kind KINDS[] = {
     {"ADD foldable into memory", rw_add_into_mem, MODE_FOLD},
     {"ADD foldable into LEA", rw_add_into_lea, MODE_FOLD},
     {"MOV+ADD foldable to LEA", rw_mov_add_lea, MODE_FOLD},
+    {"MOV copy foldable", rw_mov_copy_fold, MODE_FOLD},
     {"load foldable into ALU", rw_load_alu, MODE_FOLD},
     {"load foldable into compare", rw_load_cmp, MODE_FOLD},
     {"load foldable into extend", rw_load_ext, MODE_FOLD},

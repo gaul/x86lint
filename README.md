@@ -1945,6 +1945,23 @@ check table applies to JIT output:
   turns the dumps into the per-process, per-tier and per-check tables the
   write-up below is made of, streaming `-v` text because a browser tab's
   findings do not fit in `--json`.
+* `tools/jitperf.py` weights the findings by how often their code runs. It
+  reads a `perf inject --jit` directory -- the profile and the
+  `jitted-PID-N.so` objects perf writes for each code object an engine
+  reported through its jitdump (`d8 --perf-prof`) -- gives every instruction
+  of a sampled object its basic block's mean samples per instruction, scans
+  the same objects with `--json`, and ranks each tier's checks by the share
+  of the tier's executed instructions their findings name, next to their
+  static counts and with the hottest sites. On AMD, `perf record -e
+  ibs_op/swfilt=1,cnt_ctl=1/u -k mono` samples precise instructions by
+  dispatched op, unprivileged; the tool's docstring has the whole recipe.
+  Static counts rank checks poorly. On JetStream 3 in V8, oversized ADD/SUB
+  one is the most common finding in the builtins (662) while oversized
+  branch displacement names the most of their executed instructions; in
+  TurboFan's code the stale VEX merge operand has 1,863 findings against
+  the branches' 25,884 but names a third as many executed instructions;
+  and in the bytecode handlers the 11 MOV copy foldable findings name 1.5%
+  of the executed instructions, more than any other check.
 
 Both write one section per code object at the address the engine compiled it
 to, so a finding cross-references straight back into the dump, and separate

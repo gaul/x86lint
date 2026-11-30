@@ -70,13 +70,14 @@ tools/defuse: tools/defuse.c tools/corpus.c tools/corpus.h
 		tools/defuse.c tools/corpus.c $(TOOL_LIBS) -o $@
 
 # Run the unit suite, the ELF-driver smoke test, the JIT-converter tests and
-# the tests of the CET-attribution and flag-census tools.
+# the tests of the CET-attribution, flag-census and profile-weighting tools.
 check: all
 	./x86lint_test
 	./driver_test.sh
 	./jit_test.sh
 	./cetblame_test.sh
 	./flagcensus_test.sh
+	./jitperf_test.sh
 
 # Run x86lint's advice: tools/rwfuzz applies each finding's rewrite to random
 # programs and runs original and rewrite natively (rwfuzz_test.sh). Not part of

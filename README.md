@@ -1881,13 +1881,17 @@ built separately with `XED_PATH=/path/to/xed make tools` (which also builds
   only Python and readelf, and fetches debug info with `debuginfod-find`.
 * `tools/flagcensus.py BINARY [DEBUGINFO]` counts a binary's compilation
   units by the hardening flags GCC recorded for each: stack protector, frame
-  pointers, stack-clash probes, `-O` and `-fcf-protection`. Use it when a
-  `-p` share falls short of the distribution's flags. A low frame-pointer
-  share can mean a package dropped the flag, or only that GCC gave frameless
-  functions no frame; the census tells them apart. A flag the command line
-  does not mention reads as the compiler's default, which differs by
-  distribution. `-D` options are not recorded, so FORTIFY cannot be read
-  this way.
+  pointers, stack-clash probes, `-O`, `-fcf-protection` and
+  `_FORTIFY_SOURCE`. Use it when a `-p` share falls short of the
+  distribution's flags. A low frame-pointer share can mean a package dropped
+  the flag, or only that GCC gave frameless functions no frame; the census
+  tells them apart. A flag the recorded command line does not mention reads
+  as upstream GCC's default, with every protection off: a distribution GCC
+  that turns one on through its specs records the option it injects, as
+  Ubuntu's does for all of them, and Fedora's injects none. GCC records the
+  `-D` and `-U` options that name `_FORTIFY_SOURCE` and no others. An LTO
+  unit records none at all, so its FORTIFY setting reads `?`; the C units
+  it was built from carry theirs.
 * `tools/split.py` splits a mixed C++/Rust binary's findings by language.
   It takes `x86lint -v` or `tools/shapescan` output and attributes each
   finding to the function containing it, and the function to C++ or Rust by

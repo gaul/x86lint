@@ -12,23 +12,33 @@ unit's command line in DW_AT_producer (-grecord-gcc-switches is the
 default). This tool groups the units by compiler and by the last setting of
 each flag below, which is the one that took effect:
 
-  ssp    -fstack-protector[-strong|-all|-explicit], -fno-stack-protector
-  fp     -f[no-]omit-frame-pointer
-  leaf   -m[no-]omit-leaf-frame-pointer
-  clash  -f[no-]stack-clash-protection
-  O      the optimization level
-  cf     -fcf-protection[=...]
+  ssp      -fstack-protector[-strong|-all|-explicit], -fno-stack-protector
+  fp       -f[no-]omit-frame-pointer
+  leaf     -m[no-]omit-leaf-frame-pointer
+  clash    -f[no-]stack-clash-protection
+  O        the optimization level
+  cf       -fcf-protection[=...]
+  fortify  -D_FORTIFY_SOURCE[=N], -U_FORTIFY_SOURCE
 
-A dash means the command line does not mention the flag, so the compiler's
-built-in default applies. That default is a distribution decision: Ubuntu's
-GCC enables the stack protector, stack-clash probes and -fcf-protection by
-itself, Fedora's only -fcf-protection. Units whose producer records no
-command line at all -- assembly, clang without -grecord-command-line, rustc,
-Go -- are grouped by producer alone.
+A dash means the recorded command line does not mention the flag, so
+upstream GCC's default applies, under which none of these protections is
+on. A distribution's GCC that enables one through its specs records the
+injected option like any other: Ubuntu's shows -fstack-protector-strong,
+-fstack-clash-protection, -fcf-protection and, from -O1 up,
+-D_FORTIFY_SOURCE=3 on units whose command line said nothing. Fedora's GCC
+injects none; its hardening is redhat-rpm-config's flags, recorded as the
+build passed them.
 
-The producer does not record -D options, so _FORTIFY_SOURCE cannot be read
-this way. Debug info is found as tools/cetblame.py finds it: the binary's
-own, the DEBUGINFO argument, or debuginfod-find by build ID.
+Of the -D and -U options GCC records only those naming _FORTIFY_SOURCE,
+which is enough. An LTO unit (GNU GIMPLE) records the code-generation flags
+but no preprocessor options at all, since its source was preprocessed when
+the C units it came from were compiled, so its fortify reads ? rather than
+a dash; annobin's notes say no more (FL:-2 for "lto"). Units whose producer
+records no command line at all -- assembly, clang without
+-grecord-command-line, rustc, Go -- are grouped by producer alone.
+
+Debug info is found as tools/cetblame.py finds it: the binary's own, the
+DEBUGINFO argument, or debuginfod-find by build ID.
 """
 import argparse
 import collections
@@ -46,6 +56,10 @@ FLAGS = (
     ('clash', r'-f(?:no-)?stack-clash-protection'),
     ('O', r'-O[0-3sgz]?|-Ofast'),
     ('cf', r'-fcf-protection(?:=\w+)?'),
+    # GCC records a command-line -D with a space before the macro name and
+    # a -Wp,-D without one; the last -D or -U is the one the preprocessor
+    # was left with.
+    ('fortify', r'-[DU] ?_FORTIFY_SOURCE(?:=\w*)?'),
 )
 
 
@@ -59,10 +73,18 @@ def last(producer, pattern):
 
 def switches(producer):
     """The flag settings a producer records, or None when it records no
-    command line."""
+    command line. An LTO unit's fortify is '?': it records no preprocessor
+    options."""
     if not re.search(r'\s-[A-Za-z]', producer):
         return None
-    return tuple((k, last(producer, p)) for k, p in FLAGS)
+    lto = producer.startswith('GNU GIMPLE')
+    sw = []
+    for k, p in FLAGS:
+        v = last(producer, p)
+        if k == 'fortify':
+            v = '?' if lto else v and v.replace(' ', '')
+        sw.append((k, v))
+    return tuple(sw)
 
 
 def main():

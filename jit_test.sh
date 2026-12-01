@@ -203,6 +203,37 @@ if convert jitdump2elf.py "$dir/rec.jitdump" -o "$dir/rec.elf" \
     expect "$dir/out" '^3 optimization opportunities in 7 instructions$'
 fi
 
+# === perf's jitdump (V8 --perf-prof) ===
+#
+# A 40-byte header, then records of u32 id | u32 size | u64 timestamp. Only
+# JIT_CODE_LOAD (0) carries code: u32 pid | u32 tid | u64 vma | u64 addr |
+# u64 size | u64 index | name NUL | code. Other records (here a
+# JIT_CODE_DEBUG_INFO, 4) are stepped over by their size, and a record cut
+# off at the end is dropped.
+python3 - "$dir/jit-1.dump" <<'PYEOF'
+import struct, sys
+def load(addr, name, code):
+    body = struct.pack('<IIQQQQ', 1, 1, addr, addr, len(code), 0) + \
+        name + b'\0' + code
+    return struct.pack('<IIQ', 0, 16 + len(body), 0) + body
+with open(sys.argv[1], 'wb') as f:
+    f.write(struct.pack('<IIIIIIQQ', 0x4A695444, 1, 40, 62, 0, 1, 0, 0))
+    f.write(load(0x7f0000001000, b'JS:*add', bytes.fromhex('87c8c3')))
+    f.write(struct.pack('<IIQ', 4, 24, 0) + b'\0' * 8)
+    f.write(load(0x7f0000002000, b'Builtin:Abort', bytes.fromhex('87c8c3')))
+    f.write(load(0x7f0000003000, b'JS:*cut', bytes.fromhex('87c8c3'))[:-2])
+PYEOF
+
+if convert jitdump2elf.py "$dir/jit-1.dump" -o "$dir/perf.elf" \
+        --map "$dir/perf.map"; then
+    expect "$dir/conv" '^2 code blobs, 6 code bytes' "the two whole loads"
+    expect "$dir/conv" 'were not a complete record' "truncation report"
+    expect "$dir/perf.map" '^JS:_add 0x7f0000001000 3$' "the name, sanitized"
+    expect "$dir/perf.map" '^Builtin:Abort 0x7f0000002000 3$'
+    "$X86LINT" "$dir/perf.elf" >"$dir/out" 2>&1
+    expect "$dir/out" '^ +2 +oversized XCHG encoding$'
+fi
+
 # --min-bytes drops the blobs too small to hold a window, which is how a dump
 # full of one-instruction stubs is kept out of a corpus figure.
 if convert jitdump2elf.py "$dir/rec.jitdump" -o "$dir/min.elf" \

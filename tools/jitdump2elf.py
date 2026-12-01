@@ -94,8 +94,50 @@ def parse_dump(path):
     return chunks, truncated
 
 
+PERF_MAGICS = (b'DTiJ', b'JiTD')     # 0x4A695444, either byte order
+PERF_HEADER = struct.Struct('<IIIIIIQQ')
+PERF_RECORD = struct.Struct('<IIQ')
+PERF_CODE_LOAD = struct.Struct('<IIQQQQ')
+JIT_CODE_LOAD = 0
+
+
+def parse_perf_dump(path):
+    """Return (chunks, truncated_bytes) from perf's jit-PID.dump, the file
+    V8's --perf-prof (and any other engine speaking perf's jitdump format)
+    writes: every JIT_CODE_LOAD record, which carries the code bytes. Code
+    a later record moves or reuses an address for is kept as it was loaded,
+    each load its own blob."""
+    with open(path, 'rb') as f:
+        blob = f.read()
+    if blob[:4] == b'JiTD':
+        raise SystemExit('%s: big-endian jitdump is not supported' % path)
+    header_size = PERF_HEADER.unpack_from(blob, 0)[2]
+    chunks = []
+    names = jitelf.NameTable()
+    off = header_size
+    end = len(blob)
+    while off + PERF_RECORD.size <= end:
+        rid, size, _ = PERF_RECORD.unpack_from(blob, off)
+        if size < PERF_RECORD.size or off + size > end:
+            return chunks, end - off
+        if rid == JIT_CODE_LOAD:
+            body = off + PERF_RECORD.size
+            _, _, vma, addr, csize, index = PERF_CODE_LOAD.unpack_from(
+                blob, body)
+            name_at = body + PERF_CODE_LOAD.size
+            nul = blob.index(b'\0', name_at, off + size)
+            name = blob[name_at:nul].decode('utf-8', 'replace')
+            code = blob[nul + 1:nul + 1 + csize]
+            if len(code) == csize and csize:
+                chunks.append(jitelf.Chunk(
+                    names.unique(name or 'jit_%x' % addr), addr, code))
+        off += size
+    return chunks, end - off
+
+
 def main():
-    ap = jitelf.parser(__doc__, 'raw JIT dump written by an engine hook')
+    ap = jitelf.parser(__doc__, 'raw JIT dump written by an engine hook, '
+                       'or perf\'s jit-PID.dump')
     jitelf.add_output_args(ap, 'jitcode.elf')
     ap.add_argument('--raw', action='store_true',
                     help='the input is one bare code blob, not records')
@@ -112,7 +154,10 @@ def main():
             code = f.read()
         chunks = [jitelf.Chunk(args.name, int(args.addr, 0), code)]
     else:
-        chunks, truncated = parse_dump(args.dump)
+        with open(args.dump, 'rb') as f:
+            perf = f.read(4) in PERF_MAGICS
+        parse = parse_perf_dump if perf else parse_dump
+        chunks, truncated = parse(args.dump)
         if truncated:
             print('%d trailing bytes were not a complete record and were '
                   'dropped' % truncated, file=sys.stderr)

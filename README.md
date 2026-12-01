@@ -1938,6 +1938,9 @@ check table applies to JIT output:
   x86lint scans, because eight bytes of code pointer decode into whatever
   the heap address spells and none of it shows in the undecodable-byte
   count; in a browser that was 17.5% of the raw figure.
+  `tools/jitdump2elf.py` also reads perf's own `jit-PID.dump`, which V8
+  writes under `--perf-prof` with no patch and no disassembler build: every
+  `JIT_CODE_LOAD` record, builtins and bytecode handlers included.
 * `tools/jetstream3/run-browser.sh` runs JetStream 3 in a headless Firefox
   built with the patch, serving the checkout on loopback and taking the
   driver's own `POST /report` as the end, and leaves one dump per process;

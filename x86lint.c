@@ -15753,12 +15753,16 @@ struct zext_regs {
     // immediate or memory), so that the matching POP restores it: a JIT
     // saves registers around a call in deferred code that way, and a POP
     // read as a fresh definition would flood the join that follows. A POP
-    // matches the innermost push of its own register, since arguments pushed
-    // for the call between the saves and the restores are the callee's to
-    // pop.
+    // takes the top of the stack, whatever register it pops into: a baseline
+    // compiler's value stack pushes from one register and pops into another.
+    // Only the entries below ncalled -- those pushed before the last call, or
+    // whose depth paths disagree on -- may have been popped by someone else,
+    // since arguments pushed for a call are the callee's to pop; there a POP
+    // matches the innermost push of its own register instead.
     struct zext_reg pushed[ZEXT_PUSHES];
     int8_t pushed_gpr[ZEXT_PUSHES];
     uint8_t npushed;
+    uint8_t ncalled;
 };
 
 struct x86lint_zext {
@@ -15918,6 +15922,7 @@ static void zext_reset(struct zext_regs *s)
         s->slots[i].base = XED_REG_INVALID;
     }
     s->npushed = 0;
+    s->ncalled = 0;
 }
 
 // The register g of instruction `inst` now holds that instruction's
@@ -16079,6 +16084,9 @@ static bool zext_meet(struct zext_regs *into, const struct zext_regs *from)
         changed |= zext_meet_reg(&into->regs[g], from->regs[g]);
     }
     // Paths that disagree on the stack's depth keep only what they share.
+    // Where the depths differ, neither path's top is the top, so a POP falls
+    // back to matching by register.
+    bool agree = from->npushed == into->npushed;
     if (from->npushed < into->npushed) {
         into->npushed = from->npushed;
         changed = true;
@@ -16086,10 +16094,22 @@ static bool zext_meet(struct zext_regs *into, const struct zext_regs *from)
     for (int i = 0; i < into->npushed; ++i) {
         if (into->pushed_gpr[i] != from->pushed_gpr[i]) {
             into->npushed = (uint8_t) i;
+            agree = false;
             changed = true;
             break;
         }
         changed |= zext_meet_reg(&into->pushed[i], from->pushed[i]);
+    }
+    uint8_t ncalled = into->npushed;
+    if (agree) {
+        ncalled = into->ncalled > from->ncalled ? into->ncalled : from->ncalled;
+    }
+    if (ncalled > into->npushed) {
+        ncalled = into->npushed;
+    }
+    if (ncalled != into->ncalled) {
+        into->ncalled = ncalled;
+        changed = true;
     }
     // Slots meet like registers, a slot one path does not know counting as
     // UNKNOWN: a definition on either path survives the join, a known
@@ -16206,16 +16226,23 @@ static void zext_step(x86lint_zext *z, const xed_decoded_inst_t *x,
     if (iclass == XED_ICLASS_PUSH || iclass == XED_ICLASS_POP) {
         zext_slot_drop_base(s, XED_REG_RSP);
         if (iclass == XED_ICLASS_POP) {
-            if (g0 >= 0 && w0 == 64) {
-                int i = s->npushed - 1;
+            int i = -1;
+            if (s->npushed > s->ncalled) {
+                i = s->npushed - 1;
+            } else if (g0 >= 0) {
+                i = s->npushed - 1;
                 while (i >= 0 && s->pushed_gpr[i] != g0) {
                     --i;
                 }
-                if (i >= 0) {
-                    s->regs[g0] = s->pushed[i];
-                    s->npushed = (uint8_t) i;
-                } else {
-                    s->regs[g0].state = ZS_UNKNOWN;
+            }
+            if (g0 >= 0 && w0 == 64) {
+                s->regs[g0] = i >= 0 ? s->pushed[i]
+                                     : (struct zext_reg) {ZS_UNKNOWN, 0};
+            }
+            if (i >= 0) {
+                s->npushed = (uint8_t) i;
+                if (s->ncalled > s->npushed) {
+                    s->ncalled = s->npushed;
                 }
             }
             return;
@@ -16226,6 +16253,9 @@ static void zext_step(x86lint_zext *z, const xed_decoded_inst_t *x,
             memmove(s->pushed_gpr, s->pushed_gpr + 1,
                     (ZEXT_PUSHES - 1) * sizeof(s->pushed_gpr[0]));
             --s->npushed;
+            if (s->ncalled > 0) {
+                --s->ncalled;
+            }
         }
         struct zext_reg saved = {ZS_UNKNOWN, 0};
         int8_t from = -1;
@@ -16339,6 +16369,7 @@ static void zext_step(x86lint_zext *z, const xed_decoded_inst_t *x,
         // Moving RSP other than by a call loses track of what was pushed.
         if (parent == XED_REG_RSP && category != XED_CATEGORY_CALL) {
             s->npushed = 0;
+            s->ncalled = 0;
         }
         unsigned width = xed_get_register_width_bits64(r);
         if (width == 32) {
@@ -16368,6 +16399,7 @@ static void zext_step(x86lint_zext *z, const xed_decoded_inst_t *x,
         for (int g = 0; g < ZEXT_GPRS; ++g) {
             s->regs[g].state = ZS_UNKNOWN;
         }
+        s->ncalled = s->npushed;
     }
 }
 

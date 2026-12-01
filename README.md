@@ -1420,7 +1420,9 @@ Unlike the lint scan this is a heuristic with false positives. Definitions
 flow through each function's control-flow graph (direct branches and
 fall-through; an ENDBR64 or anything else no direct edge reaches starts
 unknown), through 64-bit register copies, RBP/RSP frame-slot spills and
-reloads, and PUSH/POP pairs matched by register, and meet at joins by "may",
+reloads, and PUSH/POP pairs (a POP takes the top of the stack, or, past a
+call whose callee may have popped its arguments, the innermost push of its
+own register), and meet at joins by "may",
 because the bug is a phi of a zero-extended Smi path and a 64-bit truncation
 on the deferred double path. Values whose upper half is a function of the
 lower (32-bit writes, MOVZX/MOVSX/MOVSXD, AND with a non-negative

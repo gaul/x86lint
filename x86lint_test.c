@@ -10391,6 +10391,26 @@ static void zext_test(void)
     };
     assert(zext_scan_one(saved_def, sizeof(saved_def),
                          X86LINT_ZEXT_CHECKED) == 1);
+    // With no call in between, a POP takes the top of the stack whatever
+    // register it pops into, as a baseline compiler's value stack does.
+    static const uint8_t shuffled[] = {
+        0xf2, 0x48, 0x0f, 0x2c, 0xc8,       // cvttsd2si rcx, xmm0
+        0xba, 0x05, 0x00, 0x00, 0x00,       // mov edx, 5
+        0x51, 0x52,                         // push rcx; push rdx
+        0x59, 0x5e,                         // pop rcx; pop rsi
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(shuffled, sizeof(shuffled),
+                         X86LINT_ZEXT_CHECKED) == 0);
+    static const uint8_t shuffled_def[] = {
+        0xb9, 0x05, 0x00, 0x00, 0x00,       // mov ecx, 5
+        0xf2, 0x48, 0x0f, 0x2c, 0xd0,       // cvttsd2si rdx, xmm0
+        0x51, 0x52,                         // push rcx; push rdx
+        0x59, 0x5e,                         // pop rcx; pop rsi
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(shuffled_def, sizeof(shuffled_def),
+                         X86LINT_ZEXT_CHECKED) == 1);
 
     // A 64-bit spill of a zero-extended value reloads zero-extended; a
     // 32-bit spill reloaded as 64 bits brings back stale upper bytes.

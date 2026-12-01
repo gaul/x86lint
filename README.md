@@ -449,6 +449,7 @@ with `=` (`--function=main`).
 | `-c`, `--constants` | a constant census |
 | `-n`, `--inlining` | an inlining census |
 | `-j`, `--jcc` | a JCC-erratum audit |
+| `-z`, `--zext` | a zero-extension audit (heuristic) |
 | `-s`, `--thunks` | a speculation-thunk audit |
 | `-p`, `--properties` | a build-property audit |
 | `--json` | the findings and verdicts as JSON on stdout |
@@ -1401,6 +1402,45 @@ nothing, but V8's is gated on the host CPU actually having the erratum, so a
 dump's verdict describes the machine that produced it and not the engine: on
 an AMD host a V8 corpus reports `mitigation absent`, correctly, because
 nothing there needed padding.
+
+## Zero-extension audit (`-z`, `--zext`)
+
+A 32-bit write zero-extends into bits 63:32; a 64-bit write promises nothing
+about them. A JIT instruction selector that elides a zero-extension because
+it believes an i32 producer left the upper half clear -- and is wrong, as
+with a 64-bit `CVTTSD2SI` truncating a double -- leaves an index whose bounds
+check, made at 32 bits, never saw the bits a 64-bit address uses. That is a
+recurring sandbox-escape shape, and nothing in the machine code says which
+width a value "is". The audit infers it from the readers: a 64-bit
+definition read both as 32 and as 64 bits is reported, worst first --
+`checked` (compared as 32 bits and used as a 64-bit address index, with no
+64-bit range check of it anywhere), `index`, `base`, `arith`.
+
+Unlike the lint scan this is a heuristic with false positives. Definitions
+flow through each function's control-flow graph (direct branches and
+fall-through; an ENDBR64 or anything else no direct edge reaches starts
+unknown), through 64-bit register copies, RBP/RSP frame-slot spills and
+reloads, and PUSH/POP pairs matched by register, and meet at joins by "may",
+because the bug is a phi of a zero-extended Smi path and a 64-bit truncation
+on the deferred double path. Values whose upper half is a function of the
+lower (32-bit writes, MOVZX/MOVSX/MOVSXD, AND with a non-negative
+immediate, a small constant step of one of those) are not definitions. A
+call forgets every register.
+
+What it is good for is a before/after diff of a code generator change. On
+V8 (2026-11-30, d8 `--perf-prof` dumps through `tools/jitdump2elf.py`),
+dropping the `movl` after `kArchTruncateDoubleToI` (CL 8879690) changed
+nothing -- the same 3 `checked` findings on a truncation microbenchmark,
+the same 71 in d8's builtins, no truncation-sourced finding in JetStream 3
+-- while also planting the bug the reviewers worried about (claiming the
+truncation zero-extends, so the selector drops the extension before an
+index) added 14, 2 and 6 respectively, every one at a planted site. The
+absolute counts are noisier: irregexp keeps its position register as a
+sign-extended int32 in 64 bits by design (about 2,700 findings across
+JetStream), spill reloads whose store the analysis lost account for most of
+the ~130 left in JS code, and compiled C and C++ report counters the
+compiler widened to 64 bits and compares as the `int` they were declared
+(62 in bash, 175 in git, 162 in all of libLLVM).
 
 ## Speculation thunk audit (`-s`, `--thunks`)
 

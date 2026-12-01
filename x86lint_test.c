@@ -10269,6 +10269,190 @@ static void thunk_test(void)
     x86lint_thunk_destroy(NULL);
 }
 
+// Scan `code` at 0x1000 with a fresh zero-extension audit and return the
+// count of `kind`, asserting no other kind was found.
+static size_t zext_scan_one(const uint8_t *code, size_t len,
+                            enum x86lint_zext_kind kind)
+{
+    x86lint_zext *z = x86lint_zext_create();
+    assert(z != NULL);
+    x86lint_zext_scan(z, code, len, 0x1000);
+    size_t n = x86lint_zext_count(z, kind);
+    size_t all = x86lint_zext_count(z, X86LINT_ZEXT_CHECKED) +
+        x86lint_zext_count(z, X86LINT_ZEXT_INDEX) +
+        x86lint_zext_count(z, X86LINT_ZEXT_BASE) +
+        x86lint_zext_count(z, X86LINT_ZEXT_ARITH);
+    assert(all == n);
+    x86lint_zext_destroy(z);
+    return n;
+}
+
+static void zext_test(void)
+{
+#define CVTTSD2SI_RAX 0xf2, 0x48, 0x0f, 0x2c, 0xc0   // cvttsd2si rax, xmm0
+#define CMP_EAX_5 0x83, 0xf8, 0x05                   // cmp eax, 5
+#define LOAD_IDX_RAX 0x8b, 0x0c, 0x83                // mov ecx, [rbx+rax*4]
+    // The planted-bug shape: an i32 from a 64-bit truncation, compared as
+    // 32 bits and then used whole as an index.
+    static const uint8_t index[] = {CVTTSD2SI_RAX, CMP_EAX_5, LOAD_IDX_RAX,
+                                    0xc3};
+    assert(zext_scan_one(index, sizeof(index), X86LINT_ZEXT_CHECKED) == 1);
+    x86lint_zext *z = x86lint_zext_create();
+    x86lint_zext_scan(z, index, sizeof(index), 0x1000);
+    size_t nf = 0;
+    const x86lint_zext_finding *f = x86lint_zext_findings(z, &nf);
+    assert(nf == 1 && f[0].def_addr == 0x1000 && f[0].read32_addr == 0x1005 &&
+           f[0].wide_addr == 0x1008 && f[0].def_iclass == XED_ICLASS_CVTTSD2SI);
+    x86lint_zext_destroy(z);
+
+    // A 32-bit read that is not a compare: still mixed widths, but no
+    // bounds check is missing its upper half.
+    static const uint8_t stored[] = {CVTTSD2SI_RAX, 0x89, 0x07, LOAD_IDX_RAX,
+                                     0xc3};     // mov [rdi], eax
+    assert(zext_scan_one(stored, sizeof(stored), X86LINT_ZEXT_INDEX) == 1);
+
+    // movl eax, eax in between redefines it, zero-extended.
+    static const uint8_t extended[] = {CVTTSD2SI_RAX, 0x89, 0xc0, CMP_EAX_5,
+                                       LOAD_IDX_RAX, 0xc3};
+    assert(zext_scan_one(extended, sizeof(extended), X86LINT_ZEXT_INDEX) == 0);
+
+    // A sign-extended i32 agrees with itself at both widths.
+    static const uint8_t movsxd[] = {0x48, 0x63, 0xc1, CMP_EAX_5, LOAD_IDX_RAX,
+                                     0xc3};
+    assert(zext_scan_one(movsxd, sizeof(movsxd), X86LINT_ZEXT_INDEX) == 0);
+
+    // Only 64-bit readers: nothing says the value is an i32.
+    static const uint8_t wide[] = {0x48, 0x01, 0xc8, LOAD_IDX_RAX, 0xc3};
+    assert(zext_scan_one(wide, sizeof(wide), X86LINT_ZEXT_INDEX) == 0);
+
+    // The definition travels through a frame slot and a register copy: the
+    // 32-bit read is of the reload, the index use of the copy.
+    static const uint8_t travels[] = {
+        CVTTSD2SI_RAX,
+        0x48, 0x89, 0x45, 0xf8,     // mov [rbp-8], rax
+        0x48, 0x8b, 0x55, 0xf8,     // mov rdx, [rbp-8]
+        0x83, 0xfa, 0x05,           // cmp edx, 5
+        0x48, 0x89, 0xc1,           // mov rcx, rax
+        0x8b, 0x14, 0x8b,           // mov edx, [rbx+rcx*4]
+        0xc3,
+    };
+    assert(zext_scan_one(travels, sizeof(travels), X86LINT_ZEXT_CHECKED) == 1);
+
+    // Definitions flow across a branch to its target.
+    static const uint8_t joined[] = {CVTTSD2SI_RAX, CMP_EAX_5, 0x74, 0x00,
+                                     LOAD_IDX_RAX, 0xc3};
+    assert(zext_scan_one(joined, sizeof(joined), X86LINT_ZEXT_CHECKED) == 1);
+
+    // The phi TurboFan builds for ToInt32 of a Smi-or-double: the Smi path
+    // writes 32 bits, the deferred double path a 64-bit truncation, and the
+    // join is bounds-checked as 32 bits and used whole as an index.
+    static const uint8_t phi[] = {
+        0x74, 0x07,                         // 0:  je 9
+        0xb9, 0x05, 0x00, 0x00, 0x00,       // 2:  mov ecx, 5
+        0xeb, 0x05,                         // 7:  jmp 14
+        0xf2, 0x48, 0x0f, 0x2c, 0xc8,       // 9:  cvttsd2si rcx, xmm0
+        0x83, 0xf9, 0x05,                   // 14: cmp ecx, 5
+        0x8b, 0x14, 0x8b,                   // 17: mov edx, [rbx+rcx*4]
+        0xc3,
+    };
+    assert(zext_scan_one(phi, sizeof(phi), X86LINT_ZEXT_CHECKED) == 1);
+    // ... and the same with the deferred path zero-extending its result.
+    static const uint8_t phi_zx[] = {
+        0x74, 0x07,                         // 0:  je 9
+        0xb9, 0x05, 0x00, 0x00, 0x00,       // 2:  mov ecx, 5
+        0xeb, 0x07,                         // 7:  jmp 16
+        0xf2, 0x48, 0x0f, 0x2c, 0xc8,       // 9:  cvttsd2si rcx, xmm0
+        0x89, 0xc9,                         // 14: mov ecx, ecx
+        0x83, 0xf9, 0x05,                   // 16: cmp ecx, 5
+        0x8b, 0x14, 0x8b,                   // 19: mov edx, [rbx+rcx*4]
+        0xc3,
+    };
+    assert(zext_scan_one(phi_zx, sizeof(phi_zx), X86LINT_ZEXT_INDEX) == 0);
+
+    // A POP restores what the same register's PUSH saved, past arguments
+    // pushed for the call in between (the callee pops those).
+#define CMP_ECX_5 0x83, 0xf9, 0x05                   // cmp ecx, 5
+#define LOAD_IDX_RCX 0x8b, 0x14, 0x8b                // mov edx, [rbx+rcx*4]
+#define CALL0 0xe8, 0x00, 0x00, 0x00, 0x00
+    static const uint8_t saved[] = {
+        0xb9, 0x05, 0x00, 0x00, 0x00,       // mov ecx, 5
+        0x51,                               // push rcx
+        0xf2, 0x48, 0x0f, 0x2c, 0xd0,       // cvttsd2si rdx, xmm0
+        0x52,                               // push rdx (an argument)
+        CALL0,
+        0x59,                               // pop rcx
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(saved, sizeof(saved), X86LINT_ZEXT_CHECKED) == 0);
+    static const uint8_t saved_def[] = {
+        0xf2, 0x48, 0x0f, 0x2c, 0xc8,       // cvttsd2si rcx, xmm0
+        0x51, CALL0, 0x59,                  // push rcx; call; pop rcx
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(saved_def, sizeof(saved_def),
+                         X86LINT_ZEXT_CHECKED) == 1);
+
+    // A 64-bit spill of a zero-extended value reloads zero-extended; a
+    // 32-bit spill reloaded as 64 bits brings back stale upper bytes.
+    static const uint8_t spill64[] = {
+        0xb9, 0x05, 0x00, 0x00, 0x00,       // mov ecx, 5
+        0x48, 0x89, 0x4d, 0xf8,             // mov [rbp-8], rcx
+        CALL0,
+        0x48, 0x8b, 0x4d, 0xf8,             // mov rcx, [rbp-8]
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(spill64, sizeof(spill64), X86LINT_ZEXT_CHECKED) == 0);
+    static const uint8_t spill32[] = {
+        0xb9, 0x05, 0x00, 0x00, 0x00,       // mov ecx, 5
+        0x89, 0x4d, 0xf8,                   // mov [rbp-8], ecx
+        CALL0,
+        0x48, 0x8b, 0x4d, 0xf8,             // mov rcx, [rbp-8]
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(spill32, sizeof(spill32), X86LINT_ZEXT_CHECKED) == 1);
+
+    // A 64-bit range check saw the upper half; the INT64_MIN test that
+    // follows a 64-bit truncation (cmp r, 1; jo) did not.
+    static const uint8_t ranged[] = {
+        0xf2, 0x48, 0x0f, 0x2c, 0xc8,       // cvttsd2si rcx, xmm0
+        0x48, 0x81, 0xf9, 0xff, 0x3f, 0x00, 0x00,   // cmp rcx, 0x3fff
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(ranged, sizeof(ranged), X86LINT_ZEXT_INDEX) == 1);
+    static const uint8_t overflow_test[] = {
+        0xf2, 0x48, 0x0f, 0x2c, 0xc8,       // cvttsd2si rcx, xmm0
+        0x48, 0x83, 0xf9, 0x01,             // cmp rcx, 1
+        0x70, 0x00,                         // jo .+0
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(overflow_test, sizeof(overflow_test),
+                         X86LINT_ZEXT_CHECKED) == 1);
+
+    // A counter stepped by a constant from a known extension stays one.
+    static const uint8_t counter[] = {
+        0x31, 0xc9,                         // xor ecx, ecx
+        0x48, 0x83, 0xc1, 0x01,             // add rcx, 1
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(counter, sizeof(counter), X86LINT_ZEXT_CHECKED) == 0);
+#undef CMP_ECX_5
+#undef LOAD_IDX_RCX
+#undef CALL0
+
+    // A call leaves every register unknown.
+    static const uint8_t called[] = {CVTTSD2SI_RAX, CMP_EAX_5,
+                                     0xe8, 0x00, 0x00, 0x00, 0x00,
+                                     LOAD_IDX_RAX, 0xc3};
+    assert(zext_scan_one(called, sizeof(called), X86LINT_ZEXT_INDEX) == 0);
+
+    // A whole-register base rather than an index.
+    static const uint8_t base[] = {CVTTSD2SI_RAX, CMP_EAX_5, 0x8b, 0x08, 0xc3};
+    assert(zext_scan_one(base, sizeof(base), X86LINT_ZEXT_BASE) == 1);
+#undef CVTTSD2SI_RAX
+#undef CMP_EAX_5
+#undef LOAD_IDX_RAX
+}
+
 static void jcc_test(void)
 {
     // The boundary condition, one two-byte Jcc placed three ways. The scan
@@ -10651,6 +10835,7 @@ int main(int argc, char *argv[])
     build_branches_test();
     thunk_test();
     jcc_test();
+    zext_test();
     model_check_test();
 
     // Integration sweep: one buffer through check_instructions, asserted per

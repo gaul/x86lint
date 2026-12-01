@@ -15677,3 +15677,1034 @@ size_t x86lint_model_check(bool verbose, size_t *iforms)
     }
     return flaws;
 }
+
+// ---------------------------------------------------------------------------
+// Zero-extension audit (-z). See x86lint.h for what it looks for and why it is
+// a heuristic. The analysis is a forward dataflow over each function's
+// control-flow graph, as far as a linear sweep recovers one: blocks begin at
+// the function's start, at direct branch targets, after every branch and
+// after undecodable bytes, and are joined by fall-through and direct-branch
+// edges. A block nothing reaches by a direct edge -- an indirect-jump target
+// -- starts with every register unknown. States meet at a join by "may":
+// a register that holds a tracked definition on any incoming path holds it
+// at the join, since that is exactly the phi of a zero-extended i32 and a
+// 64-bit truncation that an instruction selector gets wrong. The iteration
+// reaches a fixpoint without recording anything, then one more pass records
+// the reads.
+//
+// Each register holds one of four states. UNKNOWN: nothing seen yet, or a
+// call's result. ZERO: a zero idiom, so a later 8- or 16-bit write leaves
+// defined bits (any other narrow write merges into the old value and ends
+// tracking). DEFINED: bits 63:32 are a known function of the low half -- a
+// 32-bit write (zero), a MOVZX/MOVSX/MOVSXD/CDQE extension, a 64-bit AND with
+// a non-negative immediate, a SHR by 32 or more -- so a 32-bit reader and a
+// 64-bit reader agree on the value. DEF: a tracked definition whose upper bits
+// are whatever its producer left, which is where a 32-bit reader and a 64-bit
+// reader can disagree. A 64-bit register copy and a 64-bit spill to and reload
+// from an RBP- or RSP-based slot carry the same definition, since that is how
+// a value travels between its producer and its readers in register-allocated
+// code; an XCHG swaps two.
+
+#define ZEXT_GPRS 16
+#define ZEXT_SLOTS 96
+#define ZEXT_KINDS (X86LINT_ZEXT_ARITH + 1)
+#define ZEXT_REGION_MAX (256u << 10)    // bytes analyzed as one graph at most
+#define ZEXT_PASSES 32
+
+enum zext_state { ZS_UNKNOWN, ZS_ZERO, ZS_DEFINED, ZS_DEF };
+
+// Which 64-bit reads a definition had, for the verdict.
+enum zext_wide { ZW_INDEX, ZW_BASE, ZW_ARITH, ZW_COUNT };
+
+struct zext_def {
+    size_t inst;        // its producer's index within the region
+    int gpr;
+    uint64_t addr;
+    xed_iclass_enum_t iclass;
+    bool r32;
+    uint64_t r32_addr;
+    xed_iclass_enum_t r32_iclass;
+    bool cmp32;         // one of the 32-bit reads was a CMP
+    uint64_t cmp32_addr;
+    bool cmp64;         // and a 64-bit CMP saw the whole value
+    bool wide[ZW_COUNT];
+    uint64_t wide_addr[ZW_COUNT];
+    xed_iclass_enum_t wide_iclass[ZW_COUNT];
+};
+
+struct zext_reg {
+    uint8_t state;
+    uint32_t def;       // index into defs when state == ZS_DEF
+};
+
+// A frame slot a 64-bit store filled from a register in a known state.
+struct zext_slot {
+    xed_reg_enum_t base;    // XED_REG_INVALID when free
+    int64_t disp;
+    struct zext_reg r;
+};
+
+#define ZEXT_PUSHES 16
+
+struct zext_regs {
+    struct zext_reg regs[ZEXT_GPRS];
+    struct zext_slot slots[ZEXT_SLOTS];
+    // What PUSH saved, innermost last, and from which register (-1 for an
+    // immediate or memory), so that the matching POP restores it: a JIT
+    // saves registers around a call in deferred code that way, and a POP
+    // read as a fresh definition would flood the join that follows. A POP
+    // matches the innermost push of its own register, since arguments pushed
+    // for the call between the saves and the restores are the callee's to
+    // pop.
+    struct zext_reg pushed[ZEXT_PUSHES];
+    int8_t pushed_gpr[ZEXT_PUSHES];
+    uint8_t npushed;
+};
+
+struct x86lint_zext {
+    const x86lint_func_range *funcs;
+    size_t nfuncs;
+    size_t instructions;
+    size_t skipped;
+    size_t defs64;
+    size_t count[ZEXT_KINDS];
+    size_t *producers[ZEXT_KINDS];      // per iclass, XED_ICLASS_LAST long
+    x86lint_zext_finding *findings;
+    size_t nfindings;
+    size_t capfindings;
+    // Per-region scratch.
+    struct zext_def *defs;
+    size_t ndefs;
+    size_t capdefs;
+    int32_t *def_at;        // each instruction's first definition, or -1
+    bool collect;           // the final pass: record reads
+    bool cur_bound;         // the instruction being read is a CMP that can
+                            // bound a value: not CMP r, 1 (with JO, the
+                            // INT64_MIN test after a 64-bit truncation)
+    struct zext_regs cur;
+};
+
+x86lint_zext *x86lint_zext_create(void)
+{
+    x86lint_zext *z = calloc(1, sizeof(*z));
+    if (z == NULL) {
+        return NULL;
+    }
+    for (int k = 0; k < ZEXT_KINDS; ++k) {
+        z->producers[k] = calloc(XED_ICLASS_LAST, sizeof(size_t));
+        if (z->producers[k] == NULL) {
+            x86lint_zext_destroy(z);
+            return NULL;
+        }
+    }
+    return z;
+}
+
+void x86lint_zext_destroy(x86lint_zext *z)
+{
+    if (z == NULL) {
+        return;
+    }
+    for (int k = 0; k < ZEXT_KINDS; ++k) {
+        free(z->producers[k]);
+    }
+    free(z->findings);
+    free(z->defs);
+    free(z);
+}
+
+void x86lint_zext_set_functions(x86lint_zext *z, const x86lint_func_range *funcs,
+                                size_t count)
+{
+    z->funcs = funcs;
+    z->nfuncs = count;
+}
+
+static int zext_gpr(xed_reg_enum_t r)
+{
+    if (r == XED_REG_INVALID || xed_reg_class(r) != XED_REG_CLASS_GPR) {
+        return -1;
+    }
+    xed_reg_enum_t p = xed_get_largest_enclosing_register(r);
+    if (p < XED_REG_RAX || p > XED_REG_R15) {
+        return -1;
+    }
+    return (int) (p - XED_REG_RAX);
+}
+
+static bool zext_high8(xed_reg_enum_t r)
+{
+    return r == XED_REG_AH || r == XED_REG_BH || r == XED_REG_CH ||
+           r == XED_REG_DH;
+}
+
+static const char *zext_func_at(const x86lint_zext *z, uint64_t addr,
+                                uint64_t *off)
+{
+    size_t lo = 0, hi = z->nfuncs;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (z->funcs[mid].start <= addr) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0 || addr >= z->funcs[lo - 1].end) {
+        return NULL;
+    }
+    *off = addr - z->funcs[lo - 1].start;
+    return z->funcs[lo - 1].name;
+}
+
+static void zext_record(x86lint_zext *z, enum x86lint_zext_kind kind,
+                        const struct zext_def *d, enum zext_wide w)
+{
+    ++z->count[kind];
+    ++z->producers[kind][d->iclass];
+    if (z->nfindings == z->capfindings) {
+        size_t cap = z->capfindings ? 2 * z->capfindings : 64;
+        x86lint_zext_finding *f = realloc(z->findings, cap * sizeof(*f));
+        if (f == NULL) {
+            return;
+        }
+        z->findings = f;
+        z->capfindings = cap;
+    }
+    x86lint_zext_finding *f = &z->findings[z->nfindings++];
+    f->kind = kind;
+    f->def_addr = d->addr;
+    f->def_iclass = d->iclass;
+    f->read32_addr = d->r32_addr;
+    f->read32_iclass = d->r32_iclass;
+    f->wide_addr = d->wide_addr[w];
+    f->wide_iclass = d->wide_iclass[w];
+    f->func_off = 0;
+    f->func = zext_func_at(z, d->addr, &f->func_off);
+}
+
+// Judge every definition the region made, then forget them.
+static void zext_judge(x86lint_zext *z)
+{
+    for (size_t i = 0; i < z->ndefs; ++i) {
+        const struct zext_def *d = &z->defs[i];
+        ++z->defs64;
+        if (!d->r32) {
+            continue;
+        }
+        // A 64-bit compare of the same value is a range check that did see
+        // the upper half (the int64 index a double converts to, checked
+        // against a bound before its low half is compared to a length).
+        if (d->cmp32 && !d->cmp64 && d->wide[ZW_INDEX]) {
+            struct zext_def checked = *d;
+            checked.r32_addr = d->cmp32_addr;
+            checked.r32_iclass = XED_ICLASS_CMP;
+            zext_record(z, X86LINT_ZEXT_CHECKED, &checked, ZW_INDEX);
+        } else if (d->wide[ZW_INDEX]) {
+            zext_record(z, X86LINT_ZEXT_INDEX, d, ZW_INDEX);
+        } else if (d->wide[ZW_BASE]) {
+            zext_record(z, X86LINT_ZEXT_BASE, d, ZW_BASE);
+        } else if (d->wide[ZW_ARITH]) {
+            zext_record(z, X86LINT_ZEXT_ARITH, d, ZW_ARITH);
+        }
+    }
+    z->ndefs = 0;
+}
+
+static void zext_reset(struct zext_regs *s)
+{
+    memset(s->regs, 0, sizeof(s->regs));
+    for (int i = 0; i < ZEXT_SLOTS; ++i) {
+        s->slots[i].base = XED_REG_INVALID;
+    }
+    s->npushed = 0;
+}
+
+// The register g of instruction `inst` now holds that instruction's
+// definition: the same one on every pass, so that the fixpoint converges and
+// the final pass's reads land where the earlier passes' states pointed.
+static void zext_new_def(x86lint_zext *z, int g, size_t inst, uint64_t addr,
+                         xed_iclass_enum_t iclass)
+{
+    int32_t k = z->def_at[inst];
+    if (k >= 0) {
+        for (size_t j = (size_t) k; j < z->ndefs && z->defs[j].inst == inst;
+             ++j) {
+            if (z->defs[j].gpr == g) {
+                z->cur.regs[g].state = ZS_DEF;
+                z->cur.regs[g].def = (uint32_t) j;
+                return;
+            }
+        }
+    }
+    if (z->ndefs == z->capdefs) {
+        size_t cap = z->capdefs ? 2 * z->capdefs : 256;
+        struct zext_def *d = realloc(z->defs, cap * sizeof(*d));
+        if (d == NULL) {
+            z->cur.regs[g].state = ZS_UNKNOWN;
+            return;
+        }
+        z->defs = d;
+        z->capdefs = cap;
+    }
+    struct zext_def *d = &z->defs[z->ndefs];
+    memset(d, 0, sizeof(*d));
+    d->inst = inst;
+    d->gpr = g;
+    d->addr = addr;
+    d->iclass = iclass;
+    if (k < 0) {
+        z->def_at[inst] = (int32_t) z->ndefs;
+    }
+    z->cur.regs[g].state = ZS_DEF;
+    z->cur.regs[g].def = (uint32_t) z->ndefs++;
+}
+
+// A read of `width` bits of register g. `neutral` marks a 64-bit read that
+// only moves the value somewhere this scan does not follow (a store, a push):
+// neither evidence of 64-bit use nor of 32-bit use.
+static void zext_read(x86lint_zext *z, int g, unsigned width,
+                      enum zext_wide wide_kind, bool neutral, uint64_t addr,
+                      xed_iclass_enum_t iclass)
+{
+    if (!z->collect || g < 0 || z->cur.regs[g].state != ZS_DEF) {
+        return;
+    }
+    struct zext_def *d = &z->defs[z->cur.regs[g].def];
+    if (width == 32) {
+        if (!d->r32) {
+            d->r32 = true;
+            d->r32_addr = addr;
+            d->r32_iclass = iclass;
+        }
+        if (iclass == XED_ICLASS_CMP && !d->cmp32) {
+            d->cmp32 = true;
+            d->cmp32_addr = addr;
+        }
+        return;
+    }
+    if (width != 64 || neutral) {
+        return;
+    }
+    if (iclass == XED_ICLASS_CMP && z->cur_bound) {
+        d->cmp64 = true;
+    }
+    if (!d->wide[wide_kind]) {
+        d->wide[wide_kind] = true;
+        d->wide_addr[wide_kind] = addr;
+        d->wide_iclass[wide_kind] = iclass;
+    }
+}
+
+static struct zext_slot *zext_slot_find(struct zext_regs *s,
+                                        xed_reg_enum_t base, int64_t disp)
+{
+    for (int i = 0; i < ZEXT_SLOTS; ++i) {
+        if (s->slots[i].base == base && s->slots[i].disp == disp) {
+            return &s->slots[i];
+        }
+    }
+    return NULL;
+}
+
+static void zext_slot_put(struct zext_regs *s, xed_reg_enum_t base,
+                          int64_t disp, struct zext_reg r)
+{
+    for (int i = 0; i < ZEXT_SLOTS; ++i) {
+        if (s->slots[i].base == XED_REG_INVALID) {
+            s->slots[i].base = base;
+            s->slots[i].disp = disp;
+            s->slots[i].r = r;
+            return;
+        }
+    }
+}
+
+// A store of `len` bytes at [base + disp] ends any slot it overlaps.
+static void zext_slot_clobber(struct zext_regs *s, xed_reg_enum_t base,
+                              int64_t disp, unsigned len)
+{
+    for (int i = 0; i < ZEXT_SLOTS; ++i) {
+        struct zext_slot *sl = &s->slots[i];
+        if (sl->base == base && sl->disp < disp + (int64_t) len &&
+            disp < sl->disp + 8) {
+            sl->base = XED_REG_INVALID;
+        }
+    }
+}
+
+static void zext_slot_drop_base(struct zext_regs *s, xed_reg_enum_t base)
+{
+    for (int i = 0; i < ZEXT_SLOTS; ++i) {
+        if (s->slots[i].base == base) {
+            s->slots[i].base = XED_REG_INVALID;
+        }
+    }
+}
+
+static bool zext_frame_base(xed_reg_enum_t base)
+{
+    return base == XED_REG_RBP || base == XED_REG_RSP;
+}
+
+// The meet at a join: a definition on any path wins (the lower index when two
+// do, so the result does not depend on visiting order), then UNKNOWN, then
+// DEFINED. Returns whether `into` changed.
+static bool zext_meet_reg(struct zext_reg *into, struct zext_reg from)
+{
+    struct zext_reg m = *into;
+    if (m.state == ZS_DEF && from.state == ZS_DEF) {
+        if (from.def < m.def) {
+            m.def = from.def;
+        }
+    } else if (from.state == ZS_DEF) {
+        m = from;
+    } else if (m.state == ZS_DEF) {
+        // keep
+    } else if (m.state == ZS_UNKNOWN || from.state == ZS_UNKNOWN) {
+        m.state = ZS_UNKNOWN;
+    } else if (m.state != from.state) {
+        m.state = ZS_DEFINED;
+    }
+    bool changed = m.state != into->state ||
+                   (m.state == ZS_DEF && m.def != into->def);
+    *into = m;
+    return changed;
+}
+
+static bool zext_meet(struct zext_regs *into, const struct zext_regs *from)
+{
+    bool changed = false;
+    for (int g = 0; g < ZEXT_GPRS; ++g) {
+        changed |= zext_meet_reg(&into->regs[g], from->regs[g]);
+    }
+    // Paths that disagree on the stack's depth keep only what they share.
+    if (from->npushed < into->npushed) {
+        into->npushed = from->npushed;
+        changed = true;
+    }
+    for (int i = 0; i < into->npushed; ++i) {
+        if (into->pushed_gpr[i] != from->pushed_gpr[i]) {
+            into->npushed = (uint8_t) i;
+            changed = true;
+            break;
+        }
+        changed |= zext_meet_reg(&into->pushed[i], from->pushed[i]);
+    }
+    // Slots meet like registers, a slot one path does not know counting as
+    // UNKNOWN: a definition on either path survives the join, a known
+    // extension only if both paths stored one.
+    for (int i = 0; i < ZEXT_SLOTS; ++i) {
+        struct zext_slot *is = &into->slots[i];
+        if (is->base == XED_REG_INVALID) {
+            continue;
+        }
+        const struct zext_slot *fs = zext_slot_find(
+            (struct zext_regs *) from, is->base, is->disp);
+        if (fs != NULL) {
+            changed |= zext_meet_reg(&is->r, fs->r);
+        } else if (is->r.state != ZS_DEF) {
+            is->base = XED_REG_INVALID;
+            changed = true;
+        }
+    }
+    for (int i = 0; i < ZEXT_SLOTS; ++i) {
+        const struct zext_slot *fs = &from->slots[i];
+        if (fs->base == XED_REG_INVALID || fs->r.state != ZS_DEF ||
+            zext_slot_find(into, fs->base, fs->disp) != NULL) {
+            continue;
+        }
+        zext_slot_put(into, fs->base, fs->disp, fs->r);
+        changed |= zext_slot_find(into, fs->base, fs->disp) != NULL;
+    }
+    return changed;
+}
+
+// What a 64-bit write leaves in bits 63:32 when the producer itself bounds
+// them, so that the result is not a fresh definition.
+static bool zext_write64_defined(const xed_decoded_inst_t *x)
+{
+    switch (xed_decoded_inst_get_iclass(x)) {
+    case XED_ICLASS_MOVZX:
+    case XED_ICLASS_MOVSX:
+    case XED_ICLASS_MOVSXD:
+    case XED_ICLASS_CDQE:
+    case XED_ICLASS_CQO:
+    case XED_ICLASS_POPCNT:
+    case XED_ICLASS_LZCNT:
+    case XED_ICLASS_TZCNT:
+        return true;
+    case XED_ICLASS_AND:
+        return xed_decoded_inst_get_immediate_width(x) != 0 &&
+               xed_decoded_inst_get_signed_immediate(x) >= 0;
+    case XED_ICLASS_SHR:
+        return xed_decoded_inst_get_immediate_width(x) != 0 &&
+               xed_decoded_inst_get_unsigned_immediate(x) >= 32;
+    default:
+        return false;
+    }
+}
+
+// A 64-bit ADD/SUB of a small immediate, or INC/DEC, to register g: applied
+// to a value whose upper half is extended from its lower, the result stays
+// extended unless it crosses the 32-bit boundary, which a compiler that
+// widened a counter or a JIT that keeps a position this way has ruled out.
+static bool zext_small_step(const xed_decoded_inst_t *x, int g)
+{
+    xed_iclass_enum_t iclass = xed_decoded_inst_get_iclass(x);
+    if (zext_gpr(xed_decoded_inst_get_reg(x, XED_OPERAND_REG0)) != g ||
+        xed_decoded_inst_number_of_memory_operands(x) != 0) {
+        return false;
+    }
+    if (iclass == XED_ICLASS_INC || iclass == XED_ICLASS_DEC) {
+        return true;
+    }
+    if (iclass != XED_ICLASS_ADD && iclass != XED_ICLASS_SUB) {
+        return false;
+    }
+    if (xed_decoded_inst_get_immediate_width(x) == 0) {
+        return false;
+    }
+    int64_t imm = xed_decoded_inst_get_signed_immediate(x);
+    return imm >= -0x10000 && imm <= 0x10000;
+}
+
+// The transfer function of one instruction over z->cur.
+static void zext_step(x86lint_zext *z, const xed_decoded_inst_t *x,
+                      uint64_t addr, size_t inst)
+{
+    struct zext_regs *s = &z->cur;
+    xed_iclass_enum_t iclass = xed_decoded_inst_get_iclass(x);
+    const xed_inst_t *xi = xed_decoded_inst_inst(x);
+    unsigned nops = xed_inst_noperands(xi);
+    int nmem = xed_decoded_inst_number_of_memory_operands(x);
+    xed_reg_enum_t r0 = xed_decoded_inst_get_reg(x, XED_OPERAND_REG0);
+    xed_reg_enum_t r1 = xed_decoded_inst_get_reg(x, XED_OPERAND_REG1);
+    int g0 = zext_gpr(r0);
+    int g1 = zext_gpr(r1);
+    unsigned w0 = g0 >= 0 ? xed_get_register_width_bits64(r0) : 0;
+
+    // A multi-byte NOP names registers in its memory operand and reads none.
+    xed_category_enum_t category = xed_decoded_inst_get_category(x);
+    if (category == XED_CATEGORY_NOP || category == XED_CATEGORY_WIDENOP) {
+        return;
+    }
+
+    // Zero idioms: XOR/SUB of a register with itself, MOV of immediate 0.
+    if ((iclass == XED_ICLASS_XOR || iclass == XED_ICLASS_SUB) && g0 >= 0 &&
+        r0 == r1 && w0 >= 32) {
+        s->regs[g0].state = ZS_ZERO;
+        return;
+    }
+    if (iclass == XED_ICLASS_MOV && g0 >= 0 && nmem == 0 && w0 >= 32 &&
+        xed_decoded_inst_get_immediate_width(x) != 0 &&
+        xed_decoded_inst_get_unsigned_immediate(x) == 0) {
+        s->regs[g0].state = ZS_ZERO;
+        return;
+    }
+    // PUSH saves a state and POP restores it.
+    if (iclass == XED_ICLASS_PUSH || iclass == XED_ICLASS_POP) {
+        zext_slot_drop_base(s, XED_REG_RSP);
+        if (iclass == XED_ICLASS_POP) {
+            if (g0 >= 0 && w0 == 64) {
+                int i = s->npushed - 1;
+                while (i >= 0 && s->pushed_gpr[i] != g0) {
+                    --i;
+                }
+                if (i >= 0) {
+                    s->regs[g0] = s->pushed[i];
+                    s->npushed = (uint8_t) i;
+                } else {
+                    s->regs[g0].state = ZS_UNKNOWN;
+                }
+            }
+            return;
+        }
+        if (s->npushed == ZEXT_PUSHES) {
+            memmove(s->pushed, s->pushed + 1,
+                    (ZEXT_PUSHES - 1) * sizeof(s->pushed[0]));
+            memmove(s->pushed_gpr, s->pushed_gpr + 1,
+                    (ZEXT_PUSHES - 1) * sizeof(s->pushed_gpr[0]));
+            --s->npushed;
+        }
+        struct zext_reg saved = {ZS_UNKNOWN, 0};
+        int8_t from = -1;
+        if (g0 >= 0 && w0 == 64) {
+            saved = s->regs[g0];
+            from = (int8_t) g0;
+        }
+        s->pushed_gpr[s->npushed] = from;
+        s->pushed[s->npushed++] = saved;
+        return;
+    }
+
+    // A 64-bit register copy carries the definition; so does XCHG.
+    if (iclass == XED_ICLASS_MOV && nmem == 0 && g0 >= 0 && g1 >= 0 &&
+        w0 == 64) {
+        s->regs[g0] = s->regs[g1];
+        return;
+    }
+    if (iclass == XED_ICLASS_XCHG && nmem == 0 && g0 >= 0 && g1 >= 0 &&
+        w0 == 64) {
+        struct zext_reg t = s->regs[g0];
+        s->regs[g0] = s->regs[g1];
+        s->regs[g1] = t;
+        return;
+    }
+    // A 64-bit spill to, or reload from, a frame slot carries it too.
+    if (iclass == XED_ICLASS_MOV && nmem == 1 && g0 >= 0 && w0 == 64 &&
+        xed_decoded_inst_get_index_reg(x, 0) == XED_REG_INVALID &&
+        zext_frame_base(xed_decoded_inst_get_base_reg(x, 0))) {
+        xed_reg_enum_t base = xed_decoded_inst_get_base_reg(x, 0);
+        int64_t disp = xed_decoded_inst_get_memory_displacement(x, 0);
+        if (xed_decoded_inst_mem_written(x, 0)) {
+            zext_slot_clobber(s, base, disp, 8);
+            if (s->regs[g0].state != ZS_UNKNOWN) {
+                zext_slot_put(s, base, disp, s->regs[g0]);
+            }
+            return;
+        }
+        struct zext_slot *sl = zext_slot_find(s, base, disp);
+        if (sl != NULL) {
+            s->regs[g0] = sl->r;
+            return;
+        }
+        // An unknown slot: an ordinary 64-bit load, handled below.
+    }
+
+    z->cur_bound = iclass == XED_ICLASS_CMP &&
+        (xed_decoded_inst_get_immediate_width(x) == 0 ||
+         xed_decoded_inst_get_signed_immediate(x) >= 2);
+
+    // Reads, before this instruction's own writes.
+    bool store = iclass == XED_ICLASS_MOV && nmem == 1 &&
+                 xed_decoded_inst_mem_written(x, 0);
+    bool neutral = store || iclass == XED_ICLASS_PUSH;
+    for (unsigned i = 0; i < nops; ++i) {
+        const xed_operand_t *op = xed_inst_operand(xi, i);
+        xed_operand_enum_t name = xed_operand_name(op);
+        if (!xed_operand_is_register(name) || !xed_operand_read(op)) {
+            continue;
+        }
+        xed_reg_enum_t r = xed_decoded_inst_get_reg(x, name);
+        int g = zext_gpr(r);
+        if (g < 0) {
+            continue;
+        }
+        unsigned width = zext_high8(r) ? 16 : xed_get_register_width_bits64(r);
+        zext_read(z, g, width, ZW_ARITH, neutral, addr, iclass);
+    }
+    // A LEA into a 32-bit register keeps only the address's low half, which
+    // depends only on the low halves of its registers.
+    unsigned agen_max = iclass == XED_ICLASS_LEA && w0 == 32 ? 32 : 64;
+    for (int m = 0; m < nmem; ++m) {
+        xed_reg_enum_t base = xed_decoded_inst_get_base_reg(x, m);
+        xed_reg_enum_t index = xed_decoded_inst_get_index_reg(x, m);
+        int gb = zext_gpr(base);
+        int gi = zext_gpr(index);
+        if (gb >= 0) {
+            unsigned w = xed_get_register_width_bits64(base);
+            zext_read(z, gb, w < agen_max ? w : agen_max, ZW_BASE, false, addr,
+                      iclass);
+        }
+        if (gi >= 0) {
+            unsigned w = xed_get_register_width_bits64(index);
+            zext_read(z, gi, w < agen_max ? w : agen_max, ZW_INDEX, false,
+                      addr, iclass);
+        }
+        if (xed_decoded_inst_mem_written(x, (unsigned) m) &&
+            zext_frame_base(base)) {
+            zext_slot_clobber(s, base,
+                xed_decoded_inst_get_memory_displacement(x, (unsigned) m),
+                xed_decoded_inst_get_memory_operand_length(x, (unsigned) m));
+        }
+    }
+
+    // Writes.
+    for (unsigned i = 0; i < nops; ++i) {
+        const xed_operand_t *op = xed_inst_operand(xi, i);
+        xed_operand_enum_t name = xed_operand_name(op);
+        if (!xed_operand_is_register(name) || !xed_operand_written(op)) {
+            continue;
+        }
+        xed_reg_enum_t r = xed_decoded_inst_get_reg(x, name);
+        int g = zext_gpr(r);
+        if (g < 0) {
+            continue;
+        }
+        xed_reg_enum_t parent = xed_get_largest_enclosing_register(r);
+        if (zext_frame_base(parent)) {
+            zext_slot_drop_base(s, parent);
+        }
+        // Moving RSP other than by a call loses track of what was pushed.
+        if (parent == XED_REG_RSP && category != XED_CATEGORY_CALL) {
+            s->npushed = 0;
+        }
+        unsigned width = xed_get_register_width_bits64(r);
+        if (width == 32) {
+            s->regs[g].state = ZS_DEFINED;
+        } else if (xed_operand_conditional_write(op) || zext_high8(r)) {
+            s->regs[g].state = ZS_UNKNOWN;
+        } else if (width == 64) {
+            if (zext_write64_defined(x) ||
+                ((s->regs[g].state == ZS_DEFINED ||
+                  s->regs[g].state == ZS_ZERO) && zext_small_step(x, g))) {
+                s->regs[g].state = ZS_DEFINED;
+            } else {
+                zext_new_def(z, g, inst, addr, iclass);
+            }
+        } else if (s->regs[g].state == ZS_ZERO) {
+            // An 8- or 16-bit write over zero leaves every bit defined.
+            s->regs[g].state = ZS_DEFINED;
+        } else {
+            // A merge into whatever was there: not a value this follows.
+            s->regs[g].state = ZS_UNKNOWN;
+        }
+    }
+
+    // A callee may leave anything in any register; the frame slots of this
+    // function are its own.
+    if (xed_decoded_inst_get_category(x) == XED_CATEGORY_CALL) {
+        for (int g = 0; g < ZEXT_GPRS; ++g) {
+            s->regs[g].state = ZS_UNKNOWN;
+        }
+    }
+}
+
+// Whether control can fall through past instruction `x`.
+static bool zext_falls_through(const xed_decoded_inst_t *x)
+{
+    switch (xed_decoded_inst_get_category(x)) {
+    case XED_CATEGORY_UNCOND_BR:
+    case XED_CATEGORY_RET:
+    case XED_CATEGORY_INTERRUPT:
+        return false;
+    default:
+        return xed_decoded_inst_get_iclass(x) != XED_ICLASS_UD2 &&
+               xed_decoded_inst_get_iclass(x) != XED_ICLASS_HLT;
+    }
+}
+
+static bool zext_is_branch(const xed_decoded_inst_t *x)
+{
+    switch (xed_decoded_inst_get_category(x)) {
+    case XED_CATEGORY_UNCOND_BR:
+    case XED_CATEGORY_COND_BR:
+    case XED_CATEGORY_RET:
+    case XED_CATEGORY_INTERRUPT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Analyze the code at [code, code + len) as one control-flow graph: decode
+// it, split it into blocks, iterate to a fixpoint, record, judge. Returns the
+// bytes consumed, which is len unless the region was capped at
+// ZEXT_REGION_MAX (at an instruction boundary).
+static size_t zext_region(x86lint_zext *z, const uint8_t *code, size_t len,
+                          uint64_t vaddr)
+{
+    size_t cap = 64, n = 0;
+    uint32_t *off = malloc(cap * sizeof(*off));
+    xed_decoded_inst_t *dec = malloc(cap * sizeof(*dec));
+    uint8_t *lead = calloc(cap, 1);     // 1 leader, 2 leader entered unknown
+    if (off == NULL || dec == NULL || lead == NULL) {
+        goto out;
+    }
+    size_t pos = 0;
+    bool after_bad = true;              // the region's entry is unknown
+    bool after_branch = false;
+    while (pos < len && pos < ZEXT_REGION_MAX) {
+        if (n == cap) {
+            size_t ncap = 2 * cap;
+            uint32_t *o = realloc(off, ncap * sizeof(*o));
+            if (o != NULL) {
+                off = o;
+            }
+            xed_decoded_inst_t *d = realloc(dec, ncap * sizeof(*d));
+            if (d != NULL) {
+                dec = d;
+            }
+            uint8_t *l = realloc(lead, ncap);
+            if (l != NULL) {
+                lead = l;
+            }
+            if (o == NULL || d == NULL || l == NULL) {
+                break;
+            }
+            memset(lead + cap, 0, ncap - cap);
+            cap = ncap;
+        }
+        decode_init(&dec[n]);
+        if (xed_decode(&dec[n], code + pos, len - pos) != XED_ERROR_NONE) {
+            ++z->skipped;
+            ++pos;
+            after_bad = true;
+            continue;
+        }
+        off[n] = (uint32_t) pos;
+        if (after_bad ||
+            xed_decoded_inst_get_iclass(&dec[n]) == XED_ICLASS_ENDBR64) {
+            lead[n] = 2;
+        } else if (after_branch) {
+            lead[n] = 1;
+        }
+        after_bad = false;
+        after_branch = zext_is_branch(&dec[n]);
+        pos += xed_decoded_inst_get_length(&dec[n]);
+        ++n;
+    }
+    z->instructions += n;
+    if (n == 0) {
+        goto out;
+    }
+    lead[0] = 2;
+
+    // Direct branch targets inside the region begin blocks.
+    int32_t *target = malloc(n * sizeof(*target));
+    size_t *blk_of = malloc(n * sizeof(*blk_of));
+    z->def_at = malloc(n * sizeof(*z->def_at));
+    if (target == NULL || blk_of == NULL || z->def_at == NULL) {
+        free(target);
+        free(blk_of);
+        free(z->def_at);
+        z->def_at = NULL;
+        goto out;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        z->def_at[i] = -1;
+        target[i] = -1;
+        if (xed_decoded_inst_get_branch_displacement_width_bits(&dec[i]) == 0) {
+            continue;
+        }
+        int64_t t = (int64_t) off[i] +
+            (int64_t) xed_decoded_inst_get_length(&dec[i]) +
+            xed_decoded_inst_get_branch_displacement(&dec[i]);
+        if (t < 0 || (uint64_t) t >= pos) {
+            continue;
+        }
+        size_t lo = 0, hi = n;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (off[mid] < (uint64_t) t) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < n && off[lo] == (uint64_t) t) {
+            target[i] = (int32_t) lo;
+            lead[lo] |= 1;
+        }
+    }
+
+    // Blocks, and each block's successors and direct predecessor count.
+    size_t nb = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (lead[i] != 0) {
+            ++nb;
+        }
+        blk_of[i] = nb - 1;
+    }
+    size_t *start = malloc((nb + 1) * sizeof(*start));
+    size_t *succ = malloc(2 * nb * sizeof(*succ));
+    uint32_t *npred = calloc(nb, sizeof(*npred));
+    struct zext_regs *in = malloc(nb * sizeof(*in));
+    bool *valid = calloc(nb, sizeof(*valid));
+    if (start == NULL || succ == NULL || npred == NULL || in == NULL ||
+        valid == NULL) {
+        goto out_blocks;
+    }
+    for (size_t i = 0, b = 0; i < n; ++i) {
+        if (lead[i] != 0) {
+            start[b++] = i;
+        }
+    }
+    start[nb] = n;
+    for (size_t b = 0; b < nb; ++b) {
+        const xed_decoded_inst_t *last = &dec[start[b + 1] - 1];
+        size_t li = start[b + 1] - 1;
+        succ[2 * b] = succ[2 * b + 1] = SIZE_MAX;
+        if (b + 1 < nb && zext_falls_through(last)) {
+            succ[2 * b] = b + 1;
+            ++npred[b + 1];
+        }
+        if (target[li] >= 0 &&
+            xed_decoded_inst_get_category(last) != XED_CATEGORY_CALL) {
+            succ[2 * b + 1] = blk_of[target[li]];
+            ++npred[succ[2 * b + 1]];
+        }
+    }
+    // Entries nothing direct reaches, and those an indirect branch may
+    // (ENDBR64, after undecodable bytes), start unknown.
+    for (size_t b = 0; b < nb; ++b) {
+        if (npred[b] == 0 || lead[start[b]] == 2) {
+            zext_reset(&in[b]);
+            valid[b] = true;
+        }
+    }
+
+    for (int pass = 0; pass <= ZEXT_PASSES; ++pass) {
+        bool changed = false;
+        z->collect = pass == ZEXT_PASSES;
+        for (size_t b = 0; b < nb; ++b) {
+            if (!valid[b]) {
+                continue;
+            }
+            z->cur = in[b];
+            for (size_t i = start[b]; i < start[b + 1]; ++i) {
+                zext_step(z, &dec[i], vaddr + off[i], i);
+            }
+            for (int k = 0; k < 2; ++k) {
+                size_t sb = succ[2 * b + k];
+                if (sb == SIZE_MAX) {
+                    continue;
+                }
+                if (!valid[sb]) {
+                    in[sb] = z->cur;
+                    valid[sb] = true;
+                    changed = true;
+                } else {
+                    changed |= zext_meet(&in[sb], &z->cur);
+                }
+            }
+        }
+        // Converged: jump to the recording pass.
+        if (!changed && pass < ZEXT_PASSES) {
+            pass = ZEXT_PASSES - 1;
+        }
+    }
+    z->collect = false;
+    zext_judge(z);
+
+out_blocks:
+    free(start);
+    free(succ);
+    free(npred);
+    free(in);
+    free(valid);
+    free(target);
+    free(blk_of);
+    free(z->def_at);
+    z->def_at = NULL;
+    z->ndefs = 0;
+out:
+    free(off);
+    free(dec);
+    free(lead);
+    return pos != 0 ? pos : len;
+}
+
+void x86lint_zext_scan(x86lint_zext *z, const uint8_t *inst, size_t len,
+                       uint64_t vaddr)
+{
+    // Each function is its own graph; so is each gap between functions.
+    size_t pos = 0;
+    size_t fi = 0;
+    while (fi < z->nfuncs && z->funcs[fi].end <= vaddr) {
+        ++fi;
+    }
+    while (pos < len) {
+        uint64_t at = vaddr + pos;
+        while (fi < z->nfuncs && z->funcs[fi].end <= at) {
+            ++fi;
+        }
+        size_t end = len;
+        if (fi < z->nfuncs) {
+            uint64_t bound = z->funcs[fi].start > at ? z->funcs[fi].start
+                                                     : z->funcs[fi].end;
+            if (bound - vaddr < end) {
+                end = (size_t) (bound - vaddr);
+            }
+        }
+        pos += zext_region(z, inst + pos, end - pos, at);
+    }
+}
+
+size_t x86lint_zext_count(const x86lint_zext *z, enum x86lint_zext_kind kind)
+{
+    return z->count[kind];
+}
+
+size_t x86lint_zext_instructions(const x86lint_zext *z)
+{
+    return z->instructions;
+}
+
+const x86lint_zext_finding *x86lint_zext_findings(const x86lint_zext *z,
+                                                  size_t *count)
+{
+    *count = z->nfindings;
+    return z->findings;
+}
+
+
+static const char *const zext_kind_names[ZEXT_KINDS] = {
+    "checked", "index", "base", "arith",
+};
+
+int x86lint_zext_print(const x86lint_zext *z, bool verbose)
+{
+    if (z == NULL) {
+        return 0;
+    }
+    static const char *const what[ZEXT_KINDS] = {
+        "64-bit write compared as 32 bits and used as a 64-bit address index",
+        "64-bit write read as 32 bits and as a 64-bit address index",
+        "64-bit write read as 32 bits and as a 64-bit address base",
+        "64-bit write read as 32 bits and as a 64-bit operand",
+    };
+    printf("Zero-extension audit: %zu instructions, %zu undecodable bytes "
+        "skipped\n", z->instructions, z->skipped);
+    printf("  64-bit definitions tracked: %zu\n", z->defs64);
+    for (int k = 0; k < ZEXT_KINDS; ++k) {
+        printf("  %-8s %7zu  %s\n", zext_kind_names[k], z->count[k], what[k]);
+        // The producers that account for most of the kind, by descending
+        // count then iclass.
+        size_t shown_count = 0;
+        size_t last = SIZE_MAX;
+        int last_ic = -1;
+        while (shown_count < 6) {
+            size_t best = 0;
+            int bi = -1;
+            for (int ic = 0; ic < XED_ICLASS_LAST; ++ic) {
+                size_t c = z->producers[k][ic];
+                if (c == 0) {
+                    continue;
+                }
+                bool below = c < last || (c == last && ic > last_ic);
+                if (below && (c > best || bi < 0)) {
+                    best = c;
+                    bi = ic;
+                }
+            }
+            if (bi < 0) {
+                break;
+            }
+            printf("             %7zu  from %s\n", best,
+                xed_iclass_enum_t2str((xed_iclass_enum_t) bi));
+            last = best;
+            last_ic = bi;
+            ++shown_count;
+        }
+    }
+    if (verbose) {
+        for (size_t i = 0; i < z->nfindings; ++i) {
+            const x86lint_zext_finding *f = &z->findings[i];
+            uint64_t off = f->func_off;
+            const char *fn = f->func;
+            printf("  %-8s def %#" PRIx64 " %-12s", zext_kind_names[f->kind],
+                f->def_addr, xed_iclass_enum_t2str(f->def_iclass));
+            printf(" r32 %#" PRIx64 " %-10s", f->read32_addr,
+                xed_iclass_enum_t2str(f->read32_iclass));
+            printf(" r64 %#" PRIx64 " %-10s", f->wide_addr,
+                xed_iclass_enum_t2str(f->wide_iclass));
+            if (fn != NULL) {
+                printf(" %s+%#" PRIx64, fn, off);
+            }
+            printf("\n");
+        }
+    }
+    return (int) z->count[X86LINT_ZEXT_CHECKED];
+}

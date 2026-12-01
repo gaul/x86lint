@@ -8,6 +8,7 @@ usage: x86lint [OPTION]... <ELF_FILE>...
   -c, --constants        a constant census
   -n, --inlining         an inlining census
   -j, --jcc              a JCC-erratum audit
+  -z, --zext             a zero-extension audit (heuristic)
   -s, --thunks           a speculation-thunk audit
   -p, --properties       a build-property audit
       --json             the findings and verdicts as JSON on stdout

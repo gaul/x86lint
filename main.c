@@ -2923,6 +2923,7 @@ enum option_id {
     OPT_CONSTANTS,
     OPT_INLINING,
     OPT_JCC,
+    OPT_ZEXT,
     OPT_THUNKS,
     OPT_PROPERTIES,
     OPT_JSON,
@@ -2961,6 +2962,8 @@ static const struct option_spec options[] = {
      "an inlining census"},
     {OPT_JCC, "-j", "--jcc", NULL,
      "a JCC-erratum audit"},
+    {OPT_ZEXT, "-z", "--zext", NULL,
+     "a zero-extension audit (heuristic)"},
     {OPT_THUNKS, "-s", "--thunks", NULL,
      "a speculation-thunk audit"},
     {OPT_PROPERTIES, "-p", "--properties", NULL,
@@ -3782,6 +3785,7 @@ static bool reg_census = false;
 static bool const_census = false;
 static bool inline_census = false;
 static bool jcc_audit = false;
+static bool zext_audit = false;
 static bool thunk_audit = false;
 static bool prop_audit = false;
 static bool json = false;
@@ -3827,6 +3831,7 @@ static int lint_file(const char *path)
     x86lint_evidence_range *stubs = NULL;   // the PLT sections' ranges
     size_t nstubs = 0;
     x86lint_jcc *jcc_data = NULL;
+    x86lint_zext *zext_data = NULL;
     uint64_t jcc_unplaced = 0;  // sections whose address mod 32 is not pinned
     x86lint_build *prop_data = NULL;
     x86lint_thunk *thunk_data = NULL;
@@ -4431,6 +4436,14 @@ static int lint_file(const char *path)
             goto out;
         }
     }
+    if (zext_audit) {
+        zext_data = x86lint_zext_create();
+        if (zext_data == NULL) {
+            fprintf(stderr, "%s: failed to allocate the zero-extension "
+                "audit\n", path);
+            goto out;
+        }
+    }
 
     if (prop_audit) {
         prop_data = x86lint_build_create();
@@ -4656,7 +4669,7 @@ static int lint_file(const char *path)
     };
     // The peephole scan runs unless a census or an audit replaces it.
     const bool lint_scan = !census && !jcc_audit && !thunk_audit &&
-        !prop_audit;
+        !prop_audit && !zext_audit;
     if (json) {
         if (json_docs++ != 0) {
             printf(",\n");
@@ -4741,6 +4754,49 @@ static int lint_file(const char *path)
             } else {
                 ++jcc_unplaced;
             }
+        }
+        // The zero-extension audit takes this section's own functions, not
+        // the file-wide table: a JIT image reuses addresses across sections
+        // (the engine frees code and links new code where it was), so an
+        // address alone does not say which function it is in.
+        if (zext_audit && !stub_section) {
+            x86lint_func_range *own = NULL;
+            size_t nown = 0;
+            if (funcs != NULL) {
+                size_t count;
+                size_t first = funcs_in_section(funcs, nfuncs, &shdr, i,
+                    by_shndx, &count);
+                own = malloc((count != 0 ? count : 1) * sizeof(*own));
+                for (size_t s = first; own != NULL && s < first + count;
+                     ++s) {
+                    uint64_t off = by_shndx ? funcs[s].value
+                                            : funcs[s].value - shdr.sh_addr;
+                    if (funcs[s].name == NULL || off >= shdr.sh_size) {
+                        continue;
+                    }
+                    uint64_t len = funcs[s].size > shdr.sh_size - off
+                        ? shdr.sh_size - off : funcs[s].size;
+                    own[nown].start = shdr.sh_addr + off;
+                    own[nown].end = shdr.sh_addr + off + (len ? len : 1);
+                    own[nown].name = funcs[s].name;
+                    ++nown;
+                }
+                if (own != NULL) {
+                    qsort(own, nown, sizeof(*own), attr_range_cmp);
+                    // Aliases and overlaps: keep the first of each.
+                    size_t k = 0;
+                    for (size_t s = 0; s < nown; ++s) {
+                        if (k == 0 || own[s].start >= own[k - 1].end) {
+                            own[k++] = own[s];
+                        }
+                    }
+                    nown = k;
+                }
+            }
+            x86lint_zext_set_functions(zext_data, own, nown);
+            x86lint_zext_scan(zext_data, buf, shdr.sh_size, shdr.sh_addr);
+            x86lint_zext_set_functions(zext_data, NULL, 0);
+            free(own);
         }
 
         // The build-property audit is the one pass that walks functions
@@ -4883,7 +4939,8 @@ static int lint_file(const char *path)
         // findings to it -- and a run over a large binary should not pay for a
         // peephole sweep nobody asked for.
         if (stub_section ||
-            ((jcc_audit || thunk_audit || prop_audit) && !census)) {
+            ((jcc_audit || thunk_audit || prop_audit || zext_audit) &&
+             !census)) {
             free(buf);
             buf = NULL;
             continue;
@@ -5153,7 +5210,7 @@ static int lint_file(const char *path)
                 ifuncs > 0 ? " (runtime CPU dispatch present)" : "");
         }
     } else if (!census && !json && !jcc_audit && !thunk_audit &&
-               !prop_audit) {
+               !prop_audit && !zext_audit) {
         x86lint_summary_print(summary);
     }
 
@@ -5184,6 +5241,12 @@ static int lint_file(const char *path)
                 "choose\n", (unsigned long) jcc_unplaced,
                 jcc_unplaced == 1 ? "" : "s");
         }
+    }
+    // The zero-extension audit is a survey, not a verdict, and has no JSON
+    // form; only its index findings bear on the exit code.
+    int zext_errors = 0;
+    if (zext_audit) {
+        zext_errors = x86lint_zext_print(zext_data, verbose);
     }
 
     // The build-property audit, with its corroborating symbol: a protected
@@ -5309,7 +5372,7 @@ static int lint_file(const char *path)
         if (!many_files) {
             printf("\n");
         }
-    } else if (!jcc_audit && !thunk_audit && !prop_audit) {
+    } else if (!jcc_audit && !thunk_audit && !prop_audit && !zext_audit) {
         // Nothing of this belongs under -j or -s: the audit is that run's
         // whole report and it covered every executable byte, so both a
         // restriction line and an opportunity count would describe a scan
@@ -5337,7 +5400,7 @@ static int lint_file(const char *path)
         }
     }
     rc = errors != 0 || endbr_errors != 0 || jcc_errors != 0 ||
-        thunk_errors != 0;
+        thunk_errors != 0 || zext_errors != 0;
     if (total_summary != NULL) {
         x86lint_summary_merge(total_summary, summary);
         total_opportunities += (size_t) errors;
@@ -5354,6 +5417,7 @@ out:
     x86lint_build_destroy(prop_data);
     x86lint_thunk_destroy(thunk_data);
     x86lint_jcc_destroy(jcc_data);
+    x86lint_zext_destroy(zext_data);
     x86lint_census_destroy(census_data);
     x86lint_regs_destroy(regs_data);
     x86lint_consts_destroy(consts_data);
@@ -5450,6 +5514,9 @@ int main(int argc, char **argv)
         case OPT_JCC:
             jcc_audit = true;
             break;
+        case OPT_ZEXT:
+            zext_audit = true;
+            break;
         case OPT_THUNKS:
             thunk_audit = true;
             break;
@@ -5529,6 +5596,11 @@ int main(int argc, char **argv)
     // would interleave prose with the document, nor the -r, -c and -n
     // censuses, whose tables this schema does not describe. Refused rather
     // than resolved, since either choice would surprise half the callers.
+    if (json && zext_audit) {
+        fprintf(stderr, "%s: --json cannot be combined with --zext\n",
+            argv[0]);
+        return 2;
+    }
     if (json && (verbose || reg_census || const_census || inline_census)) {
         fprintf(stderr,
             "%s: --json cannot be combined with --verbose or the register, "
@@ -5570,7 +5642,7 @@ int main(int argc, char **argv)
         printf("\n]\n");
     }
     if (many && !json && !census && !jcc_audit && !thunk_audit &&
-        !prop_audit) {
+        !prop_audit && !zext_audit) {
         printf("\n==> %zu files <==\n", npaths);
         x86lint_summary_print(total_summary);
         printf("%zu optimization opportunities in %zu instructions",

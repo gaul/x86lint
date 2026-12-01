@@ -1495,4 +1495,79 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
 // written against.
 size_t x86lint_model_check(bool verbose, size_t *iforms);
 
+// A zero-extension audit: values whose readers disagree about their width.
+//
+// A 32-bit write zero-extends into bits 63:32, so a 32-bit reader and a
+// 64-bit reader of its result see the same number. A 64-bit write does not
+// promise that: if the producer meant an i32 and left garbage above it -- a
+// CVTTSD2SI with a 64-bit destination truncating a double, a 64-bit ADD or
+// LEA of two i32s, a 64-bit reload of a slot holding an i32 -- then a reader
+// using the low half gets the i32 and a reader using the whole register as an
+// address index gets something else. JIT instruction selectors elide
+// zero-extensions on exactly that promise, and getting it wrong is a classic
+// sandbox escape. The machine code does not say which width a value "is", so
+// this audit infers it from the readers: a 64-bit definition read both as 32
+// bits and as 64 bits is reported, ranked by what the 64-bit read does with
+// it. "checked" is the bounds-check bypass: compared as 32 bits, so the check
+// never saw the upper half, and then used whole as an address index. An
+// index with some other 32-bit read comes next; a base is usually a pointer
+// whose low half something compared, and other 64-bit arithmetic is usually
+// deliberate.
+//
+// It is a heuristic with false positives, unlike the lint scan. Definitions
+// flow through each function's control-flow graph as a linear sweep recovers
+// it (direct branches and fall-through; an indirect-branch target starts
+// unknown), through 64-bit register copies and RBP/RSP frame-slot spills and
+// reloads, and meet at joins by "may": the phi of a zero-extended i32 and a
+// 64-bit truncation is the shape selectors get wrong. A call forgets every
+// register. Compiled C and C++ report widened induction variables (a 64-bit
+// counter compared as the int it was declared), which the compiler proved
+// safe; JIT code, which does not widen them, is where the audit is quiet
+// enough to read, and a before/after diff of a code generator change is
+// where it is most useful.
+typedef struct x86lint_zext x86lint_zext;
+
+enum x86lint_zext_kind {
+    X86LINT_ZEXT_CHECKED,   // compared as 32 bits (a bounds check that misses
+                            // the upper half) and used as a 64-bit index
+    X86LINT_ZEXT_INDEX,     // read as 32 bits and as a 64-bit address index
+    X86LINT_ZEXT_BASE,      // read as 32 bits and as a 64-bit address base
+    X86LINT_ZEXT_ARITH,     // read as 32 bits and as another 64-bit operand
+};
+
+typedef struct {
+    enum x86lint_zext_kind kind;
+    uint64_t def_addr;
+    uint64_t read32_addr;   // the first 32-bit read
+    uint64_t wide_addr;     // the first 64-bit read of the kind
+    xed_iclass_enum_t def_iclass;
+    xed_iclass_enum_t read32_iclass;
+    xed_iclass_enum_t wide_iclass;
+    const char *func;       // the function holding the definition, or NULL
+    uint64_t func_off;
+} x86lint_zext_finding;
+
+x86lint_zext *x86lint_zext_create(void);
+void x86lint_zext_destroy(x86lint_zext *z);
+
+// Install borrowed function ranges for the next scan: each function is
+// analyzed as its own graph, and findings are named by the function they are
+// in (the name is kept, so it must outlive the audit; the table need not).
+// Give each section its own table: a JIT image reuses addresses.
+void x86lint_zext_set_functions(x86lint_zext *z, const x86lint_func_range *funcs,
+                                size_t count);
+
+// Linear-sweep decode of `len` bytes at virtual address `vaddr`.
+void x86lint_zext_scan(x86lint_zext *z, const uint8_t *inst, size_t len,
+                       uint64_t vaddr);
+
+size_t x86lint_zext_count(const x86lint_zext *z, enum x86lint_zext_kind kind);
+size_t x86lint_zext_instructions(const x86lint_zext *z);
+const x86lint_zext_finding *x86lint_zext_findings(const x86lint_zext *z,
+                                                  size_t *count);
+
+// Print the counts and the producers behind each kind; verbose lists every
+// finding. Returns the checked findings, the ones that bear on the exit code.
+int x86lint_zext_print(const x86lint_zext *z, bool verbose);
+
 #endif

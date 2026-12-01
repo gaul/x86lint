@@ -2768,6 +2768,16 @@ static bool dead_compare_reported(const uint8_t *inst, size_t len,
 // -- observed hardware zero-extends even at count 0, but a kill must rest on
 // the weaker guarantee), and BSF/BSR (the destination is undefined when the
 // source is 0).
+//
+// POPCNT and LZCNT always write a defined count (LZCNT of 0 is the operand
+// width), which is what lets `mov eax, eax ; lzcnt eax, eax` -- V8's
+// Math.clz32 of a truncated double -- drop the MOV. POPCNT has no legacy
+// alias and faults without the feature. LZCNT runs as BSR on a CPU without
+// it, but the two compute different answers, so code that holds LZCNT was
+// built for a CPU that has it. TZCNT stays out: it runs as BSF there and
+// agrees with BSF whenever the source is non-zero, which is why GCC emits
+// it (as REP BSF) for __builtin_ctz on every target, and so on an old core
+// a zero source would leave the destination's upper half unwritten.
 static bool reg_kill_iclass(xed_iclass_enum_t iclass)
 {
     switch (iclass) {
@@ -2792,6 +2802,8 @@ static bool reg_kill_iclass(xed_iclass_enum_t iclass)
     case XED_ICLASS_POP:
     case XED_ICLASS_BSWAP:
     case XED_ICLASS_XCHG:
+    case XED_ICLASS_POPCNT:
+    case XED_ICLASS_LZCNT:
         return true;
     default:
         return false;

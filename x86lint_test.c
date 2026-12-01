@@ -2321,6 +2321,31 @@ static void check_reg_liveness_test(void)
     };
     ASSERT_FINDINGS(moveax_cmov, "redundant MOV reg, reg", 0);
 
+    // mov eax, eax ; lzcnt eax, eax -- V8's Math.clz32 of a truncated
+    // double. LZCNT reads only eax and always writes a defined 32-bit count
+    // (32 for a zero source), zero-extending: the MOV is redundant. POPCNT
+    // likewise.
+    static const uint8_t moveax_lzcnt[] = {
+        0x89, 0xC0,              // mov eax, eax
+        0xF3, 0x0F, 0xBD, 0xC0,  // lzcnt eax, eax
+    };
+    ASSERT_FINDINGS(moveax_lzcnt, "redundant MOV reg, reg", 1);
+    static const uint8_t moveax_popcnt[] = {
+        0x89, 0xC0,              // mov eax, eax
+        0xF3, 0x0F, 0xB8, 0xC1,  // popcnt eax, ecx
+    };
+    ASSERT_FINDINGS(moveax_popcnt, "redundant MOV reg, reg", 1);
+
+    // mov eax, eax ; tzcnt eax, eax -- not a kill: the encoding is REP BSF,
+    // which GCC emits for __builtin_ctz on any target, and a core without
+    // BMI1 runs it as BSF, leaving the destination unwritten for a zero
+    // source. Suppress.
+    static const uint8_t moveax_tzcnt[] = {
+        0x89, 0xC0,              // mov eax, eax
+        0xF3, 0x0F, 0xBC, 0xC0,  // tzcnt eax, eax
+    };
+    ASSERT_FINDINGS(moveax_tzcnt, "redundant MOV reg, reg", 0);
+
     // mov eax, eax alone at end of buffer -- unknown successor, conservative
     // LIVE, suppress.
     static const uint8_t moveax_alone[] = {
@@ -6865,9 +6890,10 @@ static void check_popcnt_false_dep_test(void)
     ASSERT_FINDINGS(wrong_reg, "missing POPCNT dependency break", 1);
 
     // A partial (8-bit) write leaves the rest of the register -- and the
-    // dependency -- in place.
+    // dependency -- in place. (Not a MOV: popcnt overwrites all of eax without
+    // reading it, so mov al, bl would also be a merging narrow move.)
     static const uint8_t partial_write[] = {
-        0x88, 0xD8,              // mov al, bl
+        0x00, 0xD8,              // add al, bl
         0xF3, 0x0F, 0xB8, 0xC1,  // popcnt eax, ecx
     };
     ASSERT_FINDINGS(partial_write, "missing POPCNT dependency break", 1);

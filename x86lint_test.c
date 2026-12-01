@@ -10496,6 +10496,41 @@ static void zext_test(void)
     };
     assert(zext_scan_one(shuffled_def, sizeof(shuffled_def),
                          X86LINT_ZEXT_CHECKED) == 1);
+    // A load of [rsp+8k] reads the k-th push from the top while no call or
+    // store has intervened.
+    static const uint8_t reload[] = {
+        0xb9, 0x05, 0x00, 0x00, 0x00,       // mov ecx, 5
+        0x51, 0x50,                         // push rcx; push rax
+        0x48, 0x8b, 0x4c, 0x24, 0x08,       // mov rcx, [rsp+8]
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(reload, sizeof(reload), X86LINT_ZEXT_CHECKED) == 0);
+    static const uint8_t reload_def[] = {
+        0xf2, 0x48, 0x0f, 0x2c, 0xd0,       // cvttsd2si rdx, xmm0
+        0xb9, 0x05, 0x00, 0x00, 0x00,       // mov ecx, 5
+        0x52, 0x51,                         // push rdx; push rcx
+        0x48, 0x8b, 0x4c, 0x24, 0x08,       // mov rcx, [rsp+8]
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(reload_def, sizeof(reload_def),
+                         X86LINT_ZEXT_CHECKED) == 1);
+    static const uint8_t reload_called[] = {
+        0xb9, 0x05, 0x00, 0x00, 0x00,       // mov ecx, 5
+        0x51, CALL0,                        // push rcx; call
+        0x48, 0x8b, 0x0c, 0x24,             // mov rcx, [rsp]
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(reload_called, sizeof(reload_called),
+                         X86LINT_ZEXT_CHECKED) == 1);
+    static const uint8_t reload_stored[] = {
+        0xb9, 0x05, 0x00, 0x00, 0x00,       // mov ecx, 5
+        0x51,                               // push rcx
+        0x89, 0x04, 0x24,                   // mov [rsp], eax
+        0x48, 0x8b, 0x0c, 0x24,             // mov rcx, [rsp]
+        CMP_ECX_5, LOAD_IDX_RCX, 0xc3,
+    };
+    assert(zext_scan_one(reload_stored, sizeof(reload_stored),
+                         X86LINT_ZEXT_CHECKED) == 1);
 
     // A 64-bit spill of a zero-extended value reloads zero-extended; a
     // 32-bit spill reloaded as 64 bits brings back stale upper bytes.

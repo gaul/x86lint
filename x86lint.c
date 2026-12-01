@@ -15842,11 +15842,15 @@ struct zext_regs {
     // Only the entries below ncalled -- those pushed before the last call, or
     // whose depth paths disagree on -- may have been popped by someone else,
     // since arguments pushed for a call are the callee's to pop; there a POP
-    // matches the innermost push of its own register instead.
+    // matches the innermost push of its own register instead. Above ncalled
+    // the stack is exact, so a 64-bit load of [RSP + 8k] reads the k-th
+    // entry from the top, as an IC stub reloading a pushed operand does,
+    // unless a store has overwritten it since (a bit in `stored`).
     struct zext_reg pushed[ZEXT_PUSHES];
     int8_t pushed_gpr[ZEXT_PUSHES];
     uint8_t npushed;
     uint8_t ncalled;
+    uint16_t stored;
 };
 
 struct x86lint_zext {
@@ -16007,6 +16011,7 @@ static void zext_reset(struct zext_regs *s)
     }
     s->npushed = 0;
     s->ncalled = 0;
+    s->stored = 0;
 }
 
 // The register g of instruction `inst` now holds that instruction's
@@ -16136,6 +16141,35 @@ static bool zext_frame_base(xed_reg_enum_t base)
     return base == XED_REG_RBP || base == XED_REG_RSP;
 }
 
+static uint16_t zext_below(unsigned n)
+{
+    return (uint16_t) ((1u << n) - 1);
+}
+
+// The push entry [RSP + disp] is, or -1 where that is not an exact entry.
+static int zext_push_at(const struct zext_regs *s, xed_reg_enum_t base,
+                        int64_t disp)
+{
+    if (base != XED_REG_RSP || disp < 0 || disp % 8 != 0 ||
+        disp / 8 >= s->npushed - s->ncalled) {
+        return -1;
+    }
+    return s->npushed - 1 - (int) (disp / 8);
+}
+
+// A store of `len` bytes at [RSP + disp] overwrites the exact entries it
+// overlaps.
+static void zext_push_clobber(struct zext_regs *s, int64_t disp, unsigned len)
+{
+    for (int i = s->ncalled; i < s->npushed; ++i) {
+        int64_t at = 8 * (int64_t) (s->npushed - 1 - i);
+        if (at < disp + (int64_t) len && disp < at + 8) {
+            s->pushed[i] = (struct zext_reg) {ZS_UNKNOWN, 0};
+            s->stored |= (uint16_t) (1u << i);
+        }
+    }
+}
+
 // The meet at a join: a definition on any path wins (the lower index when two
 // do, so the result does not depend on visiting order), then UNKNOWN, then
 // DEFINED. Returns whether `into` changed.
@@ -16193,6 +16227,11 @@ static bool zext_meet(struct zext_regs *into, const struct zext_regs *from)
     }
     if (ncalled != into->ncalled) {
         into->ncalled = ncalled;
+        changed = true;
+    }
+    uint16_t stored = (into->stored | from->stored) & zext_below(into->npushed);
+    if (stored != into->stored) {
+        into->stored = stored;
         changed = true;
     }
     // Slots meet like registers, a slot one path does not know counting as
@@ -16328,6 +16367,7 @@ static void zext_step(x86lint_zext *z, const xed_decoded_inst_t *x,
                 if (s->ncalled > s->npushed) {
                     s->ncalled = s->npushed;
                 }
+                s->stored &= zext_below(s->npushed);
             }
             return;
         }
@@ -16340,7 +16380,9 @@ static void zext_step(x86lint_zext *z, const xed_decoded_inst_t *x,
             if (s->ncalled > 0) {
                 --s->ncalled;
             }
+            s->stored >>= 1;
         }
+        s->stored &= zext_below(s->npushed);
         struct zext_reg saved = {ZS_UNKNOWN, 0};
         int8_t from = -1;
         if (g0 >= 0 && w0 == 64) {
@@ -16371,8 +16413,15 @@ static void zext_step(x86lint_zext *z, const xed_decoded_inst_t *x,
         zext_frame_base(xed_decoded_inst_get_base_reg(x, 0))) {
         xed_reg_enum_t base = xed_decoded_inst_get_base_reg(x, 0);
         int64_t disp = xed_decoded_inst_get_memory_displacement(x, 0);
+        int p = zext_push_at(s, base, disp);
         if (xed_decoded_inst_mem_written(x, 0)) {
             zext_slot_clobber(s, base, disp, 8);
+            if (base == XED_REG_RSP) {
+                zext_push_clobber(s, disp, 8);
+            }
+            if (p >= 0) {
+                s->pushed[p] = s->regs[g0];
+            }
             if (s->regs[g0].state != ZS_UNKNOWN) {
                 zext_slot_put(s, base, disp, s->regs[g0]);
             }
@@ -16381,6 +16430,10 @@ static void zext_step(x86lint_zext *z, const xed_decoded_inst_t *x,
         struct zext_slot *sl = zext_slot_find(s, base, disp);
         if (sl != NULL) {
             s->regs[g0] = sl->r;
+            return;
+        }
+        if (p >= 0 && !(s->stored & (1u << p))) {
+            s->regs[g0] = s->pushed[p];
             return;
         }
         // An unknown slot: an ordinary 64-bit load, handled below.
@@ -16428,9 +16481,14 @@ static void zext_step(x86lint_zext *z, const xed_decoded_inst_t *x,
         }
         if (xed_decoded_inst_mem_written(x, (unsigned) m) &&
             zext_frame_base(base)) {
-            zext_slot_clobber(s, base,
-                xed_decoded_inst_get_memory_displacement(x, (unsigned) m),
-                xed_decoded_inst_get_memory_operand_length(x, (unsigned) m));
+            int64_t disp =
+                xed_decoded_inst_get_memory_displacement(x, (unsigned) m);
+            unsigned len =
+                xed_decoded_inst_get_memory_operand_length(x, (unsigned) m);
+            zext_slot_clobber(s, base, disp, len);
+            if (base == XED_REG_RSP && category != XED_CATEGORY_CALL) {
+                zext_push_clobber(s, disp, len);
+            }
         }
     }
 
@@ -16454,6 +16512,7 @@ static void zext_step(x86lint_zext *z, const xed_decoded_inst_t *x,
         if (parent == XED_REG_RSP && category != XED_CATEGORY_CALL) {
             s->npushed = 0;
             s->ncalled = 0;
+            s->stored = 0;
         }
         unsigned width = xed_get_register_width_bits64(r);
         if (width == 32) {

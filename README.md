@@ -313,6 +313,7 @@ with the corpus populations that argue for or against each, live in
 | [unneeded REX prefix](analyses.md#unneeded-rex-prefix) | drop the prefix |
 | [unneeded SIB byte](analyses.md#unneeded-sib-byte) | the plain modrm form |
 | [unneeded zero displacement](analyses.md#unneeded-zero-displacement) | drop the displacement |
+| [unprobed stack allocation](analyses.md#unprobed-stack-allocation) | review item: a frame of more than a page allocated in one `SUB`, unprobed |
 | ~~suboptimal NOP sequence~~ | multiple `90` instead of a single `66 90`; never implemented, and sized at about 110 sites rather than the 2,527 the shape suggests -- Go's 2,133 are `ginsnop` inline marks that the runtime identifies by PC, and every population where merging is sound turns out to be bytes nothing decodes. See [#9](https://github.com/gaul/x86lint/issues/9) and "Suboptimal NOP runs" in [TODO.md](TODO.md) |
 
 ## Compilation
@@ -663,7 +664,9 @@ that description and were, until now, reported beside them as though they did.
 * **security** is not a rewrite at all. The IBT-bypassing NOTRACK call is a
   review item, since dropping the prefix without padding the target trades
   the bypass for a `#CP` fault, so the reader is being asked to look rather
-  than to patch. armlint keeps the same kind behind the same flag,
+  than to patch. So is the unprobed stack allocation, a frame of more
+  than a page allocated without the probes of `-fstack-clash-protection`:
+  the fix is a flag or a compiler, not these bytes. armlint keeps the same kind behind the same flag,
   `-a pac`.
 
 The bits are independent, so advisories can be asked for without review items
@@ -1696,7 +1699,9 @@ Three more properties read off a function's entry, exits and frame:
   compiler itself left unprobed. Fedora 45's GCC 16 builds of tar,
   libsodium, libicuuc and libaom allocate seven frames of 0x1010-0x1020
   bytes in one unprobed `sub`, in units whose recorded flags include
-  `-fstack-clash-protection`; Ubuntu 26.10's GCC 15 builds have none.
+  `-fstack-clash-protection` (GCC PR129156); Ubuntu 26.10's GCC 15 builds
+  have none. `-a security` names each such frame, as the [unprobed stack
+  allocation](analyses.md#unprobed-stack-allocation) finding.
 
 The first two tell the two distributions' kernels apart. Across all 4,886
 modules of Fedora 45's 7.3.6 kernel, 210,350 of 617,235 functions open with

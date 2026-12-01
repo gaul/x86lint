@@ -1597,3 +1597,40 @@ stays in the default scan.*
 ## unneeded zero displacement
 
 * `017E 00` instead of `013E` (ADD [RSI], EDI)
+
+## unprobed stack allocation
+
+*Security class: reported only under `-a security` or `-a all`.*
+
+* `4881EC 18100000` (SUB RSP, 0x1018) -- a frame of more than a page
+  allocated in one step. `-fstack-clash-protection` exists so that no frame
+  does that: GCC and LLVM allocate a large frame a page at a time and touch
+  each page as they go (`sub rsp, 4096` then `or qword [rsp], 0`, unrolled
+  or in a loop), leaving a residual of at most a page, so under a working
+  implementation no single SUB exceeds 4096. One that does steps over
+  whatever lies below without touching it. When that is a thread's guard
+  page -- glibc's default for a pthread is one page -- the next push or call
+  lands in the mapping beyond. `-p`'s stack-clash row counts these frames
+  over the sized functions; this finding names each one, assembly and
+  stripped code included.
+
+  Built without the flag, every large frame is one. Built with it, they are
+  the compiler's failures: GCC 16's separate shrink-wrapping allocates the
+  locals and the register save area in one unprobed SUB when the locals fit
+  in a page but the saves tip the frame over (GCC PR129156). Fedora 45's
+  tar (3), libsodium (2), libicuuc (1) and libaom (1) report exactly those
+  seven frames. The other populations: perf's 15 are libbpf functions that
+  carry no debug info and spill their arguments as unoptimized code does,
+  and libxul's 35 are hand-written assembly with x86inc-style prologues.
+  bash, libc, ld.so, libcrypto, cc1, libLLVM and 1,500 kernel modules
+  report none.
+
+  A review item, not a rewrite: the fix is the flag or the compiler, and
+  whether the frame can be reached on a thread with a one-page guard is the
+  reader's call. Go is exempt. Its prologue compares the new stack pointer
+  with g.stackguard0 (`cmp r12, [r14+0x10] ; jbe morestack ; push rbp ; mov
+  rbp, rsp ; sub rsp, N`) and grows the goroutine's stack rather than
+  overrun it, so a SUB three instructions after that compare is not
+  reported; that gate took the go and compile binaries from 42 and 39
+  findings to none. `LEA` or `ADD` of a negative immediate into RSP is not
+  matched; no compiler in the corpus allocates that way.

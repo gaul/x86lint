@@ -100,6 +100,13 @@ bool check_rep_ret(const xed_decoded_inst_t *xedd);
 // rather than a rewrite suggestion
 bool check_notrack_call(const xed_decoded_inst_t *xedd);
 
+// return false for `sub rsp, imm` with an immediate above 4096: a frame
+// allocated more than a page at a time with no probe, which steps over a
+// one-page stack guard. -fstack-clash-protection never emits one; code
+// built without it, or GCC 16 under separate shrink-wrapping (PR129156),
+// does. A security review flag rather than a rewrite suggestion
+bool check_unprobed_stack_allocation(const xed_decoded_inst_t *xedd);
+
 // return false if xchg with an accumulator uses the modrm form (87 /r)
 // when the one-byte 90+r form would do
 bool check_xchg_accumulator(const xed_decoded_inst_t *xedd);
@@ -893,7 +900,8 @@ enum x86lint_target {
 // SECURITY is not a rewrite at all. The IBT-bypassing NOTRACK call is a
 // review item -- dropping the prefix without padding the target trades the
 // bypass for a #CP fault -- so the reader is being asked to look, not to
-// patch. armlint keeps the same kind behind its own opt-in flag (-a pac).
+// patch. So is the unprobed stack allocation, whose fix is a flag or a
+// compiler. armlint keeps the same kind behind its own opt-in flag (-a pac).
 //
 // The bits are independent, so a caller can ask for advisories without
 // security review items or the other way round. Enabling a class makes its

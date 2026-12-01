@@ -1092,6 +1092,30 @@ small:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# goframe: Go's prologue for a frame of more than a page. It compares the
+# new stack pointer with g.stackguard0 at [r14+0x10] and calls morestack
+# rather than overrun the goroutine's stack, so the SUB that follows is not
+# an unprobed allocation.
+cat >"$dir/goframe.s" <<'EOF'
+    .text
+    .globl _start
+    .type _start, @function
+_start:
+    movq %rsp, %r12
+    subq $8104, %r12
+    jb 1f
+    cmpq 16(%r14), %r12
+    jbe 1f
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $8224, %rsp
+    addq $8224, %rsp
+    popq %rbp
+1:  ret
+    .size _start, . - _start
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # coldsplit: a function and the cold half GCC splits out of it under PGO.
 # hot.cold is entered by a jump from inside hot's frame, so its FDE opens
 # with the CFA at rsp+16, and it has no entry of its own: -p sets it apart
@@ -1429,7 +1453,7 @@ EOF
 
 for f in finding clean bmi notrack census isanote perfunc target advisory \
          jccpad jccraw jccmixed canary canarysetup frameptr deadcmp regs \
-         consts inline fingerprint stackclash align; do
+         consts inline fingerprint stackclash goframe align; do
     if ! cc -nostdlib -static -Wl,--build-id=none \
             -o "$dir/$f" "$dir/$f.s"; then
         echo "driver_test.sh: fixture build failed" >&2
@@ -1713,6 +1737,20 @@ run 1 -a all "$dir/notrack"
 expect '^ +1 +IBT-bypassing NOTRACK call$' "NOTRACK call under -a all"
 # An unknown class is a usage error, not a silent default.
 run 2 -a bogus "$dir/notrack"
+
+# A frame of more than a page allocated in one SUB is a security review
+# item: of stackclash's three functions only unprobed's two-page SUB is
+# reported, not the page-at-a-time probes or the small frame, and not in the
+# default scan. Go's stack-bound compare guards goframe's frame.
+run 0 "$dir/stackclash"
+reject 'unprobed stack allocation' "security finding in the default scan"
+run 1 -a security "$dir/stackclash"
+expect '^ +1 +unprobed stack allocation$' "count of 1 for the unprobed frame"
+run 1 -v -a security "$dir/stackclash"
+expect '^unprobed stack allocation at offset: .*: sub rsp, 0x2000$' \
+    "the two-page SUB named"
+run 0 -a security "$dir/goframe"
+reject 'unprobed stack allocation' "a Go frame behind its stack-bound check"
 
 # .plt and its variants are the dynamic linker's template, not compiler
 # output: one finding from .text by default, all three under -A. The

@@ -904,6 +904,65 @@ static void check_notrack_call_test(void)
     ASSERT_FINDINGS_CLASSES(notrack_call, "IBT-bypassing NOTRACK call", 1);
 }
 
+// sub rsp, imm above a page: a frame allocated without the page-at-a-time
+// probes of -fstack-clash-protection. Exactly a page is the probe loop's own
+// step; a negative immediate frees the stack; other registers, ESP, and the
+// imm8 form (at most 127) are not allocations of more than a page.
+static void check_unprobed_stack_allocation_test(void)
+{
+    CHECK_BYTES_ASM(!check_unprobed_stack_allocation, "sub rsp, 0x1018",
+                    0x48, 0x81, 0xEC, 0x18, 0x10, 0x00, 0x00);
+    CHECK_BYTES_ASM(!check_unprobed_stack_allocation, "sub rsp, 0x1001",
+                    0x48, 0x81, 0xEC, 0x01, 0x10, 0x00, 0x00);
+    CHECK_BYTES_ASM( check_unprobed_stack_allocation, "sub rsp, 0x1000",
+                    0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00);
+    CHECK_BYTES_ASM( check_unprobed_stack_allocation, "sub rsp, 0xffffffffffffe000",
+                    0x48, 0x81, 0xEC, 0x00, 0xE0, 0xFF, 0xFF);
+    CHECK_BYTES_ASM( check_unprobed_stack_allocation, "sub rsp, 0x7f",
+                    0x48, 0x83, 0xEC, 0x7F);
+    CHECK_BYTES_ASM( check_unprobed_stack_allocation, "sub rbp, 0x2000",
+                    0x48, 0x81, 0xED, 0x00, 0x20, 0x00, 0x00);
+    CHECK_BYTES_ASM( check_unprobed_stack_allocation, "sub esp, 0x2000",
+                    0x81, 0xEC, 0x00, 0x20, 0x00, 0x00);
+    CHECK_BYTES_ASM( check_unprobed_stack_allocation, "add rsp, 0xffffffffffffe000",
+                    0x48, 0x81, 0xC4, 0x00, 0xE0, 0xFF, 0xFF);
+
+    // Dispatcher wiring: a security finding, absent from the default scan.
+    // The frame is GCC 16's PR129156 reduction: 4096 bytes of locals and
+    // three register saves in one SUB.
+    static const uint8_t gcc_frame[] = {
+        0x48, 0x81, 0xEC, 0x18, 0x10, 0x00, 0x00,  // sub rsp, 0x1018
+    };
+    ASSERT_FINDINGS(gcc_frame, "unprobed stack allocation", 0);
+    ASSERT_FINDINGS_CLASSES(gcc_frame, "unprobed stack allocation", 1);
+
+    // Go's prologue checks the new stack pointer against g.stackguard0
+    // before allocating, so its large frames are not reported.
+    static const uint8_t go_frame[] = {
+        0x49, 0x89, 0xE4,                          // mov r12, rsp
+        0x49, 0x81, 0xEC, 0xA8, 0x1F, 0x00, 0x00,  // sub r12, 0x1fa8
+        0x0F, 0x82, 0x00, 0x01, 0x00, 0x00,        // jb more
+        0x4D, 0x3B, 0x66, 0x10,                    // cmp r12, [r14+0x10]
+        0x0F, 0x86, 0x00, 0x01, 0x00, 0x00,        // jbe more
+        0x55,                                      // push rbp
+        0x48, 0x89, 0xE5,                          // mov rbp, rsp
+        0x48, 0x81, 0xEC, 0x20, 0x20, 0x00, 0x00,  // sub rsp, 0x2020
+    };
+    ASSERT_FINDINGS_CLASSES(go_frame, "unprobed stack allocation", 0);
+
+    // One instruction more between the compare and the SUB is outside the
+    // prologue's shape, and the frame is reported again.
+    static const uint8_t go_frame_far[] = {
+        0x4D, 0x3B, 0x66, 0x10,                    // cmp r12, [r14+0x10]
+        0x0F, 0x86, 0x00, 0x01, 0x00, 0x00,        // jbe more
+        0x55,                                      // push rbp
+        0x48, 0x89, 0xE5,                          // mov rbp, rsp
+        0x53,                                      // push rbx
+        0x48, 0x81, 0xEC, 0x20, 0x20, 0x00, 0x00,  // sub rsp, 0x2020
+    };
+    ASSERT_FINDINGS_CLASSES(go_frame_far, "unprobed stack allocation", 1);
+}
+
 static void check_xchg_accumulator_test(void)
 {
     // modrm xchg with an accumulator operand -- shrinks to the 1-byte 90+r.
@@ -10762,6 +10821,7 @@ int main(int argc, char *argv[])
     check_superfluous_lock_prefix_test();
     check_rep_ret_test();
     check_notrack_call_test();
+    check_unprobed_stack_allocation_test();
     check_xchg_accumulator_test();
     check_oversized_branch_test();
     check_mov_self_test();

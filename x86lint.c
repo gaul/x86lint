@@ -963,6 +963,56 @@ bool check_notrack_call(const xed_decoded_inst_t *xedd)
         xed_decoded_inst_operands_const(xedd));
 }
 
+// `sub rsp, imm` with an immediate above 4096 moves the stack pointer more
+// than a page in one step. -fstack-clash-protection exists so that no frame
+// does that unprobed: GCC and LLVM both allocate a large frame a page at a
+// time, touching each page as it goes (`sub rsp, 4096 ; or qword [rsp], 0`,
+// unrolled or in a loop), and leave a residual of at most a page, so under
+// a working implementation no single SUB exceeds 4096. One that does steps
+// over whatever lies below without touching it: when that is a thread's
+// guard page, the next push or call lands in the mapping beyond. A function built without the flag does this for every large
+// frame; one built with it does so only where the compiler failed, as GCC
+// 16's separate shrink-wrapping does (GCC PR129156) when the locals fit in
+// a page but the register saves tip the frame over.
+//
+// A review item, not a rewrite: the fix is the flag or the compiler, and
+// whether the frame is reachable on a thread with a one-page guard is the
+// reader's call. Go is excluded by the dispatcher, not here: its prologue
+// compares the new stack pointer with the goroutine's stack limit and calls
+// morestack rather than overrun it (see is_go_stack_bound_check), so its
+// large frames never reach a guard page. LEA or ADD of a negative immediate
+// into RSP is not matched; no compiler in the corpus allocates that way.
+bool check_unprobed_stack_allocation(const xed_decoded_inst_t *xedd)
+{
+    if (xed_decoded_inst_get_iclass(xedd) != XED_ICLASS_SUB ||
+        xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0) != XED_REG_RSP ||
+        !xed_operand_values_has_immediate(
+            xed_decoded_inst_operands_const(xedd))) {
+        return true;
+    }
+    return xed_decoded_inst_get_signed_immediate(xedd) <= 4096;
+}
+
+// Go's stack-bound check: CMP of a register with g.stackguard0, the word at
+// [r14+0x10] (R14 holds the current goroutine under ABIInternal). A frame of
+// more than a page follows it in the same prologue,
+//
+//   mov r12, rsp ; sub r12, N-StackSmall ; jb more
+//   cmp r12, [r14+0x10] ; jbe more
+//   push rbp ; mov rbp, rsp ; sub rsp, N
+//
+// with three instructions between the compare and the SUB.
+#define GO_STACK_BOUND_GAP 3
+
+static bool is_go_stack_bound_check(const xed_decoded_inst_t *xedd)
+{
+    return xed_decoded_inst_get_iclass(xedd) == XED_ICLASS_CMP &&
+        xed_decoded_inst_number_of_memory_operands(xedd) == 1 &&
+        xed_decoded_inst_get_base_reg(xedd, 0) == XED_REG_R14 &&
+        xed_decoded_inst_get_index_reg(xedd, 0) == XED_REG_INVALID &&
+        xed_decoded_inst_get_memory_displacement(xedd, 0) == 0x10;
+}
+
 // xchg between a word/dword/qword accumulator (AX/EAX/RAX) and another
 // register has a one-byte 90+r form; the modrm form (87 /r) is one byte
 // longer:
@@ -14475,6 +14525,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
     xed_decoded_inst_t prev;
     bool have_prev = false;
 
+    // Instructions decoded between the last Go stack-bound compare and this
+    // one, saturating above the window (see is_go_stack_bound_check).
+    unsigned since_stack_bound = GO_STACK_BOUND_GAP + 1;
+
     // Backward window for the dependency-break gates (see struct
     // dep_history); wider than `prev`, which the adjacency-only gates keep.
     struct dep_history dep_history;
@@ -14534,6 +14588,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                 summary->skipped++;
             }
             have_prev = false;
+            since_stack_bound = GO_STACK_BOUND_GAP + 1;
             dep_history_reset(&dep_history);
             ymm_upper_dirty = false;
             memset(&const_map, 0, sizeof(const_map));
@@ -14616,6 +14671,23 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             if (checks[i].deletes_instruction) {
                 break;   // nothing below can improve on deleting it
             }
+        }
+
+        // Security review item: a frame of more than a page allocated in one
+        // step (see check_unprobed_stack_allocation), unless Go's stack-bound
+        // compare guards it. Decided here rather than in the table because
+        // the gate looks back past the previous instruction.
+        if ((classes & X86LINT_CLASS_SECURITY) != 0 &&
+            !check_unprobed_stack_allocation(&xedd) &&
+            since_stack_bound > GO_STACK_BOUND_GAP) {
+            emit_finding(&sink, "unprobed stack allocation", offset, &xedd,
+                inst + offset);
+            ++errors;
+        }
+        if (is_go_stack_bound_check(&xedd)) {
+            since_stack_bound = 0;
+        } else if (since_stack_bound <= GO_STACK_BOUND_GAP) {
+            ++since_stack_bound;
         }
 
         // Multi-instruction peephole: a flag-setting ALU write followed by

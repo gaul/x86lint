@@ -1,0 +1,225 @@
+# Tools
+
+`tools/` holds the research utilities behind x86lint's check backlog and
+its distribution surveys, and the converters that turn JIT output into
+something the driver can scan. The [README](README.md) lists them.
+
+## Mining tools
+
+`tools/` holds the research utilities that feed x86lint's check backlog,
+built separately with `XED_PATH=/path/to/xed make tools` (which also builds
+`tools/rwfuzz`, the execution test described under
+[Tests](design.md#tests)):
+
+* `tools/shapescan` sizes a *named* candidate with the rewrite's own
+  conditions applied, and says what refused the rest. Where pairscan ranks
+  shapes to find what is frequent, a TODO row turns on whether a specific
+  rewrite is available at a site, and measuring that ad hoc is what this
+  exists to stop: the 2026-09 armlint port was sized four times with
+  throwaway scripts and was wrong four times, three of them overstating the
+  rewrite by 20x or more because a condition went unapplied. Candidates are
+  therefore C predicates rather than patterns -- each needed operand-role
+  matching, branch arithmetic, encodability through XED or a liveness walk --
+  and the file includes `x86lint.c` to call the shipped checks themselves, so
+  a shipped candidate is measured by the code that realizes it and an
+  unshipped one is a draft check that moves rather than being rewritten. Each
+  reports three things: how often the pattern matched, how often the rewrite
+  was available, and which gate refused the difference. The third is the
+  point -- "18,236 sites become 583" is a puzzle, while "9,126 read the
+  loaded register again and 5,743 have no memory form in that operand slot"
+  is an answer. `-e NAME` prints example sites
+* `tools/pairscan` counts adjacent-instruction pairs by normalized shape
+  across the executable sections of an ELF binary, surfacing frequent
+  patterns worth a new check. Registers collapse to a class and width
+  (with RAX, RCX, RDX, RSP, and RBP kept distinct), immediates to
+  `#0`/`#1`/`#-1`/`#i`, memory to `[base+index*scale+disp]:width`, and the
+  Jcc, SETcc, and CMOVcc families to one token each. Every pair is tagged
+  with how the two instructions couple: `dep` and `waw` on registers,
+  `fdep` and `fdead` on the flags -- the last being the gate that decides
+  whether a flag-disturbing rewrite is legal. `-e SUBSTR` prints example
+  sites for matching shapes.
+* `tools/defuse` profiles block-local def-to-use distances -- how far a
+  value's sole consumer sits from its producer, bucketed so a window can
+  be sized against it -- and the multi-instruction redundancies no pair
+  statistic can see: dead definitions, redundant reloads of one address,
+  re-materialized constants, and zero compares of a value whose producer
+  already set the flags.
+* `tools/cohere` measured whether cheap per-instruction "coherence"
+  signals -- run length between undecodable gaps, gap adjacency, and
+  three-walk self-synchronization consensus -- can separate real
+  instructions from phantom decodes of data-in-text, toward gating the
+  census. All three fail on ground truth (a GHC binary's phantom x87
+  reaches 92% consensus: self-sync is a decoder property, and junk
+  converges onto its own stable chain); what separates every tested
+  case instead is toolchain evidence, `.symtab` ranges and `.eh_frame`
+  FDEs. The tool's header records the measurements; the census's
+  evidence labeling (the `unevidenced` annotations and `code evidence`
+  line) is what they argued into existence.
+* `tools/cetblame.py` names the compilation units that cost a linked binary
+  its IBT or SHSTK marker, from the debug info: see
+  [ENDBR64 verification](modes.md#endbr64-cet-ibt-verification--e---endbr). It needs
+  only Python and readelf, and fetches debug info with `debuginfod-find`.
+* `tools/flagcensus.py BINARY [DEBUGINFO]` counts a binary's compilation
+  units by the hardening flags GCC recorded for each: stack protector, frame
+  pointers, stack-clash probes, `-O`, `-fcf-protection` and
+  `_FORTIFY_SOURCE`. Use it when a `-p` share falls short of the
+  distribution's flags. A low frame-pointer share can mean a package dropped
+  the flag, or only that GCC gave frameless functions no frame; the census
+  tells them apart. A flag the recorded command line does not mention reads
+  as upstream GCC's default, with every protection off: a distribution GCC
+  that turns one on through its specs records the option it injects, as
+  Ubuntu's does for all of them, and Fedora's injects none. GCC records the
+  `-D` and `-U` options that name `_FORTIFY_SOURCE` and no others. An LTO
+  unit records none at all, so its FORTIFY setting reads `?`; the C units
+  it was built from carry theirs.
+* `tools/split.py` splits a mixed C++/Rust binary's findings by language.
+  It takes `x86lint -v` or `tools/shapescan` output and attributes each
+  finding to the function containing it, and the function to C++ or Rust by
+  its mangling. Unmangled C and `#[no_mangle]` functions take their
+  neighbors' language in address order. A stripped binary's functions come
+  from its `.gnu_debugdata` MiniDebugInfo. It prints per-million rates for
+  each side, plus two compiler fingerprints that check the split.
+  `--cold-below` reports how much of each C++ count sits in GCC's
+  size-optimized cold partition. The libxul split in
+  [TODO.md](TODO.md) is its output.
+* `tools/framescan` sizes the frame-layout counterfactual: of the bytes a
+  binary pays for 32-bit displacements on its stack-slot accesses -- three
+  per access past 127 bytes from the base register, a cost no instruction
+  check can see because every access is correctly encoded for the offset
+  the compiler gave it -- how many a frequency-aware slot order would
+  recover. It is the register census's question asked of the frame: a
+  whole-function cost, split into what a different allocation saves and
+  what is structural. Each `.symtab` function's explicit RSP-based accesses
+  (and RBP-based ones under a frame pointer, by `-p`'s prologue rule) are
+  keyed to slots relative to the return address, with RSP's depth tracked
+  through pushes, frame allocation and stack-clash probe loops; the slots
+  divide into incoming arguments (the ABI's), pushed registers (the
+  prologue's) and locals (the layout's), and a 0/1 knapsack per base asks
+  which locals fitting in the 128-byte disp8 window -- less the pushes,
+  below RBP -- cover the most accesses. Three bytes times the accesses that
+  gains over today is the bound. It weighs accesses statically and treats
+  slots as independent, so it is an upper bound, and `-f NAME` dumps a
+  function's slot table to check against objdump; `-m` dumps the functions
+  behind its own contradiction counter. Code the build has marked
+  profile-cold weighs nothing in the bound: `.cold` fragments by name, and
+  under `-c ADDR` every function below that address, which is how GCC's
+  hot/cold split lays a PGO binary out (the end of its highest `.cold`
+  fragment is the boundary; `tools/split.py --cold-below` is the same knob).
+  Measured in [TODO.md](TODO.md), "Frame layout": 4.1-4.9% of code bytes in
+  GCC output and 7.7% in Go, of which 18-76% is recoverable by the bound,
+  the low end being Fedora's PGO libxul once its cold partition is weighed
+  as the profile says.
+
+All of them restrict the scan to the symbol table's function ranges and skip
+the dynamic linker's import glue exactly as the driver does, so no pair or
+distance spans two functions, none is mined from the non-code that executable
+sections interleave, and none counts the PLT's one fixed template as though a
+compiler had emitted it; `-A` scans every byte (`framescan` has no `-A`:
+without function boundaries there is no frame). A binary whose `.symtab`
+was stripped but that kept MiniDebugInfo -- the xz-compressed symbol tables
+Fedora leaves in `.gnu_debugdata` for gdb -- gets its ranges and names from
+there, which is what makes a distro library a per-function corpus; the tools
+link liblzma (`xz-devel`) for it, as the linter does. Two functions that abut with
+no padding between them are two ranges: until 2026-11 the loader merged them,
+which the pair and distance tools barely noticed and a per-function tool
+could not survive. The workflow behind several
+current checks: run `pairscan` over a
+representative corpus, classify the top shapes as by-design or foldable,
+then use `defuse` to decide whether a candidate needs adjacency only or a
+liveness window -- the measurement `APX_NDD_WINDOW`'s default rests on.
+
+Both lean on XED's operand model, which is exact about the compare
+aliases where Capstone is not, but reports `CMOVcc` as a plain write to
+its destination. That is right about the encoding and wrong about the
+dataflow -- the prior value survives a not-taken move -- so the tools
+add a conditional writer's destination to its read set, the same
+correction `reg_kill_iclass` embodies in `x86lint.c`.
+
+## JIT output
+
+A JIT has no object file: its code lives in an anonymous mapping that
+disappears with the process, which is why every measurement in this project's
+backlog that mentions a JavaScript engine was made by reading disassembly text
+rather than by running the tool. `tools/` converts what an engine can be made
+to hand over into an ELF object x86lint scans like any other, so the whole
+check table applies to JIT output:
+
+* `tools/v8dump2elf.py` reads a V8 `--print-opt-code` listing, which already
+  carries the encoding bytes, so nothing has to be patched. `d8
+  --print-opt-code bench.js | python3 tools/v8dump2elf.py - -o v8.elf` and
+  then `./x86lint -m v8 v8.elf`; the `-m v8` flag is what tells the linter
+  that R13 holds a 4 GB-aligned pointer-compression cage base, which is the
+  invariant the `OR`-into-address fold rests on.
+* `tools/jitdump2elf.py` reads a container of raw code blobs --
+  `"X86J" | u64 address | u32 code size | u32 name size | name | code`,
+  concatenated with no file header, so a dump from a process that was killed
+  still parses up to its truncation. `tools/spidermonkey-jitdump.patch` adds
+  the writer to `jit::Linker::newCode`, which every JS blob passes through --
+  Ion, Baseline, RegExp and the trampolines -- and a second call in
+  `wasm::CodeBlock::initialize`, which every wasm block reaches once it is
+  linked, so both wasm tiers and their stubs are recorded too. Each process
+  writes `<path>.<pid>`, which is what lets a whole Firefox be dumped rather
+  than only a shell: the parent and every content process link JIT code, and
+  one shared file would be truncated by each of them. JavaScriptCore's
+  `LinkBuffer` takes the same few lines, and the record is the whole
+  interface. `--raw` reads a bare blob, which is what SpiderMonkey's
+  `disnative(f, "file")` writes for one function with nothing patched at all.
+  Both converters leave a blob's inline pointers -- its switch tables and
+  the targets of its extended jump table -- outside the symbol ranges
+  x86lint scans, because eight bytes of code pointer decode into whatever
+  the heap address spells and none of it shows in the undecodable-byte
+  count; in a browser that was 17.5% of the raw figure.
+  `tools/jitdump2elf.py` also reads perf's own `jit-PID.dump`, which V8
+  writes under `--perf-prof` with no patch and no disassembler build: every
+  `JIT_CODE_LOAD` record, builtins and bytecode handlers included.
+* `tools/jetstream3/run-browser.sh` runs JetStream 3 in a headless Firefox
+  built with the patch, serving the checkout on loopback and taking the
+  driver's own `POST /report` as the end, and leaves one dump per process;
+  `run-shell.sh` does the same in the `js` shell. `tools/jitdumpstats.py`
+  turns the dumps into the per-process, per-tier and per-check tables the
+  write-up below is made of, streaming `-v` text because a browser tab's
+  findings do not fit in `--json`.
+* `tools/jitperf.py` weights the findings by how often their code runs. It
+  reads a `perf inject --jit` directory -- the profile and the
+  `jitted-PID-N.so` objects perf writes for each code object an engine
+  reported through its jitdump (`d8 --perf-prof`) -- gives every instruction
+  of a sampled object its basic block's mean samples per instruction, scans
+  the same objects with `--json`, and ranks each tier's checks by the share
+  of the tier's executed instructions their findings name, next to their
+  static counts and with the hottest sites. On AMD, `perf record -e
+  ibs_op/swfilt=1,cnt_ctl=1/u -k mono` samples precise instructions by
+  dispatched op, unprivileged; the tool's docstring has the whole recipe.
+  Static counts rank checks poorly. On JetStream 3 in V8, oversized ADD/SUB
+  one is the most common finding in the builtins (662) while oversized
+  branch displacement names the most of their executed instructions; in
+  TurboFan's code the stale VEX merge operand has 1,863 findings against
+  the branches' 25,884 but names a third as many executed instructions;
+  and in the bytecode handlers the 11 MOV copy foldable findings name 1.5%
+  of the executed instructions, more than any other check.
+
+Both write one section per code object at the address the engine compiled it
+to, so a finding cross-references straight back into the dump, and separate
+sections stop a window peephole from walking off one code object into the
+next. Each section gets an `STT_FUNC` symbol naming the tier and, where the
+engine reveals it, the JS function -- so the by-function table is a per-tier
+breakdown and `-v` names the holder.
+
+What they found, over Octane 9 and ARES-6 on both engines -- 10.4M
+instructions of JIT output, against the same engines' own compiled code --
+is written up as "JIT corpora" in [TODO.md](TODO.md). The headline is that
+JIT code carries six to nine times the findings per instruction that AOT
+code does, and that **one check is nearly all of the difference**: oversized
+branch displacement runs 33-59 per thousand instructions against 0.12-0.42
+in compiled binaries. Every one of those 464,860 findings is a *forward*
+branch and none is backward, because both assemblers shorten a jump to an
+already-bound label and neither can know the distance to one that is not yet
+bound. Take that class out and JIT and AOT code are within a factor of two
+of each other, which is the reassuring half: the check table needs no JIT
+dialect. A whole headless Firefox on JetStream 3 -- 383 MB of code in the
+benchmark tab, both wasm tiers included -- gave the same picture at 35
+times the size ("JetStream 3 in Firefox" in [TODO.md](TODO.md)), and two
+things a shell cannot show: a tab is 2,082 copies of the runtime's
+trampolines, one per Worker, and the three classes the engine writes on
+purpose and a linter reads as waste -- `movabs` patch placeholders,
+`or r14, 0` slow-call markers and `jmp -1` far-jump slots -- are 6-7% of
+the findings and account for every "backward" branch.

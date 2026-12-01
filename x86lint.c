@@ -632,7 +632,7 @@ bool check_cmp_zero(const xed_decoded_inst_t *xedd)
 // there the flags are what the rewrite would newly clobber, here they are what
 // it would stop producing.
 //
-// AF is outside the flag model (see "Soundness over recall" in README.md) and
+// AF is outside the flag model (see "Soundness over recall" in design.md) and
 // deleting the compare destroys it too, which costs nothing here: the only way
 // 64-bit code observes AF is LAHF or PUSHF, and both read the five modelled
 // flags as well, so the walk reports LIVE and the finding is suppressed before
@@ -7727,8 +7727,8 @@ static const struct check_entry checks[] = {
 // ENDBR32 is not a landing pad in 64-bit mode (cf. check_endbr64_target) and
 // is left alone. Edges the sweep cannot see -- indirect branches onto unpadded
 // code, notrack jump tables, entries from another section -- remain a
-// documented residual risk of operating on raw bytes (README, "Linear sweep
-// with resync").
+// documented residual risk of operating on raw bytes (design.md, "Linear
+// sweep with resync").
 //
 // `calls` receives the subset that are the targets of a direct CALL, plus
 // every ENDBR64: the offsets the scan can name as a function's entry rather
@@ -13199,7 +13199,7 @@ static enum const_verdict const_remat_step(struct const_map *map,
 // scan cannot see is an entry with none of those marks, reached only
 // indirectly in a binary without IBT or symbols, whose first RBP-based
 // access precedes its own write to RBP in layout order. That is the
-// "edges the sweep cannot see" risk of README.md, in one more form.
+// "edges the sweep cannot see" risk of design.md, in one more form.
 //
 // A record's claims are dropped, toward not-a-finding, by:
 //   * a write to the register holding the value (`held`), at any width;

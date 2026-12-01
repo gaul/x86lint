@@ -30,7 +30,7 @@ test: x86lint.o x86lint_test.o
 
 all: lib x86lint test
 
-# Corpus-mining research utilities (see "Mining tools" in README.md); not part
+# Corpus-mining research utilities (see tools.md); not part
 # of the default build or of check.
 tools: tools/pairscan tools/defuse tools/cohere tools/shapescan tools/framescan \
 	tools/rwfuzz

@@ -1241,7 +1241,7 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   frame slot is longer than the register copy at the same width. The 32-bit
   form is exact too, both the load and MOV r32, r32 zero-extending. Frame
   slots only, and RBP only as the frame pointer; see "Memory accesses: frame
-  slots only" in the README for why, and for the table this check shares with
+  slots only" in [design.md](design.md#soundness-model) for why, and for the table this check shares with
   the other frame-slot rows
 * The claim survives anything that leaves the slot, the holding register and
   the base alone, including the fall-through of a conditional branch: the

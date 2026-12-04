@@ -1166,7 +1166,50 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 16)) {
+    switch (rnd(&g->rng, 17)) {
+    case 16: { // compare, one instruction, Jcc
+        const char *op = chance(&g->rng, 50) ? "cmp" : "test";
+        switch (rnd(&g->rng, 4)) {
+        case 0:
+            ADD("%s %s, %s", op, gpr(r, w), gpr(s, w));
+            break;
+        case 1:
+            imm_text(g, w == 64 ? 32 : w, a, sizeof(a));
+            ADD("%s %s, %s", op, gpr(r, w), a);
+            break;
+        case 2:
+            any_mem(g, w, a, sizeof(a));
+            ADD("%s %s, %s", op, a, gpr(r, w));
+            break;
+        default:
+            any_mem(g, w, a, sizeof(a));
+            if (chance(&g->rng, 80)) {
+                ADD("cmp %s, %s", gpr(r, w), a);
+            } else {
+                ADD("%s %s, 5", op, a);
+            }
+            break;
+        }
+        // Mostly something that can move: a copy, a load or a store.
+        switch (rnd(&g->rng, 5)) {
+        case 0:
+            ADD("mov %s, %s", gpr(body_reg(g), w), gpr(body_reg(g), w));
+            break;
+        case 1:
+            any_mem(g, w, a, sizeof(a));
+            ADD("mov %s, %s", gpr(body_reg(g), w), a);
+            break;
+        case 2:
+            any_mem(g, w, a, sizeof(a));
+            ADD("mov %s, %s", a, gpr(body_reg(g), w));
+            break;
+        default:
+            gen_filler_inner(g);
+            break;
+        }
+        gen_branch_cc(g, rand_cc(g));
+        return;
+    }
     case 14:  // SETcc, TEST, JE/JNE
         ADD("set%s %s", rand_cc(g), gpr(r, 8));
         ADD("test %s, %s", gpr(r, 8), gpr(r, 8));
@@ -2659,6 +2702,29 @@ static bool rw_branch_next(const struct view *v, int i, struct prog *out,
         FAIL("not a branch");
     }
     delete_item(out, i);
+    return true;
+}
+
+// The compare and the instruction after it trade places; the Jcc stays.
+static bool rw_split_pair(const struct view *v, int i, struct prog *out,
+                          char *why, size_t whylen)
+{
+    struct ins in;
+    ins_parse(itext(v, i), &in);
+    if (strcmp(in.mn, "cmp") != 0 && strcmp(in.mn, "test") != 0) {
+        FAIL("not a CMP/TEST");
+    }
+    int j = next_insn(v, i);
+    if (j < 0) {
+        FAIL("nothing after the compare");
+    }
+    int k = next_insn(v, j);
+    if (k < 0 ||
+        xed_decoded_inst_get_category(&v->dec[k]) != XED_CATEGORY_COND_BR) {
+        FAIL("no Jcc after the gap");
+    }
+    item_set(&out->it[i], "%s", itext(v, j));
+    item_set(&out->it[j], "%s", itext(v, i));
     return true;
 }
 
@@ -4749,6 +4815,7 @@ static const struct kind KINDS[] = {
     {"suboptimal SSE zero idiom", rw_sse_zero, MODE_FOLD},
     {"redundant TEST after flags", rw_delete_test, MODE_FLAGS},
     {"redundant TEST after shift", rw_delete_test, MODE_FLAGS},
+    {"split compare/branch pair", rw_split_pair, MODE_FLAGS},
     {"constant condition after zeroing", rw_const_condition, MODE_FLAGS},
     {"constant condition after immediate", rw_const_condition, MODE_FLAGS},
     {"suboptimal CMP one", rw_cmp_one, MODE_FLAGS},

@@ -3052,7 +3052,7 @@ earns a row above.
 | Item | Notes |
 | --- | --- |
 | `MOV r, r` + shift/ALU (the APX NDD shape) | 270,543 adjacent sites, the second-largest family in the corpus. Already covered by "missing APX NDD" under `-m apx`; recorded here only so the size of the population is not mistaken for an uncovered one |
-| split macro-fusion pairs | **Sized 2026-12**, see "Macro-fusion, measured" below. A `CMP`/`TEST` separated from its `Jcc` cannot fuse: measured on Zen 5, and per uops.info on Intel. One flag-neutral instruction sits between the halves at 340 sites in libc, 336 in bash, 649 in libcrypto and 1,330 in libpython, 1.2-1.7% of the adjacent pairs, and it is a `MOV` nine times in ten. Hoisting it above the compare is a same-length rewrite, so this is a peephole after all, and the shapes that fuse on both vendors need no target axis. The per-core differences (RIP-relative, `CMP mem, imm`, the `Jcc` condition) do, and those are [#28](https://github.com/gaul/x86lint/issues/28) |
+| ~~split macro-fusion pairs~~ | **Done 2026-12** as "split compare/branch pair", for the shapes that fuse on both vendors: libc 340, bash 319, libcrypto 650, libpython 1,333, against the 340 / 336 / 649 / 1,330 the objdump scan predicted, and 44,341 on clang's libxul. See "Macro-fusion, measured" below. Still open, and on the target axis of [#28](https://github.com/gaul/x86lint/issues/28): RIP-relative compares (Intel only), `CMP mem, imm` and the `JS`/`JO`/`JP` conditions after `CMP` (AMD only), and an `ADD`/`SUB`/`AND` split from its `Jcc` |
 | ~~constant-condition `Jcc` after a zero test~~ | **Done.** Measured, moved to "Constant conditions" above, and shipped there as both arms: 1,543 findings against the 1,330 the sweep predicted. The CF/OF half this row described (`JB`/`JO` after a zero test) is a subset of the general case |
 
 ### Macro-fusion, measured
@@ -3106,7 +3106,8 @@ logic group, for Zen 5 only: no older AMD core was measured.
   and its `Jcc`, 2,449 times in `/usr/lib/golang/bin/go`. Intel never
   fuses that shape, so it is free there. Zen 5 fuses the 1,314 of them
   that are not RIP-relative, has no such erratum, and loses the fusion.
-- The split-pair row above is the one new check this supports. Counts
+- The split-pair row above is the one new check this supports, and it
+  shipped as "split compare/branch pair". The scan that sized it: counts
   of one flag-neutral, independent instruction between the halves, from
   an objdump scan with no CFG:
 

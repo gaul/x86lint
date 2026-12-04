@@ -1343,6 +1343,31 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   (MOV EAX, EAX for 32 -> 64). Fires when the low remainder is 8/16/32 bits
   and the second shift's flags are dead (gated by flag liveness)
 
+## split compare/branch pair
+
+* `39D8 89F2 7405` (CMP EAX, EBX; MOV EDX, ESI; JZ) -- a compare and its
+  conditional jump decode as one macro-op only when adjacent, and here one
+  instruction sits between them that could as well run first. Reported at
+  the compare; the rewrite swaps it with the instruction after it. All three
+  keep their lengths, so the Jcc does not move and no byte is saved: the
+  finding is one macro-op per execution
+* The pair must be one both vendors fuse, which keeps the finding off the
+  `-t` axis. Intel's lists are uops.info's: `CMP` with JZ/JNZ and the signed
+  and unsigned jumps but not JS/JO/JP, `TEST` with all sixteen, for register,
+  immediate and register-with-memory operands, and `CMP`/`TEST mem, imm`
+  never. AMD's are measured on Zen 5 with its retired-fused-instruction
+  counter (TODO.md, "Macro-fusion, measured"): a superset of Intel's, less
+  any RIP-relative operand. So a compare with a memory operand beside an
+  immediate, or one addressed through RIP, is not reported
+* The moved instruction must not notice. It may not read or write any flag,
+  write a register the compare reads (its address registers included), or
+  write memory when the compare reads memory. It must fall through, and no
+  branch may target it. A `NOP` is left where it is: that is alignment, and
+  Go pads its jcc-erratum pairs in exactly that position
+* It is a `MOV` or `LEA` nearly every time. GCC builds: libc 340, bash 319,
+  libcrypto 650, libpython3.15 1,333, libstdc++ 140, ld.so 18; go 56.
+  Mozilla's clang-built libxul has 44,341
+
 ## store of a value the slot already holds
 
 * `488B442408 4885C0 7405 4889442408` (MOV RAX, [RSP+8]; TEST RAX, RAX; JE;

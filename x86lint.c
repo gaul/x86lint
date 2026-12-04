@@ -7911,6 +7911,190 @@ static bool cfof_dead_past_test(const uint8_t *inst, size_t len, size_t after,
     return !flags_live_after_ext(inst, len, after, concerns, call_kills);
 }
 
+// A CMP or TEST and its Jcc with one instruction between them, where putting
+// that instruction ahead of the compare changes nothing but the order: the
+// pair then decodes as one macro-op, and the three instructions keep their
+// lengths, so the Jcc does not move.
+//
+// The pair has to be one that fuses once adjacent, and the claim is made only
+// where both vendors agree, which keeps it off the target axis. uops.info
+// lists CMP with JZ/JNZ, the four signed and the four unsigned jumps, and TEST
+// with all sixteen, from Nehalem to Arrow Lake, for register, immediate and
+// register-with-memory operands; `CMP/TEST mem, imm` fuses on no Intel core.
+// Zen 5's retired-fused-instruction counter (TODO.md, "Macro-fusion,
+// measured") shows a superset of that, less any RIP-relative operand. So: no
+// memory operand beside an immediate, and none through RIP.
+//
+// The hoisted instruction must not see a difference. The compare writes only
+// the flags, so it suffices that the instruction neither reads nor writes a
+// flag (DF included, hence the unmasked sets), writes no register the compare
+// reads, its address registers among them, and writes no memory when the
+// compare reads memory, since the two might alias. It must fall through, and
+// nothing may branch to it: an edge onto it arrives without the compare, and
+// after the swap that offset holds something else. An edge onto the Jcc is
+// harmless, since the Jcc stays where it was.
+//
+// A NOP between the halves is alignment someone asked for (Go pads its
+// jcc-erratum pairs exactly there) and is left alone.
+static bool compare_branch_split(const uint8_t *inst, size_t len,
+                                 const uint8_t *branch_targets,
+                                 size_t after_compare,
+                                 const xed_decoded_inst_t *compare)
+{
+    xed_iclass_enum_t cic = xed_decoded_inst_get_iclass(compare);
+    if (cic != XED_ICLASS_CMP && cic != XED_ICLASS_TEST) {
+        return false;
+    }
+    unsigned cmp_mems = xed_decoded_inst_number_of_memory_operands(compare);
+    if (cmp_mems > 0) {
+        xed_reg_enum_t base = xed_decoded_inst_get_base_reg(compare, 0);
+        if (xed_decoded_inst_get_immediate_width_bits(compare) != 0 ||
+            base == XED_REG_RIP || base == XED_REG_EIP) {
+            return false;
+        }
+    }
+
+    // The registers the compare reads, widened: its operands and whatever
+    // addresses its memory operand.
+    xed_reg_enum_t reads[8];
+    unsigned nreads = 0;
+    const xed_inst_t *ci = xed_decoded_inst_inst(compare);
+    unsigned cnops = xed_inst_noperands(ci);
+    for (unsigned i = 0; i < cnops; ++i) {
+        xed_operand_enum_t name = xed_operand_name(xed_inst_operand(ci, i));
+        if (!xed_operand_is_register(name) &&
+            !xed_operand_is_memory_addressing_register(name)) {
+            continue;
+        }
+        xed_reg_enum_t reg = xed_decoded_inst_get_reg(compare, name);
+        if (reg == XED_REG_INVALID) {
+            continue;
+        }
+        if (nreads == sizeof(reads) / sizeof(reads[0])) {
+            return false;
+        }
+        reads[nreads++] = xed_get_largest_enclosing_register(reg);
+    }
+    // An explicit memory operand is the name MEM0, which is no register:
+    // its base, index and segment come from the decoded instruction.
+    for (unsigned m = 0; m < cmp_mems; ++m) {
+        const xed_reg_enum_t addressing[] = {
+            xed_decoded_inst_get_base_reg(compare, m),
+            xed_decoded_inst_get_index_reg(compare, m),
+            xed_decoded_inst_get_seg_reg(compare, m),
+        };
+        for (unsigned a = 0; a < 3; ++a) {
+            if (addressing[a] == XED_REG_INVALID) {
+                continue;
+            }
+            if (nreads == sizeof(reads) / sizeof(reads[0])) {
+                return false;
+            }
+            reads[nreads++] =
+                xed_get_largest_enclosing_register(addressing[a]);
+        }
+    }
+
+    if (after_compare >= len) {
+        return false;
+    }
+    xed_decoded_inst_t gap;
+    decode_init(&gap);
+    if (xed_decode(&gap, inst + after_compare, len - after_compare) !=
+        XED_ERROR_NONE) {
+        return false;
+    }
+    size_t jcc_offset = after_compare + xed_decoded_inst_get_length(&gap);
+
+    switch (xed_decoded_inst_get_category(&gap)) {
+    case XED_CATEGORY_CALL:
+    case XED_CATEGORY_RET:
+    case XED_CATEGORY_UNCOND_BR:
+    case XED_CATEGORY_COND_BR:
+    case XED_CATEGORY_SYSCALL:
+    case XED_CATEGORY_SYSRET:
+    case XED_CATEGORY_SYSTEM:
+    case XED_CATEGORY_INTERRUPT:
+    case XED_CATEGORY_NOP:
+    case XED_CATEGORY_WIDENOP:
+        return false;
+    default:
+        break;
+    }
+    const xed_simple_flag_t *fi = xed_decoded_inst_get_rflags_info(&gap);
+    if (fi != NULL &&
+        (xed_simple_flag_get_read_flag_set(fi)->flat |
+         xed_simple_flag_get_written_flag_set(fi)->flat |
+         xed_simple_flag_get_undefined_flag_set(fi)->flat) != 0) {
+        return false;
+    }
+    unsigned gap_mems = xed_decoded_inst_number_of_memory_operands(&gap);
+    if (cmp_mems > 0) {
+        for (unsigned m = 0; m < gap_mems; ++m) {
+            if (xed_decoded_inst_mem_written(&gap, m)) {
+                return false;
+            }
+        }
+    }
+    const xed_inst_t *gi = xed_decoded_inst_inst(&gap);
+    unsigned gnops = xed_inst_noperands(gi);
+    for (unsigned i = 0; i < gnops; ++i) {
+        const xed_operand_t *operand = xed_inst_operand(gi, i);
+        xed_operand_enum_t name = xed_operand_name(operand);
+        // The memory-addressing names carry the stack-pointer updates, as in
+        // flags_gap_transparent.
+        if ((!xed_operand_is_register(name) &&
+             !xed_operand_is_memory_addressing_register(name)) ||
+            !xed_operand_written(operand)) {
+            continue;
+        }
+        xed_reg_enum_t written = xed_get_largest_enclosing_register(
+            xed_decoded_inst_get_reg(&gap, name));
+        for (unsigned r = 0; r < nreads; ++r) {
+            if (written == reads[r]) {
+                return false;
+            }
+        }
+    }
+
+    if (jcc_offset >= len) {
+        return false;
+    }
+    xed_decoded_inst_t jcc;
+    decode_init(&jcc);
+    if (xed_decode(&jcc, inst + jcc_offset, len - jcc_offset) !=
+        XED_ERROR_NONE) {
+        return false;
+    }
+    switch (xed_decoded_inst_get_iclass(&jcc)) {
+    case XED_ICLASS_JZ:
+    case XED_ICLASS_JNZ:
+    case XED_ICLASS_JL:
+    case XED_ICLASS_JLE:
+    case XED_ICLASS_JNL:
+    case XED_ICLASS_JNLE:
+    case XED_ICLASS_JB:
+    case XED_ICLASS_JBE:
+    case XED_ICLASS_JNB:
+    case XED_ICLASS_JNBE:
+        break;
+    case XED_ICLASS_JS:
+    case XED_ICLASS_JNS:
+    case XED_ICLASS_JP:
+    case XED_ICLASS_JNP:
+    case XED_ICLASS_JO:
+    case XED_ICLASS_JNO:
+        if (cic != XED_ICLASS_TEST) {
+            return false;   // Intel's CMP fuses with none of these
+        }
+        break;
+    default:
+        return false;
+    }
+
+    return !branch_target_in(branch_targets, after_compare, jcc_offset);
+}
+
 static bool flags_test_redundant(const uint8_t *inst, size_t len,
                                  const uint8_t *branch_targets,
                                  size_t after_producer,
@@ -14783,6 +14967,15 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             emit_finding(&sink, "redundant TEST after shift",
                 redundant_test_offset, &redundant_test,
                 inst + redundant_test_offset);
+            ++errors;
+        }
+
+        // Multi-instruction peephole: a CMP or TEST kept from fusing with its
+        // Jcc by one instruction that could as well run first. Reported at
+        // the compare, the instruction that moves. See compare_branch_split.
+        if (compare_branch_split(inst, len, branch_targets, next, &xedd)) {
+            emit_finding(&sink, "split compare/branch pair", offset, &xedd,
+                inst + offset);
             ++errors;
         }
 

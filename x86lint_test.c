@@ -2690,6 +2690,194 @@ static void check_redundant_reextension_test(void)
     ASSERT_FINDINGS(edge_on_producer, "redundant re-extension", 1);
 }
 
+// A CMP or TEST separated from its Jcc by one instruction that could run
+// first: the pair cannot fuse where it stands. See compare_branch_split.
+static void check_split_compare_branch(void)
+{
+    // cmp eax, ebx ; mov edx, esi ; jz: the MOV can run first.
+    static const uint8_t cmp_mov_jz[] = {
+        0x39, 0xD8,  // cmp eax, ebx
+        0x89, 0xF2,  // mov edx, esi
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmp_mov_jz, "split compare/branch pair", 1);
+
+    // TEST fuses with every Jcc on Intel, JS included.
+    static const uint8_t test_mov_js[] = {
+        0x85, 0xC0,  // test eax, eax
+        0x89, 0xF2,  // mov edx, esi
+        0x78, 0x01,  // js +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(test_mov_js, "split compare/branch pair", 1);
+
+    // Intel's CMP does not fuse with JS, so nothing is gained there.
+    static const uint8_t cmp_mov_js[] = {
+        0x39, 0xD8,  // cmp eax, ebx
+        0x89, 0xF2,  // mov edx, esi
+        0x78, 0x01,  // js +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmp_mov_js, "split compare/branch pair", 0);
+
+    // The MOV writes a register the compare reads.
+    static const uint8_t cmp_mov_writes_operand[] = {
+        0x39, 0xD8,  // cmp eax, ebx
+        0x89, 0xF0,  // mov eax, esi
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmp_mov_writes_operand, "split compare/branch pair", 0);
+
+    // ...at any width: AL is part of what CMP EAX reads.
+    static const uint8_t cmp_mov_writes_wider[] = {
+        0x39, 0xD8,  // cmp eax, ebx
+        0xB0, 0x07,  // mov al, 7
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmp_mov_writes_wider, "split compare/branch pair", 0);
+
+    // A register-with-memory compare fuses on both vendors.
+    static const uint8_t cmpmem_mov_jz[] = {
+        0x3B, 0x07,  // cmp eax, [rdi]
+        0x89, 0xF2,  // mov edx, esi
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmpmem_mov_jz, "split compare/branch pair", 1);
+
+    // A store might alias what the compare loads.
+    static const uint8_t cmpmem_store_jz[] = {
+        0x3B, 0x07,  // cmp eax, [rdi]
+        0x89, 0x16,  // mov [rsi], edx
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmpmem_store_jz, "split compare/branch pair", 0);
+
+    // ...and cannot when the compare reads no memory.
+    static const uint8_t cmp_store_jz[] = {
+        0x39, 0xD8,  // cmp eax, ebx
+        0x89, 0x16,  // mov [rsi], edx
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmp_store_jz, "split compare/branch pair", 1);
+
+    // The MOV writes the compare's address register.
+    static const uint8_t cmpmem_mov_writes_base[] = {
+        0x3B, 0x07,  // cmp eax, [rdi]
+        0x89, 0xF7,  // mov edi, esi
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmpmem_mov_writes_base, "split compare/branch pair", 0);
+
+    // CMP mem, imm fuses on no Intel core.
+    static const uint8_t cmpmemimm_mov_jz[] = {
+        0x83, 0x3F, 0x05, // cmp dword ptr [rdi], 5
+        0x89, 0xF2,  // mov edx, esi
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmpmemimm_mov_jz, "split compare/branch pair", 0);
+
+    // A RIP-relative operand does not fuse on Zen 5.
+    static const uint8_t cmprip_mov_jz[] = {
+        0x3B, 0x05, 0x00, 0x00, 0x00, 0x00, // cmp eax, [rip+0]
+        0x89, 0xF2,  // mov edx, esi
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmprip_mov_jz, "split compare/branch pair", 0);
+
+    // A SETcc reads the compare's flags and has to stay behind it.
+    static const uint8_t cmp_setz_jz[] = {
+        0x39, 0xD8,  // cmp eax, ebx
+        0x0F, 0x94, 0xC2, // setz dl
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmp_setz_jz, "split compare/branch pair", 0);
+
+    // A LEA writes no flag and moves like a MOV.
+    static const uint8_t cmp_lea_jz[] = {
+        0x39, 0xD8,  // cmp eax, ebx
+        0x8D, 0x56, 0x04, // lea edx, [rsi+4]
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmp_lea_jz, "split compare/branch pair", 1);
+
+    // A NOP there is padding someone asked for.
+    static const uint8_t cmp_nop_jz[] = {
+        0x39, 0xD8,  // cmp eax, ebx
+        0x90,        // nop
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmp_nop_jz, "split compare/branch pair", 0);
+
+    // Only a conditional jump fuses.
+    static const uint8_t cmp_mov_jmp[] = {
+        0x39, 0xD8,  // cmp eax, ebx
+        0x89, 0xF2,  // mov edx, esi
+        0xEB, 0x01,  // jmp +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmp_mov_jmp, "split compare/branch pair", 0);
+
+    // A POP moves RSP, which this compare addresses through.
+    static const uint8_t cmp_pop_jz_stack[] = {
+        0x3B, 0x44, 0x24, 0x08, // cmp eax, [rsp+8]
+        0x5A,        // pop rdx
+        0x74, 0x01,  // jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_FINDINGS(cmp_pop_jz_stack, "split compare/branch pair", 0);
+
+    // An edge onto the MOV arrives without the compare.
+    static const uint8_t edge_on_gap[] = {
+        0x74, 0x02,  // 0: jz 4
+        0x39, 0xD8,  // 2: cmp eax, ebx
+        0x89, 0xF2,  // 4: mov edx, esi
+        0x74, 0x01,  // 6: jz 9
+        0xC3,        // 8: ret
+        0xC3,        // 9: ret
+    };
+    ASSERT_FINDINGS(edge_on_gap, "split compare/branch pair", 0);
+
+    // An edge onto the Jcc is unaffected: the Jcc does not move.
+    static const uint8_t edge_on_jcc[] = {
+        0x74, 0x04,  // 0: jz 6
+        0x39, 0xD8,  // 2: cmp eax, ebx
+        0x89, 0xF2,  // 4: mov edx, esi
+        0x74, 0x01,  // 6: jz 9
+        0xC3,        // 8: ret
+        0xC3,        // 9: ret
+    };
+    ASSERT_FINDINGS(edge_on_jcc, "split compare/branch pair", 1);
+}
+
+
 // Multi-instruction peephole: a flag-setting ALU (add/sub/and/or/xor/inc/dec/
 // neg/...) that writes a register sets SF/ZF/PF from the result, so an
 // immediately following test reg, reg on that same register is redundant and
@@ -10993,6 +11181,7 @@ int main(int argc, char *argv[])
     check_redundant_reextension_test();
     check_upper32_identity_gate_test();
     check_redundant_flags_test();
+    check_split_compare_branch();
     check_zeroed_condition_test();
     check_movimm_condition_test();
     check_redundant_shift_test();

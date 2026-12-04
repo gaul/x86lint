@@ -2104,6 +2104,105 @@ static void check_flag_liveness_test(void)
         0xC3,                                // ret
     };
     ASSERT_FINDINGS_AMONG(testbit7_jne, "oversized TEST immediate", 0, 1);
+
+    // test eax, 0x300 ; jz -- a mask within bits 15:8 fits TEST AH, 3.
+    // PF differs between the widths, and both successors of the JZ
+    // overwrite it before anything reads it.
+    static const uint8_t testhigh_jz[] = {
+        0xA9, 0x00, 0x03, 0x00, 0x00,          // test eax, 0x300
+        0x74, 0x03,                            // jz +3
+        0x31, 0xC9,                            // xor ecx, ecx
+        0xC3,                                  // ret
+        0x31, 0xD2,                            // xor edx, edx
+        0xC3,                                  // ret
+    };
+    ASSERT_FINDINGS(testhigh_jz, "oversized TEST immediate", 1);
+
+    // The REX.W form of another legacy register: TEST BH, 0x40.
+    static const uint8_t testhigh_rbx_jz[] = {
+        0x48, 0xF7, 0xC3, 0x00, 0x40, 0x00, 0x00, // test rbx, 0x4000
+        0x74, 0x03,                            // jz +3
+        0x31, 0xC9,                            // xor ecx, ecx
+        0xC3,                                  // ret
+        0x31, 0xD2,                            // xor edx, edx
+        0xC3,                                  // ret
+    };
+    ASSERT_FINDINGS(testhigh_rbx_jz, "oversized TEST immediate", 1);
+
+    // ESI has no high-byte name.
+    static const uint8_t testhigh_esi_jz[] = {
+        0xF7, 0xC6, 0x00, 0x03, 0x00, 0x00,    // test esi, 0x300
+        0x74, 0x03,                            // jz +3
+        0x31, 0xC9,                            // xor ecx, ecx
+        0xC3,                                  // ret
+        0x31, 0xD2,                            // xor edx, edx
+        0xC3,                                  // ret
+    };
+    ASSERT_FINDINGS(testhigh_esi_jz, "oversized TEST immediate", 0);
+
+    // A mask reaching bit 16 is not confined to the byte.
+    static const uint8_t testhigh_wide_mask[] = {
+        0xA9, 0x00, 0x03, 0x01, 0x00,          // test eax, 0x10300
+        0x74, 0x03,                            // jz +3
+        0x31, 0xC9,                            // xor ecx, ecx
+        0xC3,                                  // ret
+        0x31, 0xD2,                            // xor edx, edx
+        0xC3,                                  // ret
+    };
+    ASSERT_FINDINGS(testhigh_wide_mask, "oversized TEST immediate", 0);
+
+    // A JP reads the PF the narrow form computes differently.
+    static const uint8_t testhigh_jp[] = {
+        0xA9, 0x00, 0x03, 0x00, 0x00,          // test eax, 0x300
+        0x7A, 0x03,                            // jp +3
+        0x31, 0xC9,                            // xor ecx, ecx
+        0xC3,                                  // ret
+        0x31, 0xD2,                            // xor edx, edx
+        0xC3,                                  // ret
+    };
+    ASSERT_FINDINGS(testhigh_jp, "oversized TEST immediate", 0);
+
+    // Bit 15 in a 32-bit mask: the wide SF is clear, the narrow one is
+    // not, and a JS reads it.
+    static const uint8_t testhigh_bit15_js[] = {
+        0xA9, 0x00, 0x80, 0x00, 0x00,          // test eax, 0x8000
+        0x78, 0x03,                            // js +3
+        0x31, 0xC9,                            // xor ecx, ecx
+        0xC3,                                  // ret
+        0x31, 0xD2,                            // xor edx, edx
+        0xC3,                                  // ret
+    };
+    ASSERT_FINDINGS(testhigh_bit15_js, "oversized TEST immediate", 0);
+
+    // ...and a JZ does not.
+    static const uint8_t testhigh_bit15_jz[] = {
+        0xA9, 0x00, 0x80, 0x00, 0x00,          // test eax, 0x8000
+        0x74, 0x03,                            // jz +3
+        0x31, 0xC9,                            // xor ecx, ecx
+        0xC3,                                  // ret
+        0x31, 0xD2,                            // xor edx, edx
+        0xC3,                                  // ret
+    };
+    ASSERT_FINDINGS(testhigh_bit15_jz, "oversized TEST immediate", 1);
+
+    // PF read on the taken path only.
+    static const uint8_t testhigh_setp_on_target[] = {
+        0xA9, 0x00, 0x03, 0x00, 0x00,          // test eax, 0x300
+        0x74, 0x03,                            // jz +3
+        0x31, 0xC9,                            // xor ecx, ecx
+        0xC3,                                  // ret
+        0x0F, 0x9A, 0xC2,                      // setp dl
+        0xC3,                                  // ret
+    };
+    ASSERT_FINDINGS(testhigh_setp_on_target, "oversized TEST immediate", 0);
+
+    // The fall-through runs off the buffer: unknown, so live.
+    static const uint8_t testhigh_live_off_end[] = {
+        0xA9, 0x00, 0x03, 0x00, 0x00,          // test eax, 0x300
+        0x74, 0x01,                            // jz +1
+        0x90,                                  // nop
+    };
+    ASSERT_FINDINGS(testhigh_live_off_end, "oversized TEST immediate", 0);
 }
 
 // Instruction-flavor corners for flag liveness: pin the analyzer's handling

@@ -1270,6 +1270,14 @@ static void plant_flags(struct gen *g)
         static const char *const OPS[] = {"and", "xor", "test", "add", "sub",
                                           "or", "cmp"};
         static const char *const IMM[] = {"-1", "0", "1", "128", "-128"};
+        if (w >= 16 && chance(&g->rng, 25)) {
+            // A mask within bits 15:8, for the high-byte TEST; bit 15 and
+            // every consumer below included, so the gate is what is tested.
+            static const char *const HIGH[] = {"0x100", "0x300", "0x7f00",
+                                               "0x8000", "0xff00", "0x4200"};
+            ADD("test %s, %s", gpr(r, w), HIGH[rnd(&g->rng, 6)]);
+            break;
+        }
         ADD("%s %s, %s", OPS[rnd(&g->rng, 7)], gpr(r, w),
             IMM[rnd(&g->rng, 5)]);
         break;
@@ -3204,7 +3212,22 @@ static bool rw_test_imm8(const struct view *v, int i, struct prog *out,
 {
     int r, bits;
     uint64_t imm;
-    if (!reg_imm(v, i, "test", &r, &bits, &imm) || (imm & ~0x7full) != 0) {
+    if (!reg_imm(v, i, "test", &r, &bits, &imm)) {
+        FAIL("not TEST reg, imm");
+    }
+    if (imm != 0 && (imm & ~0xff00ull) == 0) {
+        // The high-byte arm: AH, BH, CH or DH, spelled from the low name.
+        char high[8];
+        snprintf(high, sizeof(high), "%s", gpr(r, 8));
+        if (strlen(high) != 2 || high[1] != 'l' ||
+            strchr("abcd", high[0]) == NULL) {
+            FAIL("`%s` has no high-byte register", gpr(r, 8));
+        }
+        high[1] = 'h';
+        item_set(&out->it[i], "test %s, %" PRIu64, high, imm >> 8);
+        return true;
+    }
+    if ((imm & ~0x7full) != 0) {
         FAIL("not TEST reg, imm with a low-byte mask");
     }
     item_set(&out->it[i], "test %s, %" PRIu64, gpr(r, 8), imm);

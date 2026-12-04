@@ -69,7 +69,7 @@ with the corpus populations that argue for or against each, live in
 | [oversized immediates](analyses.md#oversized-immediates) | the sign-extended imm8 form |
 | [oversized LEA width](analyses.md#oversized-lea-width) | drop the REX.W, while bits 63:32 are dead |
 | [oversized MOV encoding](analyses.md#oversized-mov-encoding) | the `B8+r` immediate-to-register form |
-| [oversized TEST immediate](analyses.md#oversized-test-immediate) | `TEST AL, imm8` |
+| [oversized TEST immediate](analyses.md#oversized-test-immediate) | `TEST AL, imm8`, or `TEST AH, imm8` for a mask within bits 15:8 |
 | [oversized VEX encoding](analyses.md#oversized-vex-encoding) | the two-byte VEX prefix |
 | [oversized XCHG encoding](analyses.md#oversized-xchg-encoding) | the one-byte `90+r` accumulator form |
 | [redundant ADD/SUB zero](analyses.md#redundant-addsub-zero) | `TEST`, or remove |

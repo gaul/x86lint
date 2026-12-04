@@ -188,8 +188,9 @@ bool check_oversized_immediate(const xed_decoded_inst_t *xedd)
 // from a live bit; rather than gate on FLAG_SF -- which the following
 // branch would almost always suppress -- such masks are left unflagged.
 // Masks confined to bits 8-15 (the test ah, imm rewrite) additionally
-// change PF and only encode for the legacy A/B/C/D registers; also
-// skipped.
+// change PF and only encode for the legacy A/B/C/D registers; those are
+// reported from the dispatcher under a flag gate, see
+// test_high_byte_concerns.
 //
 // Memory operands are skipped: narrowing changes the access width, which
 // is observable on MMIO (cf. check_add_sub_zero). The 64-bit form's imm32
@@ -7864,10 +7865,9 @@ static bool flags_gap_transparent(const xed_decoded_inst_t *gap,
     return true;
 }
 
-// True when CF and OF are dead past a TEST ending at `after`, for the window
-// checks whose producer sets SF/ZF/PF exactly as the TEST would and differs
-// from it only on those two flags. A directly following Jcc that reads neither
-// (JZ/JNZ, JS/JNS, JP/JNP) passes them through untouched, so the walk splits
+// True when every flag in `concerns` is dead past an instruction ending at
+// `after`, looking through one directly following Jcc that reads none of
+// them. Such a Jcc passes the flags through untouched, so the walk splits
 // there and requires both successors dead: the fall-through, and the direct
 // target, which may lie behind (a loop's back edge onto its own producer is
 // the common case, and the producer's write ends the walk there). A target
@@ -7875,23 +7875,55 @@ static bool flags_gap_transparent(const xed_decoded_inst_t *gap,
 // straight-line walk, which is conservative at every branch -- and so, before
 // the split existed, at the Jcc that is these checks' commonest consumer.
 // No guard is needed against an edge onto the Jcc itself: the Jcc is not
-// rewritten, and a path that jumps straight to it never ran the TEST, so its
-// flags arrive unchanged either way. `call_kills` is flags_live_after_ext's.
-static bool cfof_dead_past_test(const uint8_t *inst, size_t len, size_t after,
-                                bool call_kills)
+// rewritten, and a path that jumps straight to it never ran the instruction
+// in question, so its flags arrive unchanged either way. `call_kills` is
+// flags_live_after_ext's.
+static bool flags_dead_past_jcc(const uint8_t *inst, size_t len, size_t after,
+                                uint32_t concerns, bool call_kills)
 {
-    const uint32_t concerns = FLAG_CF | FLAG_OF;
     if (after < len) {
         xed_decoded_inst_t jcc;
         decode_init(&jcc);
         if (xed_decode(&jcc, inst + after, len - after) == XED_ERROR_NONE) {
+            uint32_t reads;
             switch (xed_decoded_inst_get_iclass(&jcc)) {
             case XED_ICLASS_JZ:
             case XED_ICLASS_JNZ:
+                reads = FLAG_ZF;
+                break;
             case XED_ICLASS_JS:
             case XED_ICLASS_JNS:
+                reads = FLAG_SF;
+                break;
             case XED_ICLASS_JP:
-            case XED_ICLASS_JNP: {
+            case XED_ICLASS_JNP:
+                reads = FLAG_PF;
+                break;
+            case XED_ICLASS_JB:
+            case XED_ICLASS_JNB:
+                reads = FLAG_CF;
+                break;
+            case XED_ICLASS_JO:
+            case XED_ICLASS_JNO:
+                reads = FLAG_OF;
+                break;
+            case XED_ICLASS_JBE:
+            case XED_ICLASS_JNBE:
+                reads = FLAG_CF | FLAG_ZF;
+                break;
+            case XED_ICLASS_JL:
+            case XED_ICLASS_JNL:
+                reads = FLAG_SF | FLAG_OF;
+                break;
+            case XED_ICLASS_JLE:
+            case XED_ICLASS_JNLE:
+                reads = FLAG_ZF | FLAG_SF | FLAG_OF;
+                break;
+            default:
+                reads = concerns;   // not a Jcc: no split
+                break;
+            }
+            if ((reads & concerns) == 0) {
                 size_t fall = after + xed_decoded_inst_get_length(&jcc);
                 if (flags_live_after_ext(inst, len, fall, concerns,
                                          call_kills)) {
@@ -7903,12 +7935,67 @@ static bool cfof_dead_past_test(const uint8_t *inst, size_t len, size_t after,
                     !flags_live_after_ext(inst, len, (size_t) target,
                                           concerns, call_kills);
             }
-            default:
-                break;
-            }
         }
     }
     return !flags_live_after_ext(inst, len, after, concerns, call_kills);
+}
+
+// The window checks whose producer sets SF/ZF/PF exactly as the TEST would
+// and differs from it only on CF and OF: those two dead past the TEST, through
+// a JZ/JNZ, JS/JNS or JP/JNP. See flags_dead_past_jcc.
+static bool cfof_dead_past_test(const uint8_t *inst, size_t len, size_t after,
+                                bool call_kills)
+{
+    return flags_dead_past_jcc(inst, len, after, FLAG_CF | FLAG_OF,
+                               call_kills);
+}
+
+// TEST of a legacy register against a mask confined to bits 15:8, which the
+// high-byte register tests in an imm8:
+//   test eax, 0x300    a9 00030000        (5 bytes)  ->  test ah, 3   f6 c4 03
+//   test ebx, 0x300    f7 c3 00030000     (6 bytes)  ->  test bh, 3   f6 c7 03
+//   test rcx, 0x4000   48 f7 c1 00400000  (7 bytes)  ->  test ch, 0x40
+//   test dx, 0x100     66 f7 c2 0001      (5 bytes)  ->  test dh, 1
+// GCC emits the narrow form itself; clang and Go do not. It only reads the
+// register, so the partial-register cost of *writing* AH does not arise.
+//
+// ZF is the same, since the mask confines the result to that byte, and CF and
+// OF are cleared at any width. PF is not: it is the parity of the result's
+// low byte, which the wide form leaves zero and the narrow form does not. SF
+// differs when the mask has bit 15 and the operand is wider than 16 bits:
+// the wide result's top bit is clear, the narrow one's is bit 15. Returns
+// the flags that must be dead for the rewrite, or 0 when it does not apply.
+//
+// Only RAX, RBX, RCX and RDX have a high-byte name, and a memory operand is
+// refused for the reason check_oversized_test_immediate gives.
+static uint32_t test_high_byte_concerns(const xed_decoded_inst_t *xedd)
+{
+    if (xed_decoded_inst_get_iclass(xedd) != XED_ICLASS_TEST ||
+        !xed_operand_values_has_immediate(
+            xed_decoded_inst_operands_const(xedd)) ||
+        xed_decoded_inst_number_of_memory_operands(xedd) > 0 ||
+        xed_decoded_inst_get_immediate_width_bits(xedd) < 16) {
+        return 0;
+    }
+    switch (xed_get_largest_enclosing_register(
+                xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0))) {
+    case XED_REG_RAX:
+    case XED_REG_RBX:
+    case XED_REG_RCX:
+    case XED_REG_RDX:
+        break;
+    default:
+        return 0;
+    }
+    unsigned width = xed_decoded_inst_get_operand_width(xedd);
+    uint64_t opmask = (width >= 64) ? UINT64_MAX
+                                    : (((uint64_t) 1 << width) - 1);
+    uint64_t eff = (uint64_t) (int64_t)
+        xed_decoded_inst_get_signed_immediate(xedd) & opmask;
+    if (eff == 0 || (eff & ~(uint64_t) 0xff00) != 0) {
+        return 0;
+    }
+    return FLAG_PF | ((width > 16 && (eff & 0x8000) != 0) ? FLAG_SF : 0);
 }
 
 // A CMP or TEST and its Jcc with one instruction between them, where putting
@@ -14967,6 +15054,19 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             emit_finding(&sink, "redundant TEST after shift",
                 redundant_test_offset, &redundant_test,
                 inst + redundant_test_offset);
+            ++errors;
+        }
+
+        // The high-byte arm of "oversized TEST immediate": not a table row,
+        // because its gate has to see through the Jcc that reads the TEST,
+        // where the table's straight-line walk stops. A compare nothing
+        // reads is the dead-compare row's.
+        uint32_t high_byte = test_high_byte_concerns(&xedd);
+        if (high_byte != 0 &&
+            flags_dead_past_jcc(inst, len, next, high_byte, false) &&
+            !dead_compare_reported(inst, len, &xedd, offset)) {
+            emit_finding(&sink, "oversized TEST immediate", offset, &xedd,
+                inst + offset);
             ++errors;
         }
 

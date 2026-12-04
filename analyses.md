@@ -1041,6 +1041,20 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
 * `A9 01000000` instead of `A8 01` (TEST EAX, 1 -> TEST AL, 1; TEST has no
   sign-extended imm8 form, and a mask within the low seven bits sets
   identical flags at byte width)
+* `A9 00030000` instead of `F6 C4 03` (TEST EAX, 0x300 -> TEST AH, 3) -- a
+  mask within bits 15:8 fits the high-byte register, for RAX, RBX, RCX and
+  RDX, the only four with one. Two to four bytes. ZF is the same; PF is not
+  (the wide result's low byte is zero), and SF is not when the mask has bit
+  15 and the operand is wider than 16 bits, so the finding is gated on those
+  being dead, looking through the JZ/JNZ that almost always follows. It is
+  a read, so the partial-register cost of writing AH does not arise: Zen 5
+  runs both forms in the same cycles and macro-ops. GCC emits the narrow
+  form itself (199 in libc); clang and Go do not. libxul 668, go 19, libc 10,
+  ld.so 2. See
+  [issue #20](https://github.com/gaul/x86lint/issues/20), whose write half
+  -- `AND`/`OR`/`XOR` on AH -- is not reported: it needs the flags dead, the
+  upper half proven zero for the 32-bit forms, and a per-core answer on the
+  merge cost
 
 ## oversized VEX encoding
 

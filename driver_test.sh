@@ -1385,6 +1385,25 @@ sed -e 's/^    \.long extdata.*$/    .long 0/' \
     -e 's/^    \.long extfunc - \. - 4.*$/    .long 0/' \
     "$dir/reloc.s" >"$dir/noreloc.s"
 
+# A JIT's switch dispatch, with its table of absolute code pointers in the
+# code stream as V8 writes it. The entries are what a heap address looks like;
+# their middle bytes decode as `test ebp, ecx` and a JNP.
+cat >"$dir/jumptab.s" <<'EOF'
+    .text
+    .globl dispatch
+    .type dispatch, @function
+dispatch:
+    cmpl $2, %ecx
+    jae 1f
+    leaq 2f(%rip), %r10
+    jmp *(%r10,%rcx,8)
+2:  .quad 0x5e7bcd85d610
+    .quad 0x5e7bcd85d620
+1:  ret
+    .size dispatch, . - dispatch
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # Fixtures for the JCC-erratum audit (-j), which is a verdict about where
 # jumps landed rather than about what they encode, so each one is built by
 # placing the same two-byte Jcc at chosen offsets from a 32-byte boundary.
@@ -1485,6 +1504,8 @@ if ! cc -nostdlib -pie -Wl,--build-id=none \
         -o "$dir/cleandyn" "$dir/clean.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
         -o "$dir/cetso.so" "$dir/cetso.s" ||
+   ! cc -shared -nostdlib -Wl,--build-id=none \
+        -o "$dir/jumptab.so" "$dir/jumptab.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
         -o "$dir/cetcrt.so" "$dir/cetcrt.s" ||
    ! cc -shared -nostdlib -Wl,--build-id=none \
@@ -2084,6 +2105,14 @@ expect '^3 optimization opportunities in 3 instructions$'
 # other instructions are clean still gets scanned.
 run 0 "$dir/clean.o"
 reject 'instructions were excluded' "an exclusion on a relocation-free object"
+
+# A jump table in the code stream is data: its entries are masked out, found
+# from the dispatch that reads them, and the count says so.
+run 0 "$dir/jumptab.so"
+expect '^1 inline jump table was excluded \(16 of the undecodable bytes above\)$'
+expect '^0 optimization opportunities in 5 instructions$'
+run 0 "$dir/clean.o"
+reject 'jump table' "a jump table exclusion with no table"
 
 # The build-property audit (-p). Two of three functions read the stack guard
 # and the image names the handler, so this is a partial-coverage build; the

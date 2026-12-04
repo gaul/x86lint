@@ -243,6 +243,27 @@ has no relocations into `.text` (only `.rela.dyn` and `.rela.plt`, neither of
 which names a target section), so this costs nothing there and the summary
 line appears only when something was actually excluded.
 
+A jump table a JIT wrote into its code is excluded the same way. V8
+dispatches a dense switch through a table in the code object itself: absolute
+8-byte targets after `lea r10, [rip+table] ; jmp [r10+idx*8]` in optimized
+JavaScript and WebAssembly (Maglev puts the table directly behind the jump,
+with code on both sides), and 4-byte `target - table` entries read by
+`movsxd` in builtins, which must stay position independent. The entries
+decode cleanly and what they decode as depends on the heap address alone. On
+a JetStream 3 profile of V8, 89,347 code objects as `perf inject --jit` wrote
+them, 2,495 tables held 198,548 bytes; masking them removed 8 of the 16
+"split compare/branch pair" findings -- one, for instance, the middle bytes
+of a pointer read as a TEST and a JNP. `tools/jitdump2elf.py` already drops such
+words when it builds an image, since it knows each blob's address; perf's
+objects carry the code at a made-up address, so the table is found from the
+dispatch that reads it: the LEA names its start, the instruction after the
+LEA its entry width, the `cmp idx, N ; jae` before it its length, and the
+entries have to stay plausible -- pointers within one code object of each
+other, or offsets to a target in the section. Not everything a JIT appends
+is found this way: 7 of the 8 findings left are in WebAssembly objects, and
+the three inspected lie in the metadata V8 reports behind the function's
+code, which no instruction names.
+
 The dynamic linker's import glue is skipped whatever the symbols say: the
 ELF `.plt`, `.iplt` and `.plt.*` sections are emitted from a fixed template
 by `ld`, so their shape is the dynamic-linking ABI's business and no source

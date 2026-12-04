@@ -320,6 +320,45 @@ size_t x86lint_mask_relocated(uint8_t *inst, size_t len,
                               const uint8_t *field_starts,
                               size_t *bytes_masked);
 
+// Masks the jump tables a JIT wrote into its code stream, so that a scan
+// does not read their entries as instructions.
+//
+// V8 dispatches a dense switch through a table that sits in the code object
+// itself. Optimized JavaScript and WebAssembly use absolute 8-byte targets:
+//
+//     cmp idx, N ; jae default
+//     lea r10, [rip + table] ; jmp qword ptr [r10 + idx*8]
+//
+// with the table after the function's code (TurboFan) or directly behind the
+// JMP, in the middle of it (Maglev). Builtins and bytecode handlers, which
+// must stay position independent, use 4-byte `target - table` entries read
+// by `movsxd idx, dword ptr [r10 + idx*4]`. Decoded as code, a table yields
+// findings that depend on nothing but the heap address: on a JetStream 3 run
+// half of the "split compare/branch pair" findings in JIT output were table
+// entries, such as the middle bytes of a code pointer read as `test ebp, ecx`
+// with a JNP after it.
+// tools/jitdump2elf.py removes such words when it builds an image, because
+// it knows where the engine put each blob; the objects `perf inject --jit`
+// writes carry the code at a made-up address and x86lint reads them
+// directly, so the table has to be found from the dispatch that reads it.
+//
+// The LEA names where the table starts, and the instruction after it -- the
+// only kind taken -- how wide an entry is. The table then runs for the count
+// the bound check before the LEA states, and no further than its entries
+// stay plausible: 8-byte entries all within `len` of one another, since they
+// point into one code object no larger than this buffer, and 4-byte entries
+// each naming a target inside the buffer. Without a bound check the 8-byte
+// form still ends where the pointers do; the 4-byte form is not taken, since
+// a small integer is no evidence on its own. A table outside the buffer (a
+// compiler's, in .rodata) is not touched, nor is one the LEA places on the
+// dispatch itself, which is how an unlinked object's zero displacement reads.
+//
+// The bytes become 0x06 as in x86lint_mask_relocated, and for the same
+// reasons. Returns the number of tables masked and, through `bytes_masked`
+// (when non-NULL), how many bytes they held.
+size_t x86lint_mask_jump_tables(uint8_t *inst, size_t len,
+                                size_t *bytes_masked);
+
 // A by-type tally of findings accumulated across one or more
 // check_instructions runs, so a driver can print a by-prevalence summary.
 // Opaque; created and destroyed by the caller. A NULL summary is accepted

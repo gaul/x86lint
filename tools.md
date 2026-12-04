@@ -189,6 +189,9 @@ check table applies to JIT output:
   static counts and with the hottest sites. On AMD, `perf record -e
   ibs_op/swfilt=1,cnt_ctl=1/u -k mono` samples precise instructions by
   dispatched op, unprivileged; the tool's docstring has the whole recipe.
+  perf's objects keep a code object's inline jump tables, which x86lint
+  masks from the dispatch that reads them
+  ([design.md](design.md#what-the-driver-scans)).
   Static counts rank checks poorly. On JetStream 3 in V8, oversized ADD/SUB
   one is the most common finding in the builtins (662) while oversized
   branch displacement names the most of their executed instructions; in

@@ -243,8 +243,9 @@ with `=` (`--function=main`).
 
 By default the scan covers the binary's sized function symbols, from
 `.symtab` or from the MiniDebugInfo Fedora leaves in `.gnu_debugdata`; a
-binary with neither is scanned whole. Instructions a relocation will rewrite
-and the linker's `.plt` sections are always left out. `-A` scans every byte.
+binary with neither is scanned whole. Instructions a relocation will rewrite,
+jump tables a JIT wrote into its code, and the linker's `.plt` sections are
+always left out. `-A` scans every byte.
 [What the driver scans](design.md#what-the-driver-scans) gives the reasons.
 
 By default x86lint prints only a summary -- the opportunities grouped by type

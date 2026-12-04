@@ -3839,6 +3839,8 @@ static int lint_file(const char *path)
     size_t thunk_ind_relocs = 0;
     uint64_t relocated_insts = 0;   // instructions a relocation will rewrite
     uint64_t relocated_bytes = 0;   // and the bytes they hold
+    uint64_t jump_tables = 0;       // inline jump tables masked out
+    uint64_t jump_table_bytes = 0;  // and the bytes they hold
     struct evidence_build evidence = {NULL, 0, 0};
     size_t evidence_funcs = 0;
     size_t evidence_fdes = 0;
@@ -4731,6 +4733,18 @@ static int lint_file(const char *path)
             goto out;
         }
 
+        // Take out the jump tables a JIT wrote into the code stream, before
+        // any pass reads the section: their entries are pointers, and which
+        // instructions those decode as depends on the heap address alone.
+        // An unlinked object's tables are found by relocation instead (the
+        // RIP-relative LEA that would name one is still a placeholder).
+        if (ehdr.e_type != ET_REL) {
+            size_t tbytes = 0;
+            jump_tables += x86lint_mask_jump_tables(buf, shdr.sh_size,
+                &tbytes);
+            jump_table_bytes += tbytes;
+        }
+
         // The JCC audit runs before the census and before the symbol masking
         // below, because it needs every executable byte exactly as it will be
         // executed: masking rewrites the buffer, and a jump in the padding
@@ -5393,6 +5407,12 @@ static int lint_file(const char *path)
                 "they encode\n", (unsigned long) relocated_insts,
                 relocated_insts == 1 ? " was" : "s were",
                 (unsigned long) relocated_bytes);
+        }
+        if (jump_tables != 0) {
+            printf("%lu inline jump table%s excluded (%lu of the undecodable "
+                "bytes above)\n", (unsigned long) jump_tables,
+                jump_tables == 1 ? " was" : "s were",
+                (unsigned long) jump_table_bytes);
         }
         if (!census) {
             printf("%d optimization opportunities in %zu instructions\n",

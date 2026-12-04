@@ -3231,6 +3231,164 @@ size_t x86lint_mask_relocated(uint8_t *inst, size_t len,
     return masked;
 }
 
+// The entry count a dispatch sequence states for its own table: the bound
+// check `cmp idx, N ; jae default` (or `ja`, which admits N itself) that both
+// instructions before the table load form. 0 when they are anything else.
+static uint64_t jump_table_bound(const xed_decoded_inst_t *cmp,
+                                 const xed_decoded_inst_t *jcc)
+{
+    if (xed_decoded_inst_get_iclass(cmp) != XED_ICLASS_CMP ||
+        xed_decoded_inst_get_immediate_width(cmp) == 0 ||
+        xed_decoded_inst_number_of_memory_operands(cmp) != 0) {
+        return 0;
+    }
+    int64_t n = xed_decoded_inst_get_signed_immediate(cmp);
+    if (n <= 0) {
+        return 0;
+    }
+    switch (xed_decoded_inst_get_iclass(jcc)) {
+    case XED_ICLASS_JNB:
+        return (uint64_t) n;
+    case XED_ICLASS_JNBE:
+        return (uint64_t) n + 1;
+    default:
+        return 0;
+    }
+}
+
+size_t x86lint_mask_jump_tables(uint8_t *inst, size_t len,
+                                size_t *bytes_masked)
+{
+    if (bytes_masked != NULL) {
+        *bytes_masked = 0;
+    }
+    if (inst == NULL) {
+        return 0;
+    }
+    // Linear from inst[0] through decode_init, like check_instructions and
+    // x86lint_mask_relocated, so all three agree on the boundaries. A table
+    // is masked as soon as its dispatch is seen and usually lies ahead of
+    // it, so this sweep steps through the mask instead of desynchronizing in
+    // the table -- which matters when the table sits in the middle of the
+    // code, with the next dispatch behind it.
+    size_t tables = 0;
+    xed_decoded_inst_t prev[2];     // the two instructions before this one
+    unsigned nprev = 0;
+    xed_reg_enum_t lea_reg = XED_REG_INVALID;   // of a LEA just before
+    size_t lea_start = 0;
+    uint64_t lea_table = 0;
+    uint64_t lea_bound = 0;
+    for (size_t i = 0; i < len; ) {
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, inst + i, len - i) != XED_ERROR_NONE) {
+            ++i;
+            nprev = 0;
+            lea_reg = XED_REG_INVALID;
+            continue;
+        }
+        unsigned ilen = xed_decoded_inst_get_length(&xedd);
+        xed_iclass_enum_t iclass = xed_decoded_inst_get_iclass(&xedd);
+
+        // The entry width the instruction after the LEA reads the table at:
+        // 8 for `jmp [table + idx*8]`, 4 for `movsxd r, [table + idx*4]`.
+        unsigned width = 0;
+        if (lea_reg != XED_REG_INVALID &&
+            xed_decoded_inst_number_of_memory_operands(&xedd) == 1 &&
+            xed_decoded_inst_get_base_reg(&xedd, 0) == lea_reg &&
+            xed_decoded_inst_get_index_reg(&xedd, 0) != XED_REG_INVALID &&
+            xed_decoded_inst_get_index_reg(&xedd, 0) != lea_reg &&
+            xed_decoded_inst_get_memory_displacement(&xedd, 0) == 0) {
+            unsigned scale = xed_decoded_inst_get_scale(&xedd, 0);
+            if (iclass == XED_ICLASS_JMP && scale == 8) {
+                width = 8;
+            } else if (iclass == XED_ICLASS_MOVSXD && scale == 4 &&
+                       lea_bound != 0) {
+                // The relative form's entries bound nothing by themselves
+                // (see below), so it is taken only with a stated count.
+                width = 4;
+            }
+        }
+        // The table has to lie in this buffer and clear of the pair that
+        // names it: an unlinked object's LEA has a zero displacement, which
+        // names the dispatch itself.
+        uint64_t table = lea_table;
+        if (width != 0 && table < len && len - table >= width &&
+            (table >= i + ilen || table + width <= lea_start)) {
+            uint64_t end = table;
+            uint64_t lo = UINT64_MAX;
+            uint64_t hi = 0;
+            for (uint64_t n = 0; len - end >= width &&
+                    (lea_bound == 0 || n < lea_bound); ++n) {
+                if (end < i + ilen && end + width > lea_start) {
+                    break;      // ran into its own dispatch
+                }
+                if (width == 8) {
+                    // Absolute targets, all inside one code object no larger
+                    // than this buffer -- wherever the JIT placed it, which
+                    // the bytes do not say. Eight bytes of code are not a
+                    // pointer that close to the entries before them.
+                    uint64_t w;
+                    memcpy(&w, inst + end, sizeof(w));
+                    uint64_t nlo = w < lo ? w : lo;
+                    uint64_t nhi = w > hi ? w : hi;
+                    if (nhi - nlo >= len) {
+                        break;
+                    }
+                    lo = nlo;
+                    hi = nhi;
+                } else {
+                    // target - table, for a target in this buffer.
+                    int32_t w;
+                    memcpy(&w, inst + end, sizeof(w));
+                    int64_t target = (int64_t) table + w;
+                    if (target < 0 || (uint64_t) target >= len) {
+                        break;
+                    }
+                }
+                end += width;
+            }
+            if (end != table) {
+                memset(inst + table, 0x06, end - table);
+                ++tables;
+                if (bytes_masked != NULL) {
+                    *bytes_masked += end - table;
+                }
+            }
+        }
+
+        // lea r64, [rip + table]: the first half of a dispatch if the next
+        // instruction indexes through r64.
+        lea_reg = XED_REG_INVALID;
+        if (iclass == XED_ICLASS_LEA &&
+            xed_reg_class(xed_decoded_inst_get_base_reg(&xedd, 0)) ==
+                XED_REG_CLASS_IP &&
+            xed_decoded_inst_get_index_reg(&xedd, 0) == XED_REG_INVALID) {
+            xed_reg_enum_t dest =
+                xed_decoded_inst_get_reg(&xedd, XED_OPERAND_REG0);
+            int64_t target = (int64_t) (i + ilen) +
+                xed_decoded_inst_get_memory_displacement(&xedd, 0);
+            if (xed_reg_class(dest) == XED_REG_CLASS_GPR &&
+                xed_get_register_width_bits64(dest) == 64 && target >= 0) {
+                lea_reg = dest;
+                lea_start = i;
+                lea_table = (uint64_t) target;
+                lea_bound = nprev == 2
+                    ? jump_table_bound(&prev[0], &prev[1]) : 0;
+            }
+        }
+
+        if (nprev == 2) {
+            prev[0] = prev[1];
+            prev[1] = xedd;
+        } else {
+            prev[nprev++] = xedd;
+        }
+        i += ilen;
+    }
+    return tables;
+}
+
 // Distinct finding names one summary can tally; a name past the cap still
 // counts toward the total but is missing from the by-type table. The README
 // lists over 90 rows, so 64 could be reached by a binary large enough.

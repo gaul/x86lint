@@ -10396,6 +10396,151 @@ static void mask_relocated_test(void)
     assert(memcmp(buf, code, sizeof(code)) == 0);
 }
 
+static void mask_jump_tables_test(void)
+{
+    // TurboFan's dispatch, with the table after the code:
+    //   cmp ecx, 3 ; jae +0x10
+    //   lea r10, [rip+0x14] ; jmp qword ptr [r10+rcx*8]
+    //   xchg eax, ecx (x2) ; nop dword ptr [rax+rax] (x2, padding)
+    //   .quad x3, pointers 0x10 apart somewhere on a heap
+    //   xchg eax, ecx
+    static const uint8_t code[] = {
+        0x83, 0xf9, 0x03,
+        0x73, 0x10,
+        0x4c, 0x8d, 0x15, 0x14, 0x00, 0x00, 0x00,
+        0x41, 0xff, 0x24, 0xca,
+        0x87, 0xc8,
+        0x87, 0xc8,
+        0x0f, 0x1f, 0x44, 0x00, 0x00,
+        0x0f, 0x1f, 0x44, 0x00, 0x00, 0x90, 0x90,
+        0x10, 0xd6, 0xcd, 0x85, 0x7b, 0x5e, 0x00, 0x00,
+        0x20, 0xd6, 0xcd, 0x85, 0x7b, 0x5e, 0x00, 0x00,
+        0x30, 0xd6, 0xcd, 0x85, 0x7b, 0x5e, 0x00, 0x00,
+        0x87, 0xc8,
+    };
+    // The pointers' middle bytes read as `test ebp, ecx ; jnp`, which is the
+    // phantom this exists to remove.
+    uint8_t buf[sizeof(code)];
+    memcpy(buf, code, sizeof(code));
+    size_t bytes = 0;
+    assert(x86lint_mask_jump_tables(buf, sizeof(buf), &bytes) == 1);
+    assert(bytes == 24);
+    assert(memcmp(buf, code, 32) == 0);
+    for (size_t i = 32; i < 56; ++i) {
+        assert(buf[i] == 0x06);
+    }
+    assert(buf[56] == 0x87 && buf[57] == 0xc8);
+
+    // The stated count ends the table even where the next word would pass
+    // for an entry: with `cmp ecx, 2` the third pointer is left alone.
+    memcpy(buf, code, sizeof(code));
+    buf[2] = 0x02;
+    assert(x86lint_mask_jump_tables(buf, sizeof(buf), &bytes) == 1);
+    assert(bytes == 16);
+    assert(buf[47] == 0x06 && buf[48] == 0x30);
+
+    // With no bound check ahead of it the table runs while its words stay
+    // within one code object of each other, and stops at the code behind it.
+    memcpy(buf, code, sizeof(code));
+    buf[0] = 0x87;      // xchg eax, ecx ; nop
+    buf[1] = 0xc8;
+    buf[2] = 0x90;
+    assert(x86lint_mask_jump_tables(buf, sizeof(buf), &bytes) == 1);
+    assert(bytes == 24);
+    assert(buf[56] == 0x87);
+    // A word that points somewhere else ends it.
+    memcpy(buf, code, sizeof(code));
+    buf[0] = 0x87;
+    buf[1] = 0xc8;
+    buf[2] = 0x90;
+    buf[45] = 0x5f;
+    assert(x86lint_mask_jump_tables(buf, sizeof(buf), &bytes) == 1);
+    assert(bytes == 8);
+    assert(buf[39] == 0x06 && buf[40] == 0x20);
+
+    // Not a dispatch: the JMP goes through another register, or the LEA is
+    // not the instruction before it.
+    memcpy(buf, code, sizeof(code));
+    buf[15] = 0xcb;     // jmp qword ptr [r11+rcx*8]
+    assert(x86lint_mask_jump_tables(buf, sizeof(buf), &bytes) == 0);
+    assert(bytes == 0);
+    assert(memcmp(buf, code, 15) == 0 && memcmp(buf + 16, code + 16,
+        sizeof(code) - 16) == 0);
+
+    // A table the LEA places outside the buffer (a compiler's, in .rodata)
+    // or on the dispatch itself (an unlinked object's zero displacement).
+    memcpy(buf, code, sizeof(code));
+    buf[9] = 0x10;      // lea r10, [rip+0x1014]
+    assert(x86lint_mask_jump_tables(buf, sizeof(buf), &bytes) == 0);
+    memcpy(buf, code, sizeof(code));
+    buf[8] = 0x00;      // lea r10, [rip+0]
+    assert(x86lint_mask_jump_tables(buf, sizeof(buf), &bytes) == 0);
+    assert(memcmp(buf + 12, code + 12, sizeof(code) - 12) == 0);
+
+    // Maglev puts the table directly behind the JMP, and the code goes on
+    // after it:
+    //   cmp rax, 2 ; jae +0x1b
+    //   lea rcx, [rip+7] ; jmp qword ptr [rcx+rax*8] ; nop dword ptr [rax]
+    //   .quad x2 ; xchg eax, ecx
+    static const uint8_t maglev[] = {
+        0x48, 0x83, 0xf8, 0x02,
+        0x73, 0x1e,
+        0x48, 0x8d, 0x0d, 0x07, 0x00, 0x00, 0x00,
+        0xff, 0x24, 0xc1,
+        0x0f, 0x1f, 0x40, 0x00,
+        0x4f, 0x1f, 0xa9, 0x7b, 0x5e, 0x55, 0x00, 0x00,
+        0x60, 0x1f, 0xa9, 0x7b, 0x5e, 0x55, 0x00, 0x00,
+        0x87, 0xc8,
+    };
+    uint8_t mbuf[sizeof(maglev)];
+    memcpy(mbuf, maglev, sizeof(maglev));
+    assert(x86lint_mask_jump_tables(mbuf, sizeof(mbuf), &bytes) == 1);
+    assert(bytes == 16);
+    assert(memcmp(mbuf, maglev, 20) == 0);
+    assert(mbuf[20] == 0x06 && mbuf[35] == 0x06 && mbuf[36] == 0x87);
+
+    // A builtin's position-independent form, 4-byte `target - table`:
+    //   cmp r8d, 3 ; jae +0x11
+    //   lea r10, [rip+0xa] ; movsxd r8, dword ptr [r10+r8*4]
+    //   add r8, r10 ; jmp r8
+    //   .long -23, -8, -1 ; xchg eax, ecx
+    static const uint8_t builtin[] = {
+        0x41, 0x83, 0xf8, 0x03,
+        0x73, 0x11,
+        0x4c, 0x8d, 0x15, 0x0a, 0x00, 0x00, 0x00,
+        0x4f, 0x63, 0x04, 0x82,
+        0x4d, 0x03, 0xc2,
+        0x41, 0xff, 0xe0,
+        0xe9, 0xff, 0xff, 0xff,
+        0xf8, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff,
+        0x87, 0xc8,
+    };
+    uint8_t bbuf[sizeof(builtin)];
+    memcpy(bbuf, builtin, sizeof(builtin));
+    assert(x86lint_mask_jump_tables(bbuf, sizeof(bbuf), &bytes) == 1);
+    assert(bytes == 12);
+    assert(memcmp(bbuf, builtin, 23) == 0);
+    assert(bbuf[23] == 0x06 && bbuf[34] == 0x06 && bbuf[35] == 0x87);
+    // An entry that names nothing in the buffer ends the table early.
+    memcpy(bbuf, builtin, sizeof(builtin));
+    bbuf[27] = 0x40;    // .long 0xffffff40: before the buffer's start
+    assert(x86lint_mask_jump_tables(bbuf, sizeof(bbuf), &bytes) == 1);
+    assert(bytes == 4);
+    // Small integers are no evidence without the count: not taken.
+    memcpy(bbuf, builtin, sizeof(builtin));
+    bbuf[4] = 0x90;     // the JAE becomes two NOPs
+    bbuf[5] = 0x90;
+    assert(x86lint_mask_jump_tables(bbuf, sizeof(bbuf), &bytes) == 0);
+    assert(memcmp(bbuf + 6, builtin + 6, sizeof(builtin) - 6) == 0);
+
+    bytes = 99;
+    assert(x86lint_mask_jump_tables(NULL, 0, &bytes) == 0);
+    assert(bytes == 0);
+    memcpy(buf, code, sizeof(code));
+    assert(x86lint_mask_jump_tables(buf, sizeof(buf), NULL) == 1);
+}
+
 static void build_test(void)
 {
     // mov rax, fs:0x28 -- the stack guard -- then a plain return.
@@ -11497,6 +11642,7 @@ int main(int argc, char *argv[])
     consts_test();
     inline_test();
     mask_relocated_test();
+    mask_jump_tables_test();
     build_test();
     build_branches_test();
     thunk_test();

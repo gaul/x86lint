@@ -9072,6 +9072,223 @@ static bool reg_live_after_branch(const uint8_t *inst, size_t len,
     return reg_live_after(inst, len, offset, reg64);
 }
 
+// True when `xedd` writes any part of the 64-bit GPR `reg64`, conditionally
+// or not.
+static bool inst_writes_reg64(const xed_decoded_inst_t *xedd,
+                              xed_reg_enum_t reg64)
+{
+    const xed_inst_t *xi = xed_decoded_inst_inst(xedd);
+    unsigned nops = xed_inst_noperands(xi);
+    for (unsigned i = 0; i < nops; ++i) {
+        const xed_operand_t *op = xed_inst_operand(xi, i);
+        xed_operand_enum_t name = xed_operand_name(op);
+        if (xed_operand_is_register(name) && xed_operand_written(op) &&
+            xed_get_largest_enclosing_register(
+                xed_decoded_inst_get_reg(xedd, name)) == reg64) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The walk behind shr_compare_sar: follow the code from `offset` and decide
+// whether SHR could have been SAR. `field_bits` is the width of what the
+// shift leaves, the register's width less the count.
+//
+// On the straight path from the shift (`rewriting`), `CMP reg, imm` with the
+// immediate inside the field is a compare the rewrite re-encodes; `*gains`
+// counts those whose new immediate fits a byte where the old one did not.
+// Every other read of the register sees a different value under SAR and ends
+// the walk, as does a write that leaves part of it. `strict` holds the flags
+// still as the shift left them, which SAR sets differently and nothing may
+// read; `relaxed` holds those a re-encoded compare left, of which CF and ZF
+// are the same either way and the rest may not be read.
+//
+// The walk succeeds once the register is redefined in full with no such flag
+// outstanding. It splits at a direct Jcc, requiring the target to succeed on
+// its own with nothing left to re-encode, and follows a direct JMP likewise.
+// A RET succeeds for a register no ABI returns or preserves. Anything else it
+// cannot follow fails.
+static bool shr_sar_walk(const uint8_t *inst, size_t len,
+                         const uint8_t *branch_targets, size_t offset,
+                         xed_reg_enum_t reg64, unsigned shift_width,
+                         unsigned field_bits, uint32_t strict,
+                         uint32_t relaxed, bool rewriting, int depth,
+                         int *steps, int *gains)
+{
+    const uint32_t same = FLAG_CF | FLAG_ZF;
+    const uint32_t all =
+        FLAG_CF | FLAG_PF | FLAG_ZF | FLAG_SF | FLAG_OF;
+
+    while (*steps > 0 && offset < len) {
+        --*steps;
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, inst + offset, len - offset) != XED_ERROR_NONE) {
+            return false;
+        }
+        size_t next = offset + xed_decoded_inst_get_length(&xedd);
+
+        // A path that joins here never ran the shift, so a compare from
+        // here on is not the rewrite's to re-encode.
+        if (rewriting && branch_target_in(branch_targets, offset, offset + 1)) {
+            rewriting = false;
+        }
+
+        const xed_simple_flag_t *fi = xed_decoded_inst_get_rflags_info(&xedd);
+        uint32_t reads = 0, writes = 0;
+        if (fi != NULL) {
+            reads = flag_set_to_mask(xed_simple_flag_get_read_flag_set(fi));
+            if (!xed_simple_flag_get_may_write(fi)) {
+                writes =
+                    flag_set_to_mask(
+                        xed_simple_flag_get_written_flag_set(fi)) |
+                    flag_set_to_mask(
+                        xed_simple_flag_get_undefined_flag_set(fi));
+            }
+        }
+        if ((reads & strict) != 0 || (reads & relaxed & ~same) != 0) {
+            return false;
+        }
+
+        bool recoded = false;
+        if (rewriting &&
+            xed_decoded_inst_get_iclass(&xedd) == XED_ICLASS_CMP &&
+            xed_decoded_inst_number_of_memory_operands(&xedd) == 0 &&
+            xed_decoded_inst_get_immediate_width_bits(&xedd) != 0) {
+            xed_reg_enum_t r0 =
+                xed_decoded_inst_get_reg(&xedd, XED_OPERAND_REG0);
+            unsigned width = xed_get_register_width_bits64(r0);
+            if (r0 != XED_REG_INVALID &&
+                xed_get_largest_enclosing_register(r0) == reg64 &&
+                (width == 32 || (width == 64 && shift_width == 64))) {
+                int64_t imm = xed_decoded_inst_get_signed_immediate(&xedd);
+                if (imm < 0 || imm >= ((int64_t) 1 << field_bits)) {
+                    return false;
+                }
+                if (imm > 127 &&
+                    imm >= ((int64_t) 1 << field_bits) - 128) {
+                    ++*gains;
+                }
+                recoded = true;
+            }
+        }
+        if (recoded) {
+            strict = 0;
+            relaxed = all;
+        } else {
+            if (inst_reads_reg64(&xedd, reg64)) {
+                return false;
+            }
+            strict &= ~writes;
+            relaxed &= ~writes;
+            bool killed = redefines_reg_ge32(&xedd, reg64);
+            if (!killed && inst_writes_reg64(&xedd, reg64)) {
+                return false;
+            }
+            if (killed) {
+                if (strict == 0 && (relaxed & ~same) == 0) {
+                    return true;
+                }
+                // The register is settled; only the flags remain.
+                return !flags_live_after(inst, len, next,
+                                         strict | (relaxed & ~same));
+            }
+        }
+
+        switch (xed_decoded_inst_get_category(&xedd)) {
+        case XED_CATEGORY_RET:
+            return is_dead_on_return(reg64);
+        case XED_CATEGORY_COND_BR:
+        case XED_CATEGORY_UNCOND_BR: {
+            if (xed_decoded_inst_get_branch_displacement_width(&xedd) == 0) {
+                return false;
+            }
+            int64_t target = (int64_t) next +
+                xed_decoded_inst_get_branch_displacement(&xedd);
+            if (target < 0 || (uint64_t) target >= (uint64_t) len) {
+                return false;
+            }
+            if (xed_decoded_inst_get_category(&xedd) ==
+                XED_CATEGORY_UNCOND_BR) {
+                offset = (size_t) target;
+                rewriting = false;
+                continue;
+            }
+            if (depth == 0 ||
+                !shr_sar_walk(inst, len, branch_targets, (size_t) target,
+                              reg64, shift_width, field_bits, strict,
+                              relaxed, false, depth - 1, steps, gains)) {
+                return false;
+            }
+            break;
+        }
+        case XED_CATEGORY_CALL:
+        case XED_CATEGORY_SYSCALL:
+        case XED_CATEGORY_SYSRET:
+        case XED_CATEGORY_SYSTEM:
+        case XED_CATEGORY_INTERRUPT:
+            return false;
+        default:
+            break;
+        }
+        offset = next;
+    }
+    return false;
+}
+
+// Multi-instruction peephole. `SHR reg, n` whose result is only ever compared
+// with constants near the top of the field it leaves:
+//
+//   shr rbx, 47 ; cmp ebx, 0x1fffc ; jne     (81 FB FC FF 01 00)
+//   sar rbx, 47 ; cmp ebx, -4      ; jne     (83 FB FC)
+//
+// SHR leaves a field of width-less-n bits under zeros. SAR leaves the same
+// field sign-extended, which maps a constant with the field's top bit set to
+// a small negative number, and CMP has a sign-extended imm8 form. The shift
+// keeps its length (the two are /5 and /7 of one opcode) and each such compare
+// loses three bytes, or two from the accumulator's short form.
+//
+// Sign extension from the field's top bit is one-to-one, and it keeps the
+// unsigned order: values with that bit clear stay put, and those with it set
+// all move up by the same amount, above the rest. So ZF and CF come out of
+// the new compare as they did from the old, and JE/JNE and the unsigned
+// conditions still hold. SF, OF and PF do not carry over, and the shift's own
+// flags differ, so none of those may be read. See shr_sar_walk for what the
+// walk demands; it is why the register must be provably dead afterwards, and
+// why a tag split into a scratch register that some far path might still
+// read goes unreported.
+//
+// A 64-bit shift must leave fewer than 32 bits, or the sign-extended constant
+// would not fit CMP's imm32. `shr` is the decoded instruction ending at
+// `after_shr`.
+static bool shr_compare_sar(const uint8_t *inst, size_t len,
+                            const uint8_t *branch_targets, size_t after_shr,
+                            const xed_decoded_inst_t *shr)
+{
+    if (xed_decoded_inst_get_iform_enum(shr) != XED_IFORM_SHR_GPRv_IMMb) {
+        return false;
+    }
+    xed_reg_enum_t reg = xed_decoded_inst_get_reg(shr, XED_OPERAND_REG0);
+    unsigned width = xed_get_register_width_bits64(reg);
+    if (width != 32 && width != 64) {
+        return false;
+    }
+    unsigned count =
+        (unsigned) xed_decoded_inst_get_unsigned_immediate(shr) & (width - 1);
+    if (count == 0 || width - count >= 32) {
+        return false;
+    }
+    int steps = 48;
+    int gains = 0;
+    const uint32_t all =
+        FLAG_CF | FLAG_PF | FLAG_ZF | FLAG_SF | FLAG_OF;
+    return shr_sar_walk(inst, len, branch_targets, after_shr,
+                        xed_get_largest_enclosing_register(reg), width,
+                        width - count, all, 0, true, 3, &steps, &gains) &&
+           gains > 0;
+}
+
 // Multi-instruction peephole. lea reg, [addr] materializes an address in reg; if
 // the next instruction uses reg as the base of its one memory operand and reg is
 // dead afterward, the address arithmetic folds into that operand's own
@@ -15075,6 +15292,15 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // the compare, the instruction that moves. See compare_branch_split.
         if (compare_branch_split(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "split compare/branch pair", offset, &xedd,
+                inst + offset);
+            ++errors;
+        }
+
+        // Multi-instruction peephole: SHR whose result is only compared with
+        // constants that SAR would turn into imm8s. Reported at the shift.
+        // See shr_compare_sar.
+        if (shr_compare_sar(inst, len, branch_targets, next, &xedd)) {
+            emit_finding(&sink, "oversized CMP after SHR", offset, &xedd,
                 inst + offset);
             ++errors;
         }

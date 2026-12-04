@@ -991,6 +991,33 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
 
 * `E9 00000000` instead of `EB 03` (JMP rel32 that fits in rel8)
 
+## oversized CMP after SHR
+
+* `48C1EB2F 81FBFCFF0100` (SHR RBX, 47; CMP EBX, 0x1FFFC) -- a logical shift
+  leaves a field under zeros, and a constant at the top of that field needs
+  an imm32. `SAR` leaves the same field sign-extended, where that constant is
+  a small negative number: `48C1FB2F 83FBFC` (SAR RBX, 47; CMP EBX, -4).
+  Reported at the shift, which keeps its length; each such compare loses three
+  bytes, or two from the accumulator's short form
+* Sign extension from the field's top bit is one-to-one and keeps the
+  unsigned order, so ZF and CF come out of the new compare as they did from
+  the old: `JE`/`JNE` and the unsigned conditions, `SETcc` and `CMOVcc`
+  alike, are unchanged. SF, OF and PF do not carry over, so a signed
+  condition after the compare suppresses the finding, as does any read of the
+  shift's own flags
+* Every use of the shifted register must be such a compare, with its constant
+  inside the field, until the register is redefined in full: the walk follows
+  both sides of a direct `Jcc` and through a direct `JMP`, and gives up at a
+  call, an indirect branch or a branch out of the function. A `RET` ends it
+  for a register no ABI returns or preserves. A 64-bit shift must leave fewer
+  than 32 bits, or the constant would not fit CMP's imm32
+* It is the type-tag test of a NaN-boxed value. Mozilla's clang-built libxul
+  has 972, nearly all a shift by 47 (the tag) or 49 (null-or-undefined);
+  libLLVM 10; none in the GCC builds of libc, bash, libcrypto, libpython3.15
+  and libstdc++. SpiderMonkey's JIT under JetStream 3: Ion 25,417, Baseline
+  6,971. The JIT emits about 183,000 such pairs there, and the rest split the
+  tag into a scratch register that a bailout path leaves unproven
+
 ## oversized displacement
 
 * `8B 83 10000000` instead of `8B 43 10` (MOV EAX, [RBX+0x10]; disp32 that fits in disp8)

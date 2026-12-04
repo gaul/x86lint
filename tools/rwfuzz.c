@@ -1166,7 +1166,53 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 17)) {
+    switch (rnd(&g->rng, 18)) {
+    case 17: { // SHR, compares with constants at the top of the field
+        static const int COUNTS64[] = {47, 49, 40, 56, 33};
+        static const int COUNTS32[] = {24, 16, 20, 8, 31};
+        static const char *const SAME[] = {"e", "ne", "b", "ae", "be", "a"};
+        int sw = chance(&g->rng, 70) ? 64 : 32;
+        int count = sw == 64 ? COUNTS64[rnd(&g->rng, 5)]
+                             : COUNTS32[rnd(&g->rng, 5)];
+        int field = sw - count;
+        int64_t top = (int64_t) 1 << field;
+        int first = g->p->n;
+        ADD("shr %s, %d", gpr(r, sw), count);
+        int ncmp = 1 + (int) rnd(&g->rng, 2);
+        for (int k = 0; k < ncmp; ++k) {
+            int64_t c;
+            switch (rnd(&g->rng, 8)) {
+            case 0:
+                c = (int64_t) rnd(&g->rng, 200);
+                break;
+            case 1:
+                c = top + (int64_t) rnd(&g->rng, 4);
+                break;
+            default:
+                c = top - 1 - (int64_t) rnd(&g->rng, 200);
+                break;
+            }
+            if (c < 0) {
+                c = 0;
+            }
+            int cw = sw == 64 && c <= INT32_MAX && chance(&g->rng, 30)
+                         ? 64 : 32;
+            ADD("cmp %s, %" PRId64, gpr(r, cw), c);
+            const char *cc = chance(&g->rng, 85) ? SAME[rnd(&g->rng, 6)]
+                                                 : rand_cc(g);
+            if (chance(&g->rng, 60)) {
+                ADD("set%s %s", cc, gpr(s, 8));
+            } else {
+                gen_branch_cc(g, cc);
+            }
+        }
+        // Mostly the register is redefined, as the finding needs.
+        if (chance(&g->rng, 85)) {
+            ADD("mov %s, %d", gpr(r, 32), (int) rnd(&g->rng, 100));
+        }
+        seal_last(g, g->p->n - first);
+        return;
+    }
     case 16: { // compare, one instruction, Jcc
         const char *op = chance(&g->rng, 50) ? "cmp" : "test";
         switch (rnd(&g->rng, 4)) {
@@ -2710,6 +2756,63 @@ static bool rw_branch_next(const struct view *v, int i, struct prog *out,
         FAIL("not a branch");
     }
     delete_item(out, i);
+    return true;
+}
+
+// SHR becomes SAR, and each compare of the shifted register on the straight
+// path, up to the first label or other use, takes its constant sign-extended
+// from the top of the field the shift leaves.
+static bool rw_shr_sar(const struct view *v, int i, struct prog *out,
+                       char *why, size_t whylen)
+{
+    struct ins in;
+    ins_parse(itext(v, i), &in);
+    int num, bits;
+    int64_t count;
+    if (strcmp(in.mn, "shr") != 0 || in.nop != 2 ||
+        !gpr_parse(in.op[0], &num, &bits) || !imm_parse(in.op[1], &count)) {
+        FAIL("not SHR reg, imm");
+    }
+    count &= bits - 1;
+    int field = bits - (int) count;
+    if ((bits != 32 && bits != 64) || count == 0 || field >= 32) {
+        FAIL("the field is not narrower than 32 bits");
+    }
+    item_set(&out->it[i], "sar %s, %s", in.op[0], in.op[1]);
+    for (int j = next_insn(v, i); j >= 0; j = next_insn(v, j)) {
+        bool labelled = false;
+        for (int k = i + 1; k <= j; ++k) {
+            if (v->p->it[k].label >= 0) {
+                labelled = true;
+            }
+        }
+        if (labelled) {
+            break;
+        }
+        struct ins c;
+        ins_parse(itext(v, j), &c);
+        int cnum, cbits;
+        int64_t imm;
+        if (strcmp(c.mn, "cmp") == 0 && c.nop == 2 &&
+            gpr_parse(c.op[0], &cnum, &cbits) && cnum == num &&
+            (cbits == 32 || (cbits == 64 && bits == 64)) &&
+            imm_parse(c.op[1], &imm)) {
+            if (cbits == 32) {
+                imm = (int64_t) (uint32_t) imm;
+            }
+            if (imm < 0 || imm >= ((int64_t) 1 << field)) {
+                FAIL("a compare constant outside the field");
+            }
+            item_set(&out->it[j], "cmp %s, %" PRId64, c.op[0],
+                     sign_extend((uint64_t) imm, field));
+            continue;
+        }
+        xed_category_enum_t cat = xed_decoded_inst_get_category(&v->dec[j]);
+        if (touches_gpr(v, j, num) || cat == XED_CATEGORY_UNCOND_BR ||
+            cat == XED_CATEGORY_RET) {
+            break;
+        }
+    }
     return true;
 }
 
@@ -4839,6 +4942,7 @@ static const struct kind KINDS[] = {
     {"redundant TEST after flags", rw_delete_test, MODE_FLAGS},
     {"redundant TEST after shift", rw_delete_test, MODE_FLAGS},
     {"split compare/branch pair", rw_split_pair, MODE_FLAGS},
+    {"oversized CMP after SHR", rw_shr_sar, MODE_FLAGS},
     {"constant condition after zeroing", rw_const_condition, MODE_FLAGS},
     {"constant condition after immediate", rw_const_condition, MODE_FLAGS},
     {"suboptimal CMP one", rw_cmp_one, MODE_FLAGS},

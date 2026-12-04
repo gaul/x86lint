@@ -64,6 +64,7 @@ with the corpus populations that argue for or against each, live in
 | [oversized ADD/SUB 128](analyses.md#oversized-addsub-128) | the imm8 form of the opposite operation |
 | [oversized ADD/SUB one](analyses.md#oversized-addsub-one) | `INC`/`DEC`, while CF is dead |
 | [oversized branch displacement](analyses.md#oversized-branch-displacement) | the rel8 form |
+| [oversized CMP after SHR](analyses.md#oversized-cmp-after-shr) | `SAR`, so the constants the shifted value is compared with fit an imm8 |
 | [oversized displacement](analyses.md#oversized-displacement) | the disp8 form |
 | [oversized EVEX encoding](analyses.md#oversized-evex-encoding) | the VEX encoding of the same operation |
 | [oversized immediates](analyses.md#oversized-immediates) | the sign-extended imm8 form |

@@ -2789,6 +2789,165 @@ static void check_redundant_reextension_test(void)
     ASSERT_FINDINGS(edge_on_producer, "redundant re-extension", 1);
 }
 
+// SHR whose result is only compared with constants near the top of the field
+// it leaves: SAR would make each an imm8. See shr_compare_sar.
+static void check_shr_compare_sar(void)
+{
+    // shr rbx, 47 ; cmp ebx, 0x1fffc ; jne: rbx is rewritten on both paths.
+    static const uint8_t tag_test[] = {
+        0x48, 0xC1, 0xEB, 0x2F,              // shr rbx, 47
+        0x81, 0xFB, 0xFC, 0xFF, 0x01, 0x00,  // cmp ebx, 0x1fffc
+        0x75, 0x06,                          // jne +6
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(tag_test, "oversized CMP after SHR", 1);
+
+    // A signed condition reads SF and OF, which do not carry over.
+    static const uint8_t tag_test_signed[] = {
+        0x48, 0xC1, 0xEB, 0x2F,              // shr rbx, 47
+        0x81, 0xFB, 0xFC, 0xFF, 0x01, 0x00,  // cmp ebx, 0x1fffc
+        0x7C, 0x06,                          // jl +6
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(tag_test_signed, "oversized CMP after SHR", 0);
+
+    // The unsigned conditions hold: sign extension keeps the unsigned order.
+    static const uint8_t tag_test_below[] = {
+        0x48, 0xC1, 0xEB, 0x2F,              // shr rbx, 47
+        0x81, 0xFB, 0xFB, 0xFF, 0x01, 0x00,  // cmp ebx, 0x1fffb
+        0x72, 0x06,                          // jb +6
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(tag_test_below, "oversized CMP after SHR", 1);
+
+    // The shifted value is read as a value on the fall-through path.
+    static const uint8_t tag_value_read[] = {
+        0x48, 0xC1, 0xEB, 0x2F,              // shr rbx, 47
+        0x81, 0xFB, 0xFC, 0xFF, 0x01, 0x00,  // cmp ebx, 0x1fffc
+        0x75, 0x03,                          // jne +3
+        0x89, 0xD8,                          // mov eax, ebx
+        0xC3,                                // ret
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(tag_value_read, "oversized CMP after SHR", 0);
+
+    // The constant is in the field's lower half: its encoding does not change.
+    static const uint8_t low_constant[] = {
+        0x48, 0xC1, 0xEB, 0x2F,              // shr rbx, 47
+        0x81, 0xFB, 0x00, 0x10, 0x00, 0x00,  // cmp ebx, 0x1000
+        0x75, 0x06,                          // jne +6
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(low_constant, "oversized CMP after SHR", 0);
+
+    // The constant is outside the 17-bit field.
+    static const uint8_t wide_constant[] = {
+        0x48, 0xC1, 0xEB, 0x2F,              // shr rbx, 47
+        0x81, 0xFB, 0xFC, 0xFF, 0x03, 0x00,  // cmp ebx, 0x3fffc
+        0x75, 0x06,                          // jne +6
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(wide_constant, "oversized CMP after SHR", 0);
+
+    // A 32-bit shift, and CMP's accumulator short form.
+    static const uint8_t shr32[] = {
+        0xC1, 0xE8, 0x18,                    // shr eax, 24
+        0x3D, 0xF0, 0x00, 0x00, 0x00,        // cmp eax, 0xf0
+        0x74, 0x06,                          // je +6
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // mov eax, 1
+        0xC3,                                // ret
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // mov eax, 1
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(shr32, "oversized CMP after SHR", 1);
+
+    // A 64-bit shift that leaves 32 bits: the constant would not fit imm32.
+    static const uint8_t shr64_by_32[] = {
+        0x48, 0xC1, 0xEB, 0x20,              // shr rbx, 32
+        0x81, 0xFB, 0x00, 0xFF, 0xFF, 0xFF,  // cmp ebx, 0xffffff00
+        0x75, 0x06,                          // jne +6
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(shr64_by_32, "oversized CMP after SHR", 0);
+
+    // RCX is dead at a return; SETE reads only ZF.
+    static const uint8_t dead_at_ret[] = {
+        0x48, 0xC1, 0xE9, 0x2F,              // shr rcx, 47
+        0x81, 0xF9, 0xFC, 0xFF, 0x01, 0x00,  // cmp ecx, 0x1fffc
+        0x0F, 0x94, 0xC0,                    // sete al
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(dead_at_ret, "oversized CMP after SHR", 1);
+
+    // RBX is callee-saved, so the return does not end its life.
+    static const uint8_t live_at_ret[] = {
+        0x48, 0xC1, 0xEB, 0x2F,              // shr rbx, 47
+        0x81, 0xFB, 0xFC, 0xFF, 0x01, 0x00,  // cmp ebx, 0x1fffc
+        0x0F, 0x94, 0xC0,                    // sete al
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(live_at_ret, "oversized CMP after SHR", 0);
+
+    // A branch lands on the compare: that path did not run the shift.
+    static const uint8_t compare_is_target[] = {
+        0xEB, 0x04,                          // jmp +4
+        0x48, 0xC1, 0xEB, 0x2F,              // shr rbx, 47
+        0x81, 0xFB, 0xFC, 0xFF, 0x01, 0x00,  // cmp ebx, 0x1fffc
+        0x75, 0x06,                          // jne +6
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(compare_is_target, "oversized CMP after SHR", 0);
+
+    // Two compares of one shifted tag, as a type dispatch makes them.
+    static const uint8_t two_compares[] = {
+        0x48, 0xC1, 0xEB, 0x2F,              // shr rbx, 47
+        0x81, 0xFB, 0xFC, 0xFF, 0x01, 0x00,  // cmp ebx, 0x1fffc
+        0x74, 0x0E,                          // je +14
+        0x81, 0xFB, 0xF2, 0xFF, 0x01, 0x00,  // cmp ebx, 0x1fff2
+        0x74, 0x06,                          // je +6
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(two_compares, "oversized CMP after SHR", 1);
+
+    // A byte write leaves the rest of the shifted value for the compare.
+    static const uint8_t partial_write[] = {
+        0x48, 0xC1, 0xEB, 0x2F,              // shr rbx, 47
+        0xB3, 0x05,                          // mov bl, 5
+        0x81, 0xFB, 0xFC, 0xFF, 0x01, 0x00,  // cmp ebx, 0x1fffc
+        0x75, 0x06,                          // jne +6
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(partial_write, "oversized CMP after SHR", 0);
+}
+
 // A CMP or TEST separated from its Jcc by one instruction that could run
 // first: the pair cannot fuse where it stands. See compare_branch_split.
 static void check_split_compare_branch(void)
@@ -11281,6 +11440,7 @@ int main(int argc, char *argv[])
     check_upper32_identity_gate_test();
     check_redundant_flags_test();
     check_split_compare_branch();
+    check_shr_compare_sar();
     check_zeroed_condition_test();
     check_movimm_condition_test();
     check_redundant_shift_test();

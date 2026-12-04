@@ -416,7 +416,7 @@ distribution surveys, built with `XED_PATH=/path/to/xed make tools`.
 | `flagcensus.py` | counts compilation units by the hardening flags GCC recorded for them |
 | `split.py` | splits a mixed C++/Rust binary's findings by language |
 | `v8dump2elf.py`, `jitdump2elf.py` | turn a JIT's code dumps into an ELF object the driver scans |
-| `jitdumpstats.py`, `jitperf.py` | tabulate JIT findings, and weight them by a `perf` profile |
+| `jitdumpstats.py`, `jitperf.py` | tabulate JIT findings, and weight findings, JIT or ahead-of-time, by a `perf` profile |
 
 ## References
 

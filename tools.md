@@ -196,6 +196,18 @@ check table applies to JIT output:
   the branches' 25,884 but names a third as many executed instructions;
   and in the bytecode handlers the 11 MOV copy foldable findings name 1.5%
   of the executed instructions, more than any other check.
+  It joins ahead-of-time code too, which is what
+  [issue #18](https://github.com/gaul/x86lint/issues/18) asked for: any
+  other ELF file the profile names is a tier of its own. Those samples are
+  placed by the file offset perf reports (`perf script -F dsoff`),
+  translated through the program headers, because perf and objdump read
+  different symbol tables from a stripped distribution library and disagree
+  about where its functions start. A profile with no JIT in it needs only
+  `perf record -o perf.data -- prog` and `jitperf.py . --data perf.data`.
+  On a Python workload of JSON, regex and sorting, libpython3.15 takes 81%
+  of the samples and 135 of its 10,111 findings are in code that ran; they
+  name 1.5% of its executed instructions, three quarters of that from
+  oversized ADD/SUB one, hottest in the regex matcher.
 
 Both write one section per code object at the address the engine compiled it
 to, so a finding cross-references straight back into the dump, and separate

@@ -4,7 +4,9 @@
 # jitted-*.so built with tools/jitelf.py holding three code objects named for
 # V8's tiers, and `perf script` text that samples two of them, so what is
 # checked is the join -- samples to instructions, instructions to basic
-# blocks, findings to weights, symbols to tiers -- and not perf itself.
+# blocks, findings to weights, symbols to tiers -- and not perf itself. A
+# second object, not named for a JIT, checks the join by file offset that
+# ahead-of-time code takes.
 set -u
 
 TOOLS=$(dirname "$0")/tools
@@ -51,7 +53,23 @@ jitelf.write_elf([jitelf.Chunk('JS:*hot', 0x1000, copy),
                   jitelf.Chunk('Builtin:cold', 0x2000, copy)], sys.argv[2])
 EOF
 
+# Two functions in an object with an ordinary name: `first` is sampled and
+# `second`, the same bytes, is not.
+python3 - "$TOOLS" "$dir/libaot.so" "$dir/libold.so" <<'EOF' || fail "building the AOT fixture"
+import sys
+sys.path.insert(0, sys.argv[1])
+import jitelf
+copy = bytes([0x48, 0x89, 0xC3,              # mov rbx, rax
+              0x48, 0x89, 0xD9,              # mov rcx, rbx
+              0xBB, 0x01, 0x00, 0x00, 0x00,  # mov ebx, 1
+              0xC3])                         # ret
+for path in sys.argv[2:]:
+    jitelf.write_elf([jitelf.Chunk('first', 0x5000, copy),
+                      jitelf.Chunk('second', 0x5010, copy)], path)
+EOF
+
 so="$dir/jitted-1-1.so"
+aot="$dir/libaot.so"
 {
     i=0
     while [ $i -lt 30 ]; do
@@ -68,6 +86,18 @@ so="$dir/jitted-1-1.so"
         echo "    7f0010 main+0x10 (/usr/bin/d8)"
         i=$((i + 1))
     done
+    # An ahead-of-time object, sampled by file offset. Its code is at
+    # address 0x5000 and file offset 0x40, so 0x43 is the second MOV of
+    # `first`. The symbol perf names is wrong on purpose: it is not used.
+    i=0
+    while [ $i -lt 40 ]; do
+        echo "    9003 wrong_symbol+0x999 ($aot+0x43)"
+        i=$((i + 1))
+    done
+    # An offset outside the object's code joins nothing.
+    echo "    9003 elsewhere+0x0 ($aot+0x4000)"
+    # No dsoff field: an old recording, so the object cannot be placed.
+    echo "    9003 first+0x3 ($dir/libold.so)"
 } >"$dir/script.txt"
 
 if ! python3 "$TOOLS/jitperf.py" "$dir" --script "$dir/script.txt" \
@@ -75,11 +105,14 @@ if ! python3 "$TOOLS/jitperf.py" "$dir" --script "$dir/script.txt" \
     fail "jitperf.py failed: $(cat "$dir/out")"
 fi
 
-expect "$dir/out" '^60 samples$'
+expect "$dir/out" '^102 samples$'
 # Tiers come from V8's symbol prefixes, with their share of all samples.
-expect "$dir/out" '^TurboFan JS: 50\.0% of samples \(30\)$'
-expect "$dir/out" '^Maglev: 33\.3% of samples \(20\)$'
-expect "$dir/out" '^\(not JIT code\): 16\.7% of samples \(10\)$'
+expect "$dir/out" '^TurboFan JS: 29\.4% of samples \(30\)$'
+expect "$dir/out" '^Maglev: 19\.6% of samples \(20\)$'
+# /usr/bin/d8 has no dsoff field, and neither does libold.so.
+expect "$dir/out" '^\(not scanned\): 10\.8% of samples \(11\)$'
+# An object not named for a JIT is a tier named for its file.
+expect "$dir/out" '^libaot\.so: 40\.2% of samples \(41\)$'
 # A tier with findings but no samples is still listed.
 expect "$dir/out" '^Builtins: 0\.0% of samples \(0\)$'
 # 30 samples over JS:*hot's four instructions give each 7.5, so the copy
@@ -101,6 +134,14 @@ assert split['static'] == 1 and split['executed_share'] == 0, split
 assert split['sites'] == [], split
 cold = check('Builtins')
 assert cold['static'] == 1 and cold['executed_share'] == 0, cold
+# The ahead-of-time object: 40 samples placed by file offset over `first`'s
+# four instructions give each 10, the stray offset joins nothing, and
+# `second` was never sampled, so one of the two findings carries weight.
+aot = check('libaot.so')
+assert aot['static'] == 2, aot
+assert abs(aot['executed_share'] - 0.25) < 1e-9, aot
+assert len(aot['sites']) == 1 and aot['sites'][0]['weight'] == 10.0, aot
+assert aot['sites'][0]['function'] == 'first', aot
 EOF
 
 # --min-samples drops the object, and with it every finding.

@@ -1255,7 +1255,7 @@ cat >"$dir/deadcmp.s" <<'EOF'
 _start:
     .byte 0x39, 0xc8                    # 0x00 cmp eax, ecx   (dead: the add overwrites)
     .byte 0x83, 0xc1, 0x02              # 0x02 add ecx, 2
-    .byte 0x85, 0xc9                    # 0x05 test ecx, ecx  (live: the je reads ZF)
+    .byte 0x85, 0xd2                    # 0x05 test edx, edx  (live: the je reads ZF)
     .byte 0x74, 0x02                    # 0x07 je 0x0b
     .byte 0x31, 0xc0                    # 0x09 xor eax, eax
     .byte 0x83, 0x3f, 0x02              # 0x0b cmp dword ptr [rdi], 2 (memory: excluded)

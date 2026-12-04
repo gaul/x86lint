@@ -2783,9 +2783,9 @@ static void check_redundant_flags_test(void)
     };
     ASSERT_FINDINGS(add_test_ret, "dead compare", 1);
 
-    // add eax, ebx ; test eax, eax ; jz -- an arithmetic producer whose test
-    // feeds a Jcc: the flag-liveness walk is conservative at any branch, so
-    // CF/OF are treated as possibly live and the finding is suppressed.
+    // add eax, ebx ; test eax, eax ; jz -- a Jcc reading neither CF nor OF
+    // splits the walk, and both successors must kill them. Here the
+    // fall-through runs off the end of the buffer, which is LIVE: suppressed.
     static const uint8_t add_test_jz[] = {
         0x01, 0xD8,        // add eax, ebx
         0x85, 0xC0,        // test eax, eax
@@ -2793,6 +2793,83 @@ static void check_redundant_flags_test(void)
         0x90,        // skipped: a zero displacement is its own finding
     };
     ASSERT_FINDINGS(add_test_jz, "redundant TEST after flags", 0);
+
+    // sub ecx, edx ; test ecx, ecx ; jnz ; ret ; ret -- both successors reach
+    // a RET with CF/OF unread, so the test goes and the JNZ reads the SUB's
+    // ZF. The shape issue #2 asks for.
+    static const uint8_t sub_test_jnz[] = {
+        0x29, 0xD1,        // sub ecx, edx
+        0x85, 0xC9,        // test ecx, ecx
+        0x75, 0x01,        // jnz +1
+        0xC3,              // ret
+        0xC3,              // ret
+    };
+    ASSERT_FINDINGS(sub_test_jnz, "redundant TEST after flags", 1);
+
+    // 1: dec ecx ; test ecx, ecx ; jnz 1b ; ret -- the loop from issue #2.
+    // The back edge lands on the DEC, which writes OF but leaves CF, and the
+    // walk continues to the TEST, which writes CF: dead on both successors.
+    static const uint8_t dec_test_jnz_loop[] = {
+        0xFF, 0xC9,        // 0: dec ecx
+        0x85, 0xC9,        // 2: test ecx, ecx
+        0x75, 0xFA,        // 4: jnz 0
+        0xC3,              // 6: ret
+    };
+    ASSERT_FINDINGS(dec_test_jnz_loop, "redundant TEST after flags", 1);
+
+    // A JL reads OF, which the test clears and the ADD may set: no split,
+    // and the straight-line walk is conservative at the branch.
+    static const uint8_t add_test_jl[] = {
+        0x01, 0xD8,        // add eax, ebx
+        0x85, 0xC0,        // test eax, eax
+        0x7C, 0x01,        // jl +1
+        0xC3,              // ret
+        0xC3,              // ret
+    };
+    ASSERT_FINDINGS(add_test_jl, "redundant TEST after flags", 0);
+
+    // The taken successor reads CF (the test's 0, the ADD's carry): suppressed.
+    static const uint8_t add_test_jz_target_adc[] = {
+        0x01, 0xD8,        // add eax, ebx
+        0x85, 0xC0,        // test eax, eax
+        0x74, 0x01,        // jz +1
+        0xC3,              // ret
+        0x83, 0xD2, 0x00,  // adc edx, 0
+        0xC3,              // ret
+    };
+    ASSERT_FINDINGS(add_test_jz_target_adc, "redundant TEST after flags", 0);
+
+    // The fall-through reads CF: suppressed.
+    static const uint8_t add_test_jnz_fall_adc[] = {
+        0x01, 0xD8,        // add eax, ebx
+        0x85, 0xC0,        // test eax, eax
+        0x75, 0x04,        // jnz +4
+        0x83, 0xD2, 0x00,  // adc edx, 0
+        0xC3,              // ret
+        0xC3,              // ret
+    };
+    ASSERT_FINDINGS(add_test_jnz_fall_adc, "redundant TEST after flags", 0);
+
+    // A target outside the buffer cannot be walked: LIVE, suppressed.
+    static const uint8_t add_test_jz_far[] = {
+        0x01, 0xD8,        // add eax, ebx
+        0x85, 0xC0,        // test eax, eax
+        0x74, 0x10,        // jz +16
+        0xC3,              // ret
+    };
+    ASSERT_FINDINGS(add_test_jz_far, "redundant TEST after flags", 0);
+
+    // A call on a successor stays conservatively LIVE for this arm (unlike
+    // the shift sibling's call-kills reading): suppressed.
+    static const uint8_t add_test_jz_call[] = {
+        0x01, 0xD8,                    // add eax, ebx
+        0x85, 0xC0,                    // test eax, eax
+        0x74, 0x01,                    // jz +1
+        0xC3,                          // ret
+        0xE8, 0x00, 0x00, 0x00, 0x00,  // call +0
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(add_test_jz_call, "redundant TEST after flags", 0);
 
     // add eax, ebx ; test eax, eax ; adc edx, 0 -- adc reads CF before it is
     // overwritten, so removing the test (which cleared CF) is unsound: suppress.

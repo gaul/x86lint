@@ -7864,6 +7864,53 @@ static bool flags_gap_transparent(const xed_decoded_inst_t *gap,
     return true;
 }
 
+// True when CF and OF are dead past a TEST ending at `after`, for the window
+// checks whose producer sets SF/ZF/PF exactly as the TEST would and differs
+// from it only on those two flags. A directly following Jcc that reads neither
+// (JZ/JNZ, JS/JNS, JP/JNP) passes them through untouched, so the walk splits
+// there and requires both successors dead: the fall-through, and the direct
+// target, which may lie behind (a loop's back edge onto its own producer is
+// the common case, and the producer's write ends the walk there). A target
+// outside the buffer is conservatively live. Any other follower takes the
+// straight-line walk, which is conservative at every branch -- and so, before
+// the split existed, at the Jcc that is these checks' commonest consumer.
+// No guard is needed against an edge onto the Jcc itself: the Jcc is not
+// rewritten, and a path that jumps straight to it never ran the TEST, so its
+// flags arrive unchanged either way. `call_kills` is flags_live_after_ext's.
+static bool cfof_dead_past_test(const uint8_t *inst, size_t len, size_t after,
+                                bool call_kills)
+{
+    const uint32_t concerns = FLAG_CF | FLAG_OF;
+    if (after < len) {
+        xed_decoded_inst_t jcc;
+        decode_init(&jcc);
+        if (xed_decode(&jcc, inst + after, len - after) == XED_ERROR_NONE) {
+            switch (xed_decoded_inst_get_iclass(&jcc)) {
+            case XED_ICLASS_JZ:
+            case XED_ICLASS_JNZ:
+            case XED_ICLASS_JS:
+            case XED_ICLASS_JNS:
+            case XED_ICLASS_JP:
+            case XED_ICLASS_JNP: {
+                size_t fall = after + xed_decoded_inst_get_length(&jcc);
+                if (flags_live_after_ext(inst, len, fall, concerns,
+                                         call_kills)) {
+                    return false;
+                }
+                int64_t target = (int64_t) fall +
+                    xed_decoded_inst_get_branch_displacement(&jcc);
+                return target >= 0 && (uint64_t) target < (uint64_t) len &&
+                    !flags_live_after_ext(inst, len, (size_t) target,
+                                          concerns, call_kills);
+            }
+            default:
+                break;
+            }
+        }
+    }
+    return !flags_live_after_ext(inst, len, after, concerns, call_kills);
+}
+
 static bool flags_test_redundant(const uint8_t *inst, size_t len,
                                  const uint8_t *branch_targets,
                                  size_t after_producer,
@@ -7947,8 +7994,12 @@ static bool flags_test_redundant(const uint8_t *inst, size_t len,
         }
 
         // Arithmetic producers diverge from the test on CF/OF; suppress while
-        // either might still be read past the test.
-        if (divergent != 0 && flags_live_after(inst, len, after, divergent)) {
+        // either might still be read past the test, splitting at a Jcc that
+        // reads neither (see cfof_dead_past_test). A call stays the general
+        // walk's conservative LIVE here; only shift_test_redundant, whose
+        // consumer branches straight to a cold-path call, opts out of that.
+        if (divergent != 0 &&
+            !cfof_dead_past_test(inst, len, after, false)) {
             return false;
         }
         *test_offset_out = cur;
@@ -8077,45 +8128,11 @@ static bool shift_test_redundant(const uint8_t *inst, size_t len,
             return false;
         }
 
-        // CF/OF diverge and must be dead past the test. A directly following
-        // Jcc that reads neither gets the both-successors walk (cf.
-        // cmp_one_branch_foldable); anything else the straight-line walk,
-        // conservative at branches. All three walks use the call-kills
-        // reading: flags do not survive a call in either ABI, and the
-        // motivating consumer branches straight to a cold-path call.
-        if (after < len) {
-            xed_decoded_inst_t jcc;
-            decode_init(&jcc);
-            if (xed_decode(&jcc, inst + after, len - after) ==
-                    XED_ERROR_NONE) {
-                switch (xed_decoded_inst_get_iclass(&jcc)) {
-                case XED_ICLASS_JZ:
-                case XED_ICLASS_JNZ:
-                case XED_ICLASS_JS:
-                case XED_ICLASS_JNS:
-                case XED_ICLASS_JP:
-                case XED_ICLASS_JNP: {
-                    size_t fall = after + xed_decoded_inst_get_length(&jcc);
-                    if (flags_live_after_ext(inst, len, fall,
-                                             FLAG_CF | FLAG_OF, true)) {
-                        return false;
-                    }
-                    int64_t target = (int64_t) fall +
-                        xed_decoded_inst_get_branch_displacement(&jcc);
-                    if (target < 0 || (uint64_t) target >= (uint64_t) len ||
-                        flags_live_after_ext(inst, len, (size_t) target,
-                                             FLAG_CF | FLAG_OF, true)) {
-                        return false;
-                    }
-                    *test_offset_out = cur;
-                    return true;
-                }
-                default:
-                    break;
-                }
-            }
-        }
-        if (flags_live_after_ext(inst, len, after, FLAG_CF | FLAG_OF, true)) {
+        // CF/OF diverge and must be dead past the test, split at a following
+        // Jcc that reads neither (see cfof_dead_past_test). Every walk uses
+        // the call-kills reading: flags do not survive a call in either ABI,
+        // and the motivating consumer branches straight to a cold-path call.
+        if (!cfof_dead_past_test(inst, len, after, true)) {
             return false;
         }
         *test_offset_out = cur;

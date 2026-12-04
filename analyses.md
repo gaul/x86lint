@@ -1280,6 +1280,22 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   NOP. The register must match the producer's exactly, since `AND EAX, EBX`
   clears bits 63:32 and `TEST RAX, RAX` would read a sign bit the narrow
   form never sees
+* The arithmetic arm's commonest consumer is a branch -- `DEC ECX; TEST ECX,
+  ECX; JNZ 1b`, the loop in [issue #2](https://github.com/gaul/x86lint/issues/2)
+  -- and the straight-line flag walk is conservative at every branch, so
+  until 2026-12 that arm never fired before a Jcc at all. A directly
+  following JZ/JNZ/JS/JNS/JP/JNP, the conditions blind to CF and OF, now
+  splits the walk as in "redundant TEST after shift": both the fall-through
+  and the direct target must overwrite CF and OF before reading them (a
+  loop's back edge onto its own producer does at once), and a target outside
+  the buffer is live. Unlike that sibling, a CALL stays the general walk's
+  conservative live. The split took libxul from 280 findings to 423, go
+  64 -> 85, ld.so 2 -> 5, libc 7 -> 9 and bash 3 -> 4; libcrypto, libstdc++
+  and libpython were unchanged, GCC already branching on the producer's own
+  flags. Reading a CALL as flag death would have added 38 more in libxul
+  and 16 in go. The DEC needs no SUB to keep the pair fused: uops.info shows
+  INC/DEC fusing with JZ/JNZ/JL/JLE/JG/JGE on every Intel core from Sandy
+  Bridge on
 
 ## redundant TEST after SETcc
 

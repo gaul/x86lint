@@ -420,6 +420,14 @@ distribution surveys, built with `XED_PATH=/path/to/xed make tools`.
 | `v8dump2elf.py`, `jitdump2elf.py` | turn a JIT's code dumps into an ELF object the driver scans |
 | `jitdumpstats.py`, `jitperf.py` | tabulate JIT findings, and weight findings, JIT or ahead-of-time, by a `perf` profile |
 
+## Found with x86lint
+
+Compiler changes whose commit message credits x86lint:
+
+* Firefox (SpiderMonkey): [commits](https://github.com/mozilla-firefox/firefox/search?q=x86lint&type=commits)
+* LLVM: [commits](https://github.com/llvm/llvm-project/search?q=x86lint&type=commits)
+* V8: [commits](https://github.com/v8/v8/search?q=x86lint&type=commits)
+
 ## References
 
 * [Agner Fog optimization guide](https://www.agner.org/optimize/)

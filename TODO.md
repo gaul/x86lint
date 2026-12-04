@@ -3052,5 +3052,72 @@ earns a row above.
 | Item | Notes |
 | --- | --- |
 | `MOV r, r` + shift/ALU (the APX NDD shape) | 270,543 adjacent sites, the second-largest family in the corpus. Already covered by "missing APX NDD" under `-m apx`; recorded here only so the size of the population is not mistaken for an uncovered one |
-| split macro-fusion pairs | Informational, the class armlint files under its `-a` audit idea: a `CMP`/`TEST` separated from its `Jcc` cannot fuse. Needs the per-core fusion tables from the optimization manual, and has no rewrite -- it is a scheduling complaint, not a peephole. The tables are the target axis of [#28](https://github.com/gaul/x86lint/issues/28) |
+| split macro-fusion pairs | **Sized 2026-12**, see "Macro-fusion, measured" below. A `CMP`/`TEST` separated from its `Jcc` cannot fuse: measured on Zen 5, and per uops.info on Intel. One flag-neutral instruction sits between the halves at 340 sites in libc, 336 in bash, 649 in libcrypto and 1,330 in libpython, 1.2-1.7% of the adjacent pairs, and it is a `MOV` nine times in ten. Hoisting it above the compare is a same-length rewrite, so this is a peephole after all, and the shapes that fuse on both vendors need no target axis. The per-core differences (RIP-relative, `CMP mem, imm`, the `Jcc` condition) do, and those are [#28](https://github.com/gaul/x86lint/issues/28) |
 | ~~constant-condition `Jcc` after a zero test~~ | **Done.** Measured, moved to "Constant conditions" above, and shipped there as both arms: 1,543 findings against the 1,330 the sweep predicted. The CF/OF half this row described (`JB`/`JO` after a zero test) is a subset of the general case |
+
+### Macro-fusion, measured
+
+[#2](https://github.com/gaul/x86lint/issues/2) asked which pairs fuse.
+Two sources answer it, and neither is the optimization manual.
+
+**Intel: uops.info.** Each instruction page carries a "Macro-fusible
+with" list per core. `CMP`/`TEST` with a register or a register and a
+memory operand fuse from Nehalem on; `ADD`/`SUB`/`INC`/`DEC` fuse
+from Sandy Bridge on, `INC`/`DEC` with the six jumps that do not read CF
+and `ADD`/`SUB` with those plus `JB`/`JBE`/`JNB`/`JNBE`. Nothing fuses
+with a memory destination, and `CMP mem, imm` fuses nowhere. The
+corsix.org table that says Ice Lake dropped `INC`/`DEC` and
+memory-operand fusion is contradicted on both points.
+
+**AMD: this machine.** uops.info records no fusion for any AMD core.
+Zen 5 (Ryzen AI Max+ 395) counts it directly: `perf stat -e
+ex_ret_instr:u,ex_ret_ops:u,ex_ret_fused_instr:u` over a 20M-iteration
+loop, with the pair under test ahead of a `DEC`/`JNZ` loop branch and
+the empty loop subtracted. A fused pair is two instructions, one
+macro-op and one fused instruction.
+
+| Pair | Zen 5 |
+| --- | --- |
+| `CMP`/`TEST` r,r; r,imm; r,[m]; [m],r; [m],imm8; [m],imm32; 8, 16, 32 and 64 bits, `AH` included | fuses |
+| `ADD` `SUB` `INC` `DEC` `AND` `OR` `XOR`, register or memory source, memory destination included | fuses |
+| any of the above with `JZ` `JL` `JB` `JS` `JO` `JP` | fuses: the condition does not matter |
+| a RIP-relative operand (`CMP [rip], r`; `CMP r, [rip]`; `CMP`/`TEST [rip], imm`; `ADD r, [rip]`) | does not |
+| `CMP [base+index*8+disp32], imm32` | does not (disp8 or disp32 with imm8 does) |
+| `NEG`, `SHL`, `ADC` | does not |
+| `CMP`; `MOV` or `NOP`; `Jcc` | does not: three macro-ops, where `MOV`; `CMP`; `Jcc` is two |
+| `CMP`/`TEST` + `CMOVcc` or `SETcc`; `LEA` between | does not |
+| pair across a 64-byte line; rel32 `Jcc`; taken or not | fuses |
+| `MOV rdx, rax; ADD rdx, rbx` (same destination) | one macro-op, not counted as a fused instruction; a different destination is two |
+
+That confirms the corsix claim that Zen 3 on fuses the arithmetic and
+logic group, for Zen 5 only: no older AMD core was measured.
+
+**What it means for the checks.**
+
+- "oversized ADD/SUB one" and "redundant TEST after flags" never cost a
+  fusion on either vendor. The `ADD`-to-`INC` rewrite requires CF dead,
+  so the jump after it is one `INC` fuses with on Intel, and Zen 5 does
+  not care.
+- "load foldable into compare" turns `MOV r, [rip+x]; CMP r, s; Jcc`
+  into `CMP [rip+x], s; Jcc`. On Zen 5 that trades the load macro-op
+  for the fusion: two macro-ops before and after, so the finding saves
+  bytes there and nothing else.
+- Go pads for the jcc erratum by putting a `NOP` between `CMP mem, imm`
+  and its `Jcc`, 2,449 times in `/usr/lib/golang/bin/go`. Intel never
+  fuses that shape, so it is free there. Zen 5 fuses the 1,314 of them
+  that are not RIP-relative, has no such erratum, and loses the fusion.
+- The split-pair row above is the one new check this supports. Counts
+  of one flag-neutral, independent instruction between the halves, from
+  an objdump scan with no CFG:
+
+| binary | adjacent | split, fuses on both | split, Zen 5 only (`CMP mem, imm`) | split, Intel only (RIP-relative) |
+| --- | ---: | ---: | ---: | ---: |
+| libc | 28,587 | 340 | 19 | 2 |
+| bash | 22,317 | 336 | 19 | 42 |
+| libcrypto | 40,125 | 649 | 48 | 3 |
+| libpython3.15 | 79,147 | 1,330 | 78 | 101 |
+
+  The first column needs no `-t`. It still wants a per-`Jcc` gate from
+  the uops.info lists, since Intel's `CMP` does not fuse with
+  `JS`/`JO`/`JP`, and the usual proof that the hoisted instruction
+  writes no flags and no operand of the compare.

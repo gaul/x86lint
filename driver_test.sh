@@ -1092,6 +1092,40 @@ small:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# undefflag: a zero check on the flags of an IMUL, which defines only CF and
+# OF. mulzero is entered only through its symbol -- it follows a RET -- so it
+# is reported only if the driver hands the scan its function entries. In
+# skipped the same bytes sit behind a JMP that nothing lands after, as a jump
+# table would, and are not code as far as a walk from the entry can tell.
+cat >"$dir/undefflag.s" <<'EOF'
+    .text
+    .globl _start
+    .type _start, @function
+_start:
+    ret
+    .size _start, . - _start
+    .globl mulzero
+    .type mulzero, @function
+mulzero:
+    imull %esi, %edi
+    jo 1f
+    movl %edi, %eax
+    jz 1f
+    ret
+1:  ret
+    .size mulzero, . - mulzero
+    .globl skipped
+    .type skipped, @function
+skipped:
+    jmp 2f
+    imull %esi, %edi
+    jz 2f
+    nop
+2:  ret
+    .size skipped, . - skipped
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # goframe: Go's prologue for a frame of more than a page. It compares the
 # new stack pointer with g.stackguard0 at [r14+0x10] and calls morestack
 # rather than overrun the goroutine's stack, so the SUB that follows is not
@@ -1472,7 +1506,8 @@ EOF
 
 for f in finding clean bmi notrack census isanote perfunc target advisory \
          jccpad jccraw jccmixed canary canarysetup frameptr deadcmp regs \
-         consts inline fingerprint stackclash goframe align; do
+         consts inline fingerprint stackclash goframe undefflag \
+         align; do
     if ! cc -nostdlib -static -Wl,--build-id=none \
             -o "$dir/$f" "$dir/$f.s"; then
         echo "driver_test.sh: fixture build failed" >&2
@@ -1772,6 +1807,20 @@ expect '^unprobed stack allocation at offset: .*: sub rsp, 0x2000$' \
     "the two-page SUB named"
 run 0 -a security "$dir/goframe"
 reject 'unprobed stack allocation' "a Go frame behind its stack-bound check"
+
+# A branch on a flag IMUL leaves undefined is a correctness review item:
+# reported at the JZ, only under -a correctness or -a all, only in the
+# function a path reaches.
+run 0 "$dir/undefflag"
+reject 'undefined flag read' "correctness finding in the default scan"
+run 0 -a security "$dir/undefflag"
+reject 'undefined flag read' "correctness finding under -a security"
+run 1 -v -a correctness "$dir/undefflag"
+expect '^ +1 +undefined flag read$' "count of 1 for the undefined flag read"
+expect '^undefined flag read at offset: .*\(mulzero\+0x7\): jz ' \
+    "the JZ in mulzero named"
+run 1 -a all "$dir/undefflag"
+expect '^ +1 +undefined flag read$' "undefined flag read under -a all"
 
 # .plt and its variants are the dynamic linker's template, not compiler
 # output: one finding from .text by default, all three under -A. The

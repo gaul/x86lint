@@ -322,12 +322,12 @@ worse than a refusal.
 
 ## Finding classes (`-a`)
 
-Pass `-a advisory`, `-a security` or `-a all` (`--enable`) to report kinds of
+Pass `-a advisory`, `-a security`, `-a correctness` or `-a all` (`--enable`) to report kinds of
 finding the default scan withholds. Most checks state a verified byte-level
 rewrite: the replacement is equivalent, the tool proved the conditions, and
 applying it is mechanical. Those are the default, and they are what makes a
-non-zero exit mean "there is something here to fix". Two other kinds do not fit
-that description, and are reported only when asked for.
+non-zero exit mean "there is something here to fix". Three other kinds do not
+fit that description, and are reported only when asked for.
 
 * **advisory** is a real improvement whose fix the tool cannot verify or
   cannot even see. The SETcc zero-extension's rewrite belongs upstream of the
@@ -347,9 +347,17 @@ that description, and are reported only when asked for.
   than a page allocated without the probes of `-fstack-clash-protection`:
   the fix is a flag or a compiler, not these bytes. armlint keeps the same
   kind of finding behind its own `-a pac`.
+* **correctness** says the code is suspected wrong, where every other finding
+  says it is longer or slower than it need be. It holds one check, the
+  [undefined flag read](analyses.md#undefined-flag-read). A wrong accusation
+  costs more than a wrong size hint, so the class reports only in code that a
+  walk from a known entry reaches: offset 0, a function symbol or an
+  `ENDBR64`, then fall-through and direct branches. The linear sweep every
+  other check runs on also decodes the jump tables and constants a JIT lays
+  between its functions, and those bytes decode into exactly this pattern.
+  Code entered only through an indirect branch is therefore not checked.
 
-The bits are independent, so advisories can be asked for without review items
-or the other way round, and an unknown name is a usage error rather than a
+The bits are independent, so any class can be asked for without the others, and an unknown name is a usage error rather than a
 silent default. Enabling a class makes its findings count like any other,
 exit status included: you asked for them. On glibc the default scan reports
 7,130 findings and `-a advisory` reports 7,464, the difference being 194

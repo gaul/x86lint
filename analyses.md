@@ -1639,6 +1639,75 @@ stays in the default scan.*
 
 * `83F0 FF` instead of `F7D0` (XOR EAX, -1 -> NOT EAX, when flags are unused)
 
+## undefined flag read
+
+*Correctness class: reported only under `-a correctness` or `-a all`.*
+
+* `0FAFC1 7405` (IMUL EAX, ECX ; JZ) -- a branch on a flag the instruction
+  before it left undefined. `IMUL` and `MUL` define CF and OF and nothing
+  else; `DIV` and `IDIV` define no flag; `BSF` and `BSR` define only ZF; a
+  shift or rotate by more than one leaves OF undefined; `BT` leaves SF, PF and
+  OF undefined; `ANDN`, `BLSR` and `BZHI` leave PF undefined. A `Jcc`,
+  `SETcc`, `CMOVcc`, `ADC` or `SBB` that consumes one of those acts on
+  whatever the core left there, which the manuals do not promise and which
+  has differed between vendors. The finding is reported at the reader. It is
+  not a rewrite: the fix is a `TEST` or `CMP` the code generator left out,
+  and only its author knows of what.
+
+  The walk from the producer is straight-line and claims only what that
+  proves. A shift by `CL` produces nothing, because a zero count leaves the
+  flags as they were and the reader may be reading that older, defined
+  value. A flag any later instruction writes is dropped. A conditional
+  branch that reads none of the tracked flags is looked through along its
+  fall-through, so `imul ; jo slow ; jz zero` is found. A call, a return, an
+  unconditional jump or a direct branch target ends the walk. `PUSHF` and
+  `LAHF` save flags rather than act on them and are not readers.
+
+  The producer must also be code that a walk from a known entry reaches:
+  offset 0 of the section, a function symbol or an `ENDBR64`, then
+  fall-through and direct branches. Every other check runs on a linear
+  sweep, which also decodes the jump tables and constants a JIT lays down
+  between its functions, and a pointer or a double decodes into an `IMUL` or
+  a `DIV` with a `Jcc` behind it often enough. Without the gate
+  SpiderMonkey's JetStream 3 output gave 120 findings in 162M instructions,
+  all of them in the WebAssembly tiers and every one of them data. The cost
+  is that code entered only through an indirect branch is not checked.
+
+  Measured on 2026-12-05:
+
+  | Corpus | Instructions | Reached | Findings |
+  |---|---|---|---|
+  | 7,397 ELF files under `/usr/lib64`, `/usr/bin`, `/usr/libexec`, Go's tools and two Firefox builds | 878.5M | 84.1% | 10,626, all in one library |
+  | SpiderMonkey, JetStream 3: Baseline | 41.4M | 97.1% | 0 |
+  | SpiderMonkey, JetStream 3: Ion | 28.1M | 80.3% | 0 |
+  | SpiderMonkey, JetStream 3: WasmIon | 4.8M | 79.7% | 0 |
+  | SpiderMonkey, JetStream 3: RegExp | 2.0M | 84.0% | 0 |
+  | SpiderMonkey, JetStream 3: WasmBaseline | 54.6M | 0.0% | 0 |
+  | SpiderMonkey, JetStream 3: trampolines and stubs | 31.5M | 7.7% | 0 |
+  | V8, Octane: TurboFan and Maglev | 1.6M | 82.8% | 0 |
+  | 4,886 Fedora kernel modules | 22.9M | 21.3% | 0 |
+
+  Three rows are close to unchecked. A baseline-compiled WebAssembly
+  function opens with an indirect tiering jump to its own next instruction,
+  and a module is one symbol. The trampolines are one symbol per blob. A
+  kernel module is unlinked, so every call in it is a relocation the scan
+  masks, and the walk stops at each.
+
+  A clean result is evidence only if the walk does run: in the local libxul
+  it follows 16,890 producers that leave some flag undefined to a reader of
+  the flags they do define (`bt ; jnb`, `shr ; jz`, `mul ; jo`), and none of
+  them to a reader of the others.
+
+  The 10,626 findings are all in `libopenblaso-r0.3.34.so` (Fedora's
+  openblas-openmp 0.3.34), in 2,730 of its hand-written kernels for every
+  CPU from Prescott to Sapphire Rapids, and all one shape: `sar reg, N` with
+  N above one, then `jle`, as the loop-count test `if (n >> 5) <= 0`. `JLE`
+  reads ZF, SF and OF, and the manuals leave OF undefined after a shift by
+  more than one. It works because the cores clear it: on a Zen 5, 36M trials
+  with OF set or clear beforehand and counts of 2, 5, 9, 16 and 30 never left it set. The code
+  is correct on every CPU it has met and outside what either vendor
+  documents.
+
 ## unneeded explicit immediate
 
 * `C1D0 01` instead of `D1D0` (RCL EAX, 1)

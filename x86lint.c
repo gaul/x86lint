@@ -3411,6 +3411,11 @@ struct x86lint_summary {
     size_t *func_hits;
     size_t nofunc_hits;
     uint64_t base;
+
+    // Function entries in the buffer about to be scanned
+    // (x86lint_summary_set_entries): caller-owned buffer offsets.
+    const uint64_t *entry_offsets;
+    size_t nentry_offsets;
 };
 
 x86lint_summary *x86lint_summary_create(void)
@@ -3424,6 +3429,15 @@ void x86lint_summary_destroy(x86lint_summary *summary)
         free(summary->func_hits);
     }
     free(summary);
+}
+
+void x86lint_summary_set_entries(x86lint_summary *summary,
+                                 const uint64_t *offsets, size_t count)
+{
+    if (summary != NULL) {
+        summary->entry_offsets = offsets;
+        summary->nentry_offsets = offsets != NULL ? count : 0;
+    }
 }
 
 void x86lint_summary_set_functions(x86lint_summary *summary,
@@ -7658,8 +7672,9 @@ static const struct {
     {"rewrite",  X86LINT_CLASS_REWRITE},
     {"advisory", X86LINT_CLASS_ADVISORY},
     {"security", X86LINT_CLASS_SECURITY},
+    {"correctness", X86LINT_CLASS_CORRECTNESS},
     {"all",      X86LINT_CLASS_REWRITE | X86LINT_CLASS_ADVISORY |
-                 X86LINT_CLASS_SECURITY},
+                 X86LINT_CLASS_SECURITY | X86LINT_CLASS_CORRECTNESS},
 };
 
 const char *x86lint_class_name(uint32_t klass)
@@ -8096,6 +8111,232 @@ static bool flags_dead_past_jcc(const uint8_t *inst, size_t len, size_t after,
         }
     }
     return !flags_live_after_ext(inst, len, after, concerns, call_kills);
+}
+
+// The instruction starts a recursive-descent walk of the buffer reaches, as a
+// bitmap; NULL on allocation failure, which reached_at reads as nothing
+// reached. The walk starts at offset 0, at every function entry the caller
+// installed (x86lint_summary_set_entries, the driver's symbols) and at every
+// ENDBR64,
+// follows fall-through and direct branches and calls, and stops at an
+// unconditional jump, a return, a trap or an undecodable byte. Every seed is
+// one the binary announces; none is taken from the sweep's own decoding, so
+// a CALL or Jcc decoded out of data seeds nothing.
+//
+// This is the opposite approximation to the linear sweep the scan runs on.
+// The sweep decodes every byte, so a jump table, a constant pool or padding
+// that follows a JMP is decoded too, and yields instructions no path runs. A
+// rewrite finding there is harmless noise; a finding that says the code is
+// wrong is not, so undefined_flag_read reports only inside this map. What the
+// map misses is code entered only by an indirect branch without a landing
+// pad -- a switch case behind a notrack jump table, an exception landing pad,
+// a function in a symbol-less blob called only through a table -- and that
+// costs recall, never soundness. The map holds 84% of what the sweep decodes
+// across 7,397 Fedora binaries, 80% of SpiderMonkey's Ion output and 97% of
+// its Baseline output. It holds almost none of SpiderMonkey's
+// baseline-compiled WebAssembly, where every function opens with an indirect
+// tiering jump to its own next instruction and the module is one symbol, and
+// a fifth of an unlinked kernel module.
+static uint8_t *collect_reached(const uint8_t *inst, size_t len,
+                                const x86lint_summary *summary)
+{
+    uint8_t *reached = calloc((len + 7) / 8, 1);
+    size_t cap = 64, depth = 0;
+    size_t *work = malloc(cap * sizeof(*work));
+    if (reached == NULL || work == NULL) {
+        free(reached);
+        free(work);
+        return NULL;
+    }
+    work[depth++] = 0;
+    static const uint8_t endbr64[] = {0xF3, 0x0F, 0x1E, 0xFA};
+    size_t nentries = summary != NULL ? summary->nentry_offsets : 0;
+    for (size_t i = 1, e = 0; depth < cap; ++i) {
+        // The installed entries first, then the landing pads.
+        size_t seed;
+        if (e < nentries) {
+            if (summary->entry_offsets[e++] >= len) {
+                --i;
+                continue;
+            }
+            seed = (size_t) summary->entry_offsets[e - 1];
+            --i;
+        } else if (i + sizeof(endbr64) > len) {
+            break;
+        } else if (memcmp(inst + i, endbr64, sizeof(endbr64)) != 0) {
+            continue;
+        } else {
+            seed = i;
+        }
+        work[depth++] = seed;
+        if (depth == cap) {
+            size_t *grown = realloc(work, 2 * cap * sizeof(*work));
+            if (grown == NULL) {
+                break;
+            }
+            work = grown;
+            cap *= 2;
+        }
+    }
+
+    while (depth > 0) {
+        size_t offset = work[--depth];
+        while (offset < len &&
+               (reached[offset >> 3] & (1u << (offset & 7))) == 0) {
+            xed_decoded_inst_t xedd;
+            decode_init(&xedd);
+            if (xed_decode(&xedd, inst + offset, len - offset) !=
+                    XED_ERROR_NONE) {
+                break;
+            }
+            reached[offset >> 3] |= (uint8_t) (1u << (offset & 7));
+            size_t next = offset + xed_decoded_inst_get_length(&xedd);
+            if (xed_decoded_inst_get_branch_displacement_width_bits(&xedd) !=
+                    0) {
+                int64_t target = (int64_t) next +
+                    xed_decoded_inst_get_branch_displacement(&xedd);
+                if (target >= 0 && (uint64_t) target < (uint64_t) len) {
+                    if (depth == cap) {
+                        size_t *grown =
+                            realloc(work, 2 * cap * sizeof(*work));
+                        if (grown == NULL) {
+                            free(work);
+                            free(reached);
+                            return NULL;
+                        }
+                        work = grown;
+                        cap *= 2;
+                    }
+                    work[depth++] = (size_t) target;
+                }
+            }
+            xed_category_enum_t category =
+                xed_decoded_inst_get_category(&xedd);
+            xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&xedd);
+            if (category == XED_CATEGORY_UNCOND_BR ||
+                category == XED_CATEGORY_RET ||
+                category == XED_CATEGORY_SYSRET ||
+                category == XED_CATEGORY_INTERRUPT ||
+                ic == XED_ICLASS_UD0 || ic == XED_ICLASS_UD1 ||
+                ic == XED_ICLASS_UD2 || ic == XED_ICLASS_HLT) {
+                break;
+            }
+            offset = next;
+        }
+    }
+    free(work);
+    return reached;
+}
+
+static bool reached_at(const uint8_t *reached, size_t offset)
+{
+    return reached != NULL &&
+        (reached[offset >> 3] & (1u << (offset & 7))) != 0;
+}
+
+// Correctness review item: an instruction that reads an arithmetic flag the
+// last instruction to write it left undefined. The SDM (and AMD's manual)
+// define no value for ZF/SF/PF after MUL and IMUL, for any flag after DIV and
+// IDIV, for CF/OF/SF/PF after BSF and BSR, for OF after a shift or rotate by
+// more than one, for PF after ANDN/BLSR/BZHI, and so on; a Jcc, SETcc, CMOVcc,
+// ADC or SBB consuming one acts on whatever the core happened to leave there,
+// which differs between vendors and generations. No compiler means to emit
+// that, so the pair is a code-generator bug, or hand-written assembly leaning
+// on what the cores of its day did (OpenBLAS's `sar reg, N ; jle`, the only
+// hits in a sweep of Fedora 45). Nothing here is a rewrite: the fix is a TEST or CMP
+// the generator forgot, and only its author knows of what.
+//
+// `producer` is the instruction ending at `next`. The walk runs forward from
+// there and reports the first instruction that reads a flag still undefined,
+// at that instruction. It claims only what straight-line code proves:
+//
+//   * The producer's flag write must be unconditional. A shift or rotate by
+//     CL, or by an immediate the mask reduces to zero, leaves every flag as
+//     it was when the count is zero, so the old -- defined -- value can reach
+//     the reader; XED marks those may_write and they produce nothing here.
+//   * A flag any later instruction writes, defines or leaves undefined is
+//     dropped. Defined, it is no longer the producer's; undefined again, it
+//     belongs to that instruction's own walk, which is what keeps one reader
+//     from being reported twice. A may_write instruction is treated the same
+//     way, conservatively.
+//   * A conditional branch that reads none of the tracked flags is looked
+//     through along its fall-through, which is a real path: `imul ; jo slow ;
+//     jz zero` reads an undefined ZF whenever the multiply does not overflow.
+//   * Any other control transfer ends the walk: a call or return hands over
+//     flags no ABI defines, and an unconditional jump leaves the buffer's
+//     straight line.
+//   * A direct branch target after the producer ends it too. The fall-through
+//     into such a label is still a path, but the reader there was written for
+//     the flags its other predecessors set, and when the "producer" is really
+//     padding or data ahead of the label there is no such path at all.
+//   * The producer must be code some path reaches (collect_reached, which
+//     the dispatcher consults). A linear sweep also decodes the jump tables
+//     and constants a JIT lays down between its functions, and a pointer or
+//     a double decodes into an IMUL or a DIV with a Jcc behind it often
+//     enough: 120 times in 162M instructions of SpiderMonkey's JetStream 3
+//     output, every one of them data.
+//   * PUSHF and LAHF read every flag in order to save it, not to act on it,
+//     so they are not readers; neither is a REP-prefixed string compare,
+//     whose ZF read is of the flag its own previous iteration wrote.
+//
+// AF is not tracked, as nowhere in this file: nothing in 64-bit mode but
+// LAHF and PUSHF reads it.
+static bool undefined_flag_read(const uint8_t *inst, size_t len,
+                                const uint8_t *branch_targets, size_t next,
+                                const xed_decoded_inst_t *producer,
+                                xed_decoded_inst_t *reader,
+                                size_t *reader_offset)
+{
+    const int MAX_LOOKAHEAD = 16;
+    const xed_simple_flag_t *pfi = xed_decoded_inst_get_rflags_info(producer);
+    if (pfi == NULL || xed_simple_flag_get_may_write(pfi)) {
+        return false;
+    }
+    uint32_t undefined =
+        flag_set_to_mask(xed_simple_flag_get_undefined_flag_set(pfi));
+
+    size_t offset = next;
+    for (int step = 0; step < MAX_LOOKAHEAD && offset < len && undefined != 0;
+         ++step) {
+        if (branch_target_in(branch_targets, offset, offset + 1)) {
+            return false;
+        }
+        decode_init(reader);
+        if (xed_decode(reader, inst + offset, len - offset) != XED_ERROR_NONE) {
+            return false;
+        }
+        xed_category_enum_t category = xed_decoded_inst_get_category(reader);
+        if (category == XED_CATEGORY_RET ||
+            category == XED_CATEGORY_CALL ||
+            category == XED_CATEGORY_UNCOND_BR ||
+            category == XED_CATEGORY_SYSCALL ||
+            category == XED_CATEGORY_SYSRET ||
+            category == XED_CATEGORY_INTERRUPT) {
+            return false;
+        }
+        const xed_simple_flag_t *fi = xed_decoded_inst_get_rflags_info(reader);
+        if (fi != NULL) {
+            xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(reader);
+            bool saves = ic == XED_ICLASS_PUSHF || ic == XED_ICLASS_PUSHFD ||
+                         ic == XED_ICLASS_PUSHFQ || ic == XED_ICLASS_LAHF;
+            bool rep = xed_operand_values_has_real_rep(
+                xed_decoded_inst_operands_const(reader));
+            if (rep) {
+                return false;
+            }
+            if (!saves &&
+                (flag_set_to_mask(xed_simple_flag_get_read_flag_set(fi)) &
+                 undefined) != 0) {
+                *reader_offset = offset;
+                return true;
+            }
+            undefined &=
+                ~(flag_set_to_mask(xed_simple_flag_get_written_flag_set(fi)) |
+                  flag_set_to_mask(xed_simple_flag_get_undefined_flag_set(fi)));
+        }
+        offset += xed_decoded_inst_get_length(reader);
+    }
+    return false;
 }
 
 // The window checks whose producer sets SF/ZF/PF exactly as the TEST would
@@ -15232,6 +15473,12 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
     uint8_t *branch_targets =
         collect_branch_targets(inst, len, &backward_targets, &call_targets);
 
+    // The instructions a path provably reaches, for the one finding that
+    // calls the code wrong rather than long (see collect_reached). Built only
+    // when that class is asked for.
+    uint8_t *reached = (classes & X86LINT_CLASS_CORRECTNESS) != 0
+        ? collect_reached(inst, len, summary) : NULL;
+
     // What each recently accessed frame slot holds (see frame_step), and the
     // next installed function whose start is a function entry for it.
     struct frame_table frame_table;
@@ -15357,6 +15604,19 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             since_stack_bound > GO_STACK_BOUND_GAP) {
             emit_finding(&sink, "unprobed stack allocation", offset, &xedd,
                 inst + offset);
+            ++errors;
+        }
+        // Correctness review item: a flag this instruction leaves undefined
+        // is read before anything rewrites it. Reported at the reader. See
+        // undefined_flag_read.
+        xed_decoded_inst_t flag_reader;
+        size_t flag_reader_offset;
+        if ((classes & X86LINT_CLASS_CORRECTNESS) != 0 &&
+            reached_at(reached, offset) &&
+            undefined_flag_read(inst, len, branch_targets, next, &xedd,
+                                &flag_reader, &flag_reader_offset)) {
+            emit_finding(&sink, "undefined flag read", flag_reader_offset,
+                &flag_reader, inst + flag_reader_offset);
             ++errors;
         }
         if (is_go_stack_bound_check(&xedd)) {
@@ -16040,6 +16300,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
     free(backward_targets);
     free(call_targets);
     free(branch_targets);
+    free(reached);
     return errors;
 }
 

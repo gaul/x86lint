@@ -2977,7 +2977,7 @@ static const struct option_spec options[] = {
     {OPT_TUNE, "-t", "--tune", "TARGET",
      "generic, sandybridge, skylake, icelake, zen or silvermont"},
     {OPT_ENABLE, "-a", "--enable", "KIND",
-     "also report advisory, security or all finding classes"},
+     "also report advisory, security, correctness or all findings"},
     {OPT_HELP, "-h", "--help", NULL,
      "print this help"},
 };
@@ -5086,9 +5086,31 @@ static int lint_file(const char *path)
         }
         jctx.section = sec_name;
 
+        // The function symbols that start in this section, for the one
+        // class of finding confined to code reachable from an entry.
+        uint64_t *entries = NULL;
+        if (funcs != NULL && (classes & X86LINT_CLASS_CORRECTNESS) != 0) {
+            size_t count;
+            size_t first = funcs_in_section(funcs, nfuncs, &shdr, i,
+                by_shndx, &count);
+            entries = malloc((count != 0 ? count : 1) * sizeof(*entries));
+            size_t nentries = 0;
+            for (size_t s = 0; entries != NULL && s < count; ++s) {
+                const struct func_sym *fs = &funcs[first + s];
+                if (by_shndx ? fs->shndx == i
+                             : fs->value >= shdr.sh_addr) {
+                    entries[nentries++] =
+                        by_shndx ? fs->value : fs->value - shdr.sh_addr;
+                }
+            }
+            x86lint_summary_set_entries(summary, entries, nentries);
+        }
+
         int n = check_instructions(buf, shdr.sh_size, shdr.sh_addr, verbose,
             summary, extensions, target, classes,
             json ? json_finding : NULL, json ? &jctx : NULL);
+        x86lint_summary_set_entries(summary, NULL, 0);
+        free(entries);
         if (n < 0) {
             goto out;
         }
@@ -5588,7 +5610,7 @@ int main(int argc, char **argv)
             uint32_t klass;
             if (!x86lint_class_parse(value, &klass)) {
                 fprintf(stderr, "%s: unknown --enable class '%s' (known: "
-                    "advisory, security, all)\n", argv[0], value);
+                    "advisory, security, correctness, all)\n", argv[0], value);
                 return 2;
             }
             classes |= klass;

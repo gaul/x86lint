@@ -121,7 +121,7 @@ static int count_findings_target(const uint8_t *inst, size_t len,
                                X86LINT_CLASS_REWRITE);
 }
 
-// Every class enabled, for the advisory and security rows: those are opt-in
+// Every class enabled, for the advisory, security and correctness rows: those are opt-in
 // in the driver, so a fixture asserting one has to opt in too.
 static int count_findings_all_classes(const uint8_t *inst, size_t len,
                                       const char *name, int *total_out,
@@ -130,7 +130,8 @@ static int count_findings_all_classes(const uint8_t *inst, size_t len,
     return count_findings_full(inst, len, name, total_out, extensions,
                                X86LINT_TARGET_GENERIC,
                                X86LINT_CLASS_REWRITE | X86LINT_CLASS_ADVISORY |
-                               X86LINT_CLASS_SECURITY);
+                               X86LINT_CLASS_SECURITY |
+                               X86LINT_CLASS_CORRECTNESS);
 }
 
 static int count_findings(const uint8_t *inst, size_t len, const char *name,
@@ -902,6 +903,192 @@ static void check_notrack_call_test(void)
         0x3E, 0xFF, 0xD0,  // notrack call rax
     };
     ASSERT_FINDINGS_CLASSES(notrack_call, "IBT-bypassing NOTRACK call", 1);
+}
+
+// A flag read after the last instruction to write it left it undefined: the
+// correctness class's one finding, reported at the reader. Each fixture ends
+// in two RETs so its branches have a target that is not the next instruction.
+static void undefined_flag_read_test(void)
+{
+    const char *name = "undefined flag read";
+
+    // IMUL defines CF and OF and nothing else.
+    static const uint8_t imul_jz[] = {
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0x74, 0x01,        // jz +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(imul_jz, name, 1);
+    // Opt-in: the default scan says nothing.
+    ASSERT_FINDINGS(imul_jz, name, 0);
+    static const uint8_t imul_jo[] = {
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0x70, 0x01,        // jo +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(imul_jo, name, 0);
+
+    // The motivating shape: an overflow check that is fine, then a zero
+    // check on the same flags. The walk looks through the JO and the MOV.
+    static const uint8_t imul_jo_jz[] = {
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0x70, 0x05,        // jo +5
+        0x89, 0xC2,        // mov edx, eax
+        0x74, 0x01,        // jz +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(imul_jo_jz, name, 1);
+
+    // A TEST between them defines every flag again.
+    static const uint8_t imul_test_jz[] = {
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0x85, 0xD2,        // test edx, edx
+        0x74, 0x01,        // jz +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(imul_test_jz, name, 0);
+
+    // SETcc and CMOVcc read as a branch does.
+    static const uint8_t imul_setz[] = {
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0x0F, 0x94, 0xC2,  // setz dl
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(imul_setz, name, 1);
+    static const uint8_t imul_cmovs[] = {
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0x0F, 0x48, 0xD6,  // cmovs edx, esi
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(imul_cmovs, name, 1);
+
+    // DIV leaves every flag undefined; SBB reads CF.
+    static const uint8_t div_sbb[] = {
+        0xF7, 0xF1,        // div ecx
+        0x19, 0xD2,        // sbb edx, edx
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(div_sbb, name, 1);
+
+    // A shift by more than one leaves OF undefined and defines the rest, so
+    // JL (SF != OF) reads it and JB (CF) does not. By one, OF is defined.
+    static const uint8_t shl5_jl[] = {
+        0xC1, 0xE2, 0x05,  // shl edx, 5
+        0x7C, 0x01,        // jl +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(shl5_jl, name, 1);
+    static const uint8_t shl5_jb[] = {
+        0xC1, 0xE2, 0x05,  // shl edx, 5
+        0x72, 0x01,        // jb +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(shl5_jb, name, 0);
+    static const uint8_t sar1_jl[] = {
+        0xD1, 0xFA,        // sar edx, 1
+        0x7C, 0x01,        // jl +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(sar1_jl, name, 0);
+    // By CL the count may be zero, which leaves the flags as they were: the
+    // reader may be reading a defined value from before the shift.
+    static const uint8_t shlcl_jo[] = {
+        0xD3, 0xE2,        // shl edx, cl
+        0x70, 0x01,        // jo +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(shlcl_jo, name, 0);
+
+    // BSF defines ZF, the flag its users test, and no other.
+    static const uint8_t bsf_jz[] = {
+        0x0F, 0xBC, 0xC1,  // bsf eax, ecx
+        0x74, 0x01,        // jz +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(bsf_jz, name, 0);
+    static const uint8_t bsf_js[] = {
+        0x0F, 0xBC, 0xC1,  // bsf eax, ecx
+        0x78, 0x01,        // js +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(bsf_js, name, 1);
+
+    // One reader, one finding: IMUL's undefined SF ends at the BSF, which
+    // leaves it undefined on its own account.
+    static const uint8_t imul_bsf_js[] = {
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0x0F, 0xBC, 0xC1,  // bsf eax, ecx
+        0x78, 0x01,        // js +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(imul_bsf_js, name, 1);
+
+    // PUSHF and LAHF save the flags; they do not act on them.
+    static const uint8_t imul_pushf[] = {
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0x9C,              // pushfq
+        0x9F,              // lahf
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(imul_pushf, name, 0);
+
+    // A REP-prefixed compare reads the ZF its own last iteration wrote.
+    static const uint8_t imul_repe[] = {
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0xF3, 0xA6,        // repe cmpsb
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(imul_repe, name, 0);
+
+    // A call hands over flags no ABI defines, and ends the walk.
+    static const uint8_t imul_call_jz[] = {
+        0x0F, 0xAF, 0xC1,              // imul eax, ecx
+        0xE8, 0x10, 0x00, 0x00, 0x00,  // call +0x10
+        0x74, 0x01,                    // jz +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(imul_call_jz, name, 0);
+
+    // A reader that is itself a branch target was written for the flags its
+    // other predecessor set.
+    static const uint8_t label_at_reader[] = {
+        0x85, 0xD2,        // test edx, edx
+        0x74, 0x03,        // jz +3, onto the second jz
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0x74, 0x01,        // jz +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(label_at_reader, name, 0);
+
+    // Bytes no path reaches are not code: the same pair behind a RET, with
+    // nothing branching to it, is a jump table or a constant as far as the
+    // scan can tell.
+    static const uint8_t unreached[] = {
+        0xC3,              // ret
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0x74, 0x01,        // jz +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(unreached, name, 0);
+    // An ENDBR64 is an entry the bytes announce.
+    static const uint8_t endbr_entry[] = {
+        0xC3,                    // ret
+        0xF3, 0x0F, 0x1E, 0xFA,  // endbr64
+        0x0F, 0xAF, 0xC1,        // imul eax, ecx
+        0x74, 0x01,              // jz +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(endbr_entry, name, 1);
+    // So is the target of a branch in reached code.
+    static const uint8_t branched_to[] = {
+        0x85, 0xD2,        // test edx, edx
+        0x74, 0x01,        // jz +1, onto the imul
+        0xC3,              // ret
+        0x0F, 0xAF, 0xC1,  // imul eax, ecx
+        0x74, 0x01,        // jz +1
+        0xC3, 0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(branched_to, name, 1);
 }
 
 // sub rsp, imm above a page: a frame allocated without the page-at-a-time
@@ -11551,6 +11738,7 @@ int main(int argc, char *argv[])
     check_rep_ret_test();
     check_notrack_call_test();
     check_unprobed_stack_allocation_test();
+    undefined_flag_read_test();
     check_xchg_accumulator_test();
     check_oversized_branch_test();
     check_mov_self_test();

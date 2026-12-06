@@ -392,6 +392,15 @@ typedef struct {
     const char *name;
 } x86lint_func_range;
 
+// Name the function entries in the buffer the next check_instructions call
+// scans, as offsets into that buffer, in any order. Only the correctness
+// class uses them: its findings are confined to code a walk from a known
+// entry reaches, and offset 0 and the ENDBR64 landing pads are the only
+// entries the bytes announce on their own. `offsets` is borrowed and must
+// outlive the scan; NULL/0 (the default) installs none.
+void x86lint_summary_set_entries(x86lint_summary *summary,
+                                 const uint64_t *offsets, size_t count);
+
 // Install the function ranges consulted when a finding is tallied: each
 // finding's address (the scan's vaddr plus the finding's offset) is
 // looked up here, verbose finding lines gain a "(name+0xoff)" suffix,
@@ -942,13 +951,19 @@ enum x86lint_target {
 // patch. So is the unprobed stack allocation, whose fix is a flag or a
 // compiler. armlint keeps the same kind behind its own opt-in flag (-a pac).
 //
-// The bits are independent, so a caller can ask for advisories without
-// security review items or the other way round. Enabling a class makes its
+// A correctness finding says the code is suspected wrong rather than long: a
+// read of a flag the last writer left undefined. It is reported only in code
+// a walk from a known entry reaches (x86lint_summary_set_entries), since the
+// linear sweep also decodes data, and data decodes into that pattern.
+//
+// The bits are independent, so a caller can ask for any class without the
+// others. Enabling a class makes its
 // findings count like any other, exit status included: you asked for them.
 enum x86lint_classes {
     X86LINT_CLASS_REWRITE = 1u << 0,   // the default; a verified rewrite
     X86LINT_CLASS_ADVISORY = 1u << 1,  // a fix the tool cannot verify
     X86LINT_CLASS_SECURITY = 1u << 2,  // a review item, not a rewrite
+    X86LINT_CLASS_CORRECTNESS = 1u << 3,  // a suspected bug in the code
 };
 
 // The name accepted by the driver's -a, or NULL for an unknown class.

@@ -109,6 +109,7 @@ with the corpus populations that argue for or against each, live in
 | [suboptimal SUB reg, reg](analyses.md#suboptimal-sub-reg-reg) | `XOR reg, reg`, which every core recognizes as independent |
 | [suboptimal VEX operand order](analyses.md#suboptimal-vex-operand-order) | swap the sources, or the other-direction move, for the two-byte VEX prefix |
 | [suboptimal XOR immediate](analyses.md#suboptimal-xor-immediate) | `NOT`, while the flags are dead |
+| [undefined flag read](analyses.md#undefined-flag-read) | review item: a branch, `SETcc`, `CMOVcc`, `ADC` or `SBB` reads a flag its last writer left undefined |
 | [unneeded explicit immediate](analyses.md#unneeded-explicit-immediate) | the implied-operand form |
 | [unneeded explicit register](analyses.md#unneeded-explicit-register) | the accumulator form |
 | [unneeded LOCK prefix on XCHG](analyses.md#unneeded-lock-prefix-on-xchg) | drop the prefix; `XCHG` with memory is already atomic |
@@ -337,11 +338,13 @@ applies at once, so it reports the rewrites that pay on every core and
 withholds the ones that only sometimes do.
 [Tuning targets](design.md#tuning-targets--t) lists the rewrites it decides.
 
-Pass `-a advisory`, `-a security` or `-a all` (`--enable`) to report the
-finding classes the default scan withholds. The default reports only
-verified rewrites. An **advisory** finding is a real improvement whose fix
-the tool cannot verify; a **security** finding is a review item, such as a
-NOTRACK call or an unprobed stack allocation, rather than a rewrite.
+Pass `-a advisory`, `-a security`, `-a correctness` or `-a all` (`--enable`)
+to report the finding classes the default scan withholds. The default reports
+only verified rewrites. An **advisory** finding is a real improvement whose
+fix the tool cannot verify; a **security** finding is a review item, such as a
+NOTRACK call or an unprobed stack allocation, rather than a rewrite; a
+**correctness** finding says the code looks wrong rather than long, which so
+far means a read of a flag the previous writer left undefined.
 [Finding classes](design.md#finding-classes--a) says which checks are in
 each and why.
 

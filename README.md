@@ -422,13 +422,13 @@ distribution surveys, built with `XED_PATH=/path/to/xed make tools`.
 
 ## Found with x86lint
 
-Compiler changes whose commit message credits x86lint:
+Commits that credit x86lint, by project:
 
-* Firefox (SpiderMonkey): [commits](https://github.com/mozilla-firefox/firefox/search?q=x86lint&type=commits)
-* Go: [commits](https://github.com/golang/go/search?q=x86lint&type=commits)
-* LLVM: [commits](https://github.com/llvm/llvm-project/search?q=x86lint&type=commits)
-* V8: [commits](https://github.com/v8/v8/search?q=x86lint&type=commits)
-* WebKit (JavaScriptCore): [commits](https://github.com/WebKit/WebKit/search?q=x86lint&type=commits)
+* [Firefox (SpiderMonkey)](https://github.com/mozilla-firefox/firefox/search?q=x86lint&type=commits)
+* [Go](https://github.com/golang/go/search?q=x86lint&type=commits)
+* [LLVM](https://github.com/llvm/llvm-project/search?q=x86lint&type=commits)
+* [V8](https://github.com/v8/v8/search?q=x86lint&type=commits)
+* [WebKit (JavaScriptCore)](https://github.com/WebKit/WebKit/search?q=x86lint&type=commits)
 
 ## References
 

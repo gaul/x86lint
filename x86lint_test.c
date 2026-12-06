@@ -1091,6 +1091,138 @@ static void undefined_flag_read_test(void)
     ASSERT_FINDINGS_CLASSES(branched_to, name, 1);
 }
 
+// A function's unwind table held against its code: a finding where a CALL is
+// made with the table's CFA offset out of step with RSP.
+static int unwind_findings(const uint8_t *code, size_t len,
+                           const x86lint_cfa_row *rows, size_t nrows)
+{
+    return x86lint_unwind_check(code, len, 0x1000, 0, len, rows, nrows,
+                                false, NULL, NULL, NULL);
+}
+
+static void unwind_check_test(void)
+{
+    // push rbx ; call ; pop rbx ; ret, the call's target being the RET.
+    static const uint8_t push_call[] = {
+        0x53,                          // 0x1000 push rbx
+        0xE8, 0x01, 0x00, 0x00, 0x00,  // 0x1001 call 0x1007
+        0x5B,                          // 0x1006 pop rbx
+        0xC3,                          // 0x1007 ret
+    };
+    // The table follows the push: nothing to say.
+    static const x86lint_cfa_row exact[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP},
+        {0x1007, 8, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(push_call, sizeof(push_call), exact, 3) == 0);
+    // The table missed it: the call is made 8 bytes deeper than it says.
+    static const x86lint_cfa_row missed[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(push_call, sizeof(push_call), missed, 1) == 1);
+    // A table that adjusts the wrong way is as wrong.
+    static const x86lint_cfa_row wrong_way[] = {
+        {0x1000, 16, X86LINT_CFA_RSP},
+        {0x1001, 8, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(push_call, sizeof(push_call), wrong_way, 2) == 1);
+    // A frame-pointer CFA does not move with RSP, and is not followed.
+    static const x86lint_cfa_row by_rbp[] = {
+        {0x1000, 16, X86LINT_CFA_OTHER},
+    };
+    assert(unwind_findings(push_call, sizeof(push_call), by_rbp, 1) == 0);
+
+    // sub rsp, 0x18 and lea rsp, [rsp+0x18] count as the PUSH does.
+    static const uint8_t sub_call[] = {
+        0x48, 0x83, 0xEC, 0x18,        // 0x1000 sub rsp, 0x18
+        0xE8, 0x05, 0x00, 0x00, 0x00,  // 0x1004 call 0x100e
+        0x48, 0x8D, 0x64, 0x24, 0x18,  // 0x1009 lea rsp, [rsp+0x18]
+        0xC3,                          // 0x100e ret
+    };
+    static const x86lint_cfa_row sub_exact[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1004, 32, X86LINT_CFA_RSP},
+        {0x100e, 8, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(sub_call, sizeof(sub_call), sub_exact, 3) == 0);
+    static const x86lint_cfa_row sub_short[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1004, 24, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(sub_call, sizeof(sub_call), sub_short, 2) == 1);
+
+    // A table that goes stale across the epilogue breaks nothing that
+    // unwinds from a call site, and is the way such tables were written.
+    static const uint8_t epilogue[] = {
+        0x53,                          // 0x1000 push rbx
+        0xE8, 0x02, 0x00, 0x00, 0x00,  // 0x1001 call 0x1008
+        0x5B,                          // 0x1006 pop rbx
+        0xC3,                          // 0x1007 ret
+        0xC3,                          // 0x1008 ret
+    };
+    static const x86lint_cfa_row stale[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(epilogue, sizeof(epilogue), stale, 2) == 0);
+
+    // After a call the next row is taken at its word: the call may not
+    // return, and the row behind it may describe another block.
+    static const uint8_t after_call[] = {
+        0xE8, 0x07, 0x00, 0x00, 0x00,  // 0x1000 call 0x100c
+        0x90,                          // 0x1005 nop
+        0xE8, 0x01, 0x00, 0x00, 0x00,  // 0x1006 call 0x100c
+        0xC3,                          // 0x100b ret
+        0xC3,                          // 0x100c ret
+    };
+    static const x86lint_cfa_row new_block[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1005, 48, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(after_call, sizeof(after_call), new_block, 2) == 0);
+
+    // LEAVE sets RSP from RBP: no constant, so the row after it is a fresh
+    // start too.
+    static const uint8_t leave_call[] = {
+        0x53,                          // 0x1000 push rbx
+        0xC9,                          // 0x1001 leave
+        0xE8, 0x01, 0x00, 0x00, 0x00,  // 0x1002 call 0x1008
+        0xC3,                          // 0x1007 ret
+        0xC3,                          // 0x1008 ret
+    };
+    assert(unwind_findings(leave_call, sizeof(leave_call), missed, 1) == 0);
+
+    // GCC opens a cold fragment's FDE on the padding byte before it, under
+    // the entry rule; the fragment's own row starts one byte in.
+    static const uint8_t cold[] = {
+        0x90,                          // 0x1000 nop
+        0xE8, 0x01, 0x00, 0x00, 0x00,  // 0x1001 call 0x1007
+        0xC3,                          // 0x1006 ret
+        0xC3,                          // 0x1007 ret
+    };
+    static const x86lint_cfa_row cold_rows[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 48, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(cold, sizeof(cold), cold_rows, 2) == 0);
+
+    // Bytes no path reaches supply no PUSH: the same pair behind a JMP is
+    // a table as far as the walk can tell.
+    static const uint8_t skipped[] = {
+        0xEB, 0x06,                    // 0x1000 jmp 0x1008
+        0x53,                          // 0x1002 push rbx
+        0xE8, 0x00, 0x00, 0x00, 0x00,  // 0x1003 call 0x1008
+        0xC3,                          // 0x1008 ret
+    };
+    assert(unwind_findings(skipped, sizeof(skipped), missed, 1) == 0);
+
+    // No table, no finding; a range outside the buffer is refused.
+    assert(unwind_findings(push_call, sizeof(push_call), NULL, 0) == 0);
+    assert(x86lint_unwind_check(push_call, sizeof(push_call), 0x1000, 4, 100,
+                                missed, 1, false, NULL, NULL, NULL) == 0);
+}
+
 // sub rsp, imm above a page: a frame allocated without the page-at-a-time
 // probes of -fstack-clash-protection. Exactly a page is the probe loop's own
 // step; a negative immediate frees the stack; other registers, ESP, and the
@@ -11739,6 +11871,7 @@ int main(int argc, char *argv[])
     check_notrack_call_test();
     check_unprobed_stack_allocation_test();
     undefined_flag_read_test();
+    unwind_check_test();
     check_xchg_accumulator_test();
     check_oversized_branch_test();
     check_mov_self_test();

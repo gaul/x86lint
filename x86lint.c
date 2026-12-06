@@ -16304,6 +16304,196 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
     return errors;
 }
 
+// What an instruction does to RSP, when that is a constant: false when it
+// writes RSP in a way this does not follow (LEAVE, `mov rsp, rbp`, `and rsp,
+// -32`, a 16-bit push), true with *delta 0 when it does not write RSP at all.
+// CALL and RET are the caller's business.
+static bool rsp_delta(const xed_decoded_inst_t *xedd, int64_t *delta)
+{
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(xedd);
+    unsigned width = xed_decoded_inst_get_operand_width(xedd);
+    *delta = 0;
+    switch (ic) {
+    case XED_ICLASS_PUSH:
+    case XED_ICLASS_PUSHFQ:
+        *delta = -8;
+        return width == 64;
+    case XED_ICLASS_POPFQ:
+        *delta = 8;
+        return width == 64;
+    case XED_ICLASS_POP:
+        *delta = 8;
+        return width == 64 &&
+            xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0) != XED_REG_RSP;
+    case XED_ICLASS_ADD:
+    case XED_ICLASS_SUB:
+        if (xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0) == XED_REG_RSP &&
+            xed_decoded_inst_get_immediate_width(xedd) != 0 &&
+            xed_decoded_inst_number_of_memory_operands(xedd) == 0) {
+            int64_t imm = xed_decoded_inst_get_signed_immediate(xedd);
+            *delta = ic == XED_ICLASS_ADD ? imm : -imm;
+            return true;
+        }
+        break;
+    case XED_ICLASS_LEA:
+        if (xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0) == XED_REG_RSP) {
+            if (xed_decoded_inst_get_base_reg(xedd, 0) != XED_REG_RSP ||
+                xed_decoded_inst_get_index_reg(xedd, 0) != XED_REG_INVALID) {
+                return false;
+            }
+            *delta = xed_decoded_inst_get_memory_displacement_width(xedd, 0)
+                ? xed_decoded_inst_get_memory_displacement(xedd, 0) : 0;
+            return true;
+        }
+        break;
+    default:
+        break;
+    }
+    const xed_inst_t *xi = xed_decoded_inst_inst(xedd);
+    unsigned nops = xed_inst_noperands(xi);
+    for (unsigned i = 0; i < nops; ++i) {
+        const xed_operand_t *operand = xed_inst_operand(xi, i);
+        xed_operand_enum_t name = xed_operand_name(operand);
+        if ((!xed_operand_is_register(name) &&
+             !xed_operand_is_memory_addressing_register(name)) ||
+            !xed_operand_written(operand)) {
+            continue;
+        }
+        if (xed_get_largest_enclosing_register(
+                xed_decoded_inst_get_reg(xedd, name)) == XED_REG_RSP) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The row of a function's unwind table that covers `pc`, or NULL before the
+// first.
+static const x86lint_cfa_row *cfa_row_at(const x86lint_cfa_row *rows,
+                                         size_t nrows, uint64_t pc)
+{
+    size_t lo = 0, hi = nrows;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (rows[mid].pc <= pc) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo == 0 ? NULL : &rows[lo - 1];
+}
+
+// Correctness review item: a CALL made while the function's unwind table
+// places the canonical frame address somewhere the code does not. The table
+// says "CFA = RSP + N" for each pc; the code moves RSP by amounts that can be
+// read off it -- PUSH, POP, `add/sub rsp, imm`, `lea rsp, [rsp+d]` -- so
+// between two points on a fall-through path the two must change together.
+// Where they have not, and a call is made, anything that unwinds through
+// that call (an exception, a backtrace, a profiler's stack walk) reads the
+// return address and the saved registers from the wrong slots. The usual
+// cause is a stack adjustment with no CFI beside it: inline or hand-written
+// assembly, or a compiler pass that moved one without the other.
+//
+// The claim is deliberately the narrow one. A table may lag the code for an
+// instruction or two, or go stale across an epilogue, without breaking
+// anything that unwinds only from call sites, and tables are written that
+// way on purpose; those are not reported. What is:
+//
+//   * The comparison starts from a row the table is taken at its word for:
+//     the first instruction reached with a "RSP + N" row and no history.
+//     A NOP is never that instruction -- GCC starts a cold fragment's FDE one
+//     byte early, on the padding, under the CIE's entry rule.
+//   * History ends, and the next row is taken at its word again, after
+//     anything whose effect on RSP is not a constant (LEAVE, `mov rsp, rbp`,
+//     `and rsp, -32`), after a jump, return or trap, after a CALL -- which
+//     may not return, so the row behind it can belong to another block --
+//     and wherever the CFA is not RSP-based.
+//   * Only code a walk from the function's start reaches is compared (see
+//     collect_reached), so a jump table inside a function cannot supply a
+//     PUSH.
+//
+// The driver leaves out a table that marks the return address undefined:
+// _start, a thread's entry, the child side of clone. Nothing unwinds past
+// those, and their CFA means nothing.
+int x86lint_unwind_check(const uint8_t *inst, size_t len, uint64_t vaddr,
+                         size_t start, size_t flen,
+                         const x86lint_cfa_row *rows, size_t nrows,
+                         bool verbose, x86lint_summary *summary,
+                         x86lint_finding_fn on_finding, void *ctx)
+{
+    if (rows == NULL || nrows == 0 || start > len || flen > len - start) {
+        return 0;
+    }
+    struct finding_sink sink = {
+        .summary = summary,
+        .verbose = verbose,
+        .on_finding = on_finding,
+        .ctx = ctx,
+        .vaddr = vaddr,
+    };
+    if (summary != NULL) {
+        summary->base = vaddr;
+    }
+    const uint8_t *code = inst + start;
+    uint8_t *reached = collect_reached(code, flen, NULL);
+    int errors = 0;
+
+    // `depth` is the CFA's offset from RSP as the code makes it, counted from
+    // the last row taken at its word; `known` says there is such a row behind
+    // this instruction on a fall-through path.
+    bool known = false;
+    int64_t depth = 0;
+    for (size_t off = 0; off < flen;) {
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, code + off, flen - off) != XED_ERROR_NONE) {
+            known = false;
+            off += 1;
+            continue;
+        }
+        size_t next = off + xed_decoded_inst_get_length(&xedd);
+        if (!reached_at(reached, off)) {
+            known = false;
+            off = next;
+            continue;
+        }
+        const x86lint_cfa_row *row =
+            cfa_row_at(rows, nrows, vaddr + start + off);
+        xed_category_enum_t category = xed_decoded_inst_get_category(&xedd);
+        if (row == NULL || row->base != X86LINT_CFA_RSP) {
+            known = false;
+        } else if (!known && category != XED_CATEGORY_NOP &&
+                   category != XED_CATEGORY_WIDENOP) {
+            known = true;
+            depth = row->offset;
+        }
+        if (known && row->offset != depth &&
+            category == XED_CATEGORY_CALL) {
+            emit_finding(&sink, "unwind info mismatch", start + off, &xedd,
+                code + off);
+            ++errors;
+        }
+        xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&xedd);
+        int64_t delta;
+        if (category == XED_CATEGORY_CALL ||
+            category == XED_CATEGORY_UNCOND_BR ||
+            category == XED_CATEGORY_RET ||
+            category == XED_CATEGORY_SYSRET ||
+            category == XED_CATEGORY_INTERRUPT ||
+            ic == XED_ICLASS_UD0 || ic == XED_ICLASS_UD1 ||
+            ic == XED_ICLASS_UD2 || ic == XED_ICLASS_HLT ||
+            !rsp_delta(&xedd, &delta)) {
+            known = false;
+        } else if (known) {
+            depth -= delta;
+        }
+        off = next;
+    }
+    free(reached);
+    return errors;
+}
+
 // ---------------------------------------------------------------------------
 // The model differential: this file's hand-written instruction semantics
 // against XED's own records. See x86lint_model_check in x86lint.h for why it

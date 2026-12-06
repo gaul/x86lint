@@ -1785,3 +1785,64 @@ stays in the default scan.*
   reported; that gate took the go and compile binaries from 42 and 39
   findings to none. `LEA` or `ADD` of a negative immediate into RSP is not
   matched; no compiler in the corpus allocates that way.
+
+## unwind info mismatch
+
+*Correctness class: reported only under `-a correctness` or `-a all`.*
+
+* `53 E8 ...` (PUSH RBX ; CALL) under a table that still says `CFA = RSP+8`
+  -- a call made while the function's `.eh_frame` table places the canonical
+  frame address somewhere the code does not. The table gives "CFA = RSP + N"
+  for each pc. The code moves RSP by amounts that can be read off it: `PUSH`,
+  `POP`, `add`/`sub rsp, imm`, `lea rsp, [rsp+d]`. Between two points on a
+  fall-through path the two have to change together. Where they have not and
+  a call is made, whatever unwinds through that call -- an exception, a
+  backtrace, a profiler's stack walk -- reads the return address and the
+  saved registers from the wrong slots. The finding is reported at the call.
+  The usual cause is a stack adjustment with no CFI directive beside it, in
+  inline or hand-written assembly.
+
+  The claim is the narrow one on purpose. A table may lag the code by an
+  instruction, or go stale across an epilogue, without breaking anything
+  that unwinds only from call sites, and tables have long been written that
+  way; those are not reported. The comparison starts from a row the table is
+  taken at its word for, and starts again after anything whose effect on RSP
+  is not a constant (`LEAVE`, `mov rsp, rbp`, `and rsp, -32`), after a jump,
+  return or trap, and after every call, which may not return. A `NOP` never
+  starts it: GCC opens a cold fragment's FDE one byte early, on the padding,
+  under the entry rule. Only code a walk from the function's start reaches is
+  compared. A table that marks the return address undefined (`_start`, the
+  child side of glibc's `clone`) is left out, since nothing unwinds past it.
+
+  Two limits follow. A function whose CFA is RBP-based is not compared at
+  all, and Fedora builds with frame pointers: of 47.3M calls in the corpus
+  below, 14.0M (29.6%) are made under an RSP-based row with history behind
+  it, in 559 files. None of bash's 18,110 calls is among them; all of
+  libLLVM's 795,016 are. And a relocatable object's `.eh_frame` is
+  unrelocated, so `.o` files are skipped.
+
+  Measured on 2026-12-06 over 7,397 ELF files under `/usr/lib64`, `/usr/bin`,
+  `/usr/libexec`, Go's tools and two Firefox builds: 14 findings in 6 files,
+  each checked against `readelf --debug-dump=frames-interp`.
+
+  | File | Findings | What it is |
+  |---|---|---|
+  | `libmvec.so.1` (glibc 2.44) | 9 | wrong annotations in the vector-math wrappers |
+  | `libxul.so`, Fedora's and Mozilla's | 1 each | Breakpad's inline `clone`: the child pops its entry point and calls it on the new stack |
+  | `libmozjs-140.so` | 1 | `js::wasm::CallOnMainStack` loads RSP from memory, pushes twice and calls |
+  | `libpypy3.10-c.so`, `libpypy3.11-c.so` | 1 each | the stacklet switch, six pushes under a table with no rows at all |
+
+  The five outside glibc are stack switches written in inline assembly. The
+  tables are wrong there, as reported, and a backtrace taken inside the
+  callee stops or goes astray at that frame; whether to annotate them is the
+  project's call.
+
+  The nine in libmvec are plain mistakes of two kinds. `_ZGVbN4vv_atan2f_sse2`,
+  `hypotf` and `powf` do `push rbx ; sub rsp, 0x20` and annotate the SUB as
+  40 bytes, so the table reads `RSP+56` where the code is at `RSP+48`, and
+  stays 8 out until the return (`atan2f` read in full, the other two
+  assumed alike). The six AVX `sincos` wrappers, going by `_ZGVcN4vl8l8_sincos`,
+  do `push rbp ;
+  mov rbp, rsp ; and rsp, -32 ; sub rsp, 0x20 ; push rbx ; push r14` and keep
+  `CFA = RSP+16` throughout, never switching the CFA to RBP, so the table is
+  wrong from the AND onward.

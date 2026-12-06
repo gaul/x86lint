@@ -1126,6 +1126,67 @@ skipped:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# unwind: unwind tables held against the code. exact annotates its push;
+# missed makes the same call with the push unannotated, so its table is 8
+# bytes out at the call; stale only lets its table lapse across the epilogue,
+# which nothing unwinding from a call site notices; outermost marks its
+# return address undefined, as _start does, and has no caller to unwind to.
+cat >"$dir/unwind.s" <<'EOF'
+    .text
+    .globl _start
+    .type _start, @function
+_start:
+    .cfi_startproc
+    ret
+    .cfi_endproc
+    .size _start, . - _start
+    .globl exact
+    .type exact, @function
+exact:
+    .cfi_startproc
+    pushq %rbx
+    .cfi_adjust_cfa_offset 8
+    call _start
+    popq %rbx
+    .cfi_adjust_cfa_offset -8
+    ret
+    .cfi_endproc
+    .size exact, . - exact
+    .globl missed
+    .type missed, @function
+missed:
+    .cfi_startproc
+    pushq %rbx
+    call _start
+    popq %rbx
+    ret
+    .cfi_endproc
+    .size missed, . - missed
+    .globl stale
+    .type stale, @function
+stale:
+    .cfi_startproc
+    pushq %rbx
+    .cfi_adjust_cfa_offset 8
+    call _start
+    popq %rbx
+    ret
+    .cfi_endproc
+    .size stale, . - stale
+    .globl outermost
+    .type outermost, @function
+outermost:
+    .cfi_startproc
+    .cfi_undefined rip
+    pushq %rbx
+    call _start
+    popq %rbx
+    ret
+    .cfi_endproc
+    .size outermost, . - outermost
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # goframe: Go's prologue for a frame of more than a page. It compares the
 # new stack pointer with g.stackguard0 at [r14+0x10] and calls morestack
 # rather than overrun the goroutine's stack, so the SUB that follows is not
@@ -1507,7 +1568,7 @@ EOF
 for f in finding clean bmi notrack census isanote perfunc target advisory \
          jccpad jccraw jccmixed canary canarysetup frameptr deadcmp regs \
          consts inline fingerprint stackclash goframe undefflag \
-         align; do
+         unwind align; do
     if ! cc -nostdlib -static -Wl,--build-id=none \
             -o "$dir/$f" "$dir/$f.s"; then
         echo "driver_test.sh: fixture build failed" >&2
@@ -1821,6 +1882,24 @@ expect '^undefined flag read at offset: .*\(mulzero\+0x7\): jz ' \
     "the JZ in mulzero named"
 run 1 -a all "$dir/undefflag"
 expect '^ +1 +undefined flag read$' "undefined flag read under -a all"
+
+# A call made with the unwind table's CFA out of step with RSP is a
+# correctness review item, reported at the call: one of unwind's four calls.
+run 0 "$dir/unwind"
+reject 'unwind info mismatch' "correctness finding in the default scan"
+run 1 -v -a correctness "$dir/unwind"
+expect '^ +1 +unwind info mismatch$' "count of 1 for the unannotated push"
+expect '^unwind info mismatch at offset: .*\(missed\+0x1\): call ' \
+    "the call in missed named"
+if command -v python3 >/dev/null 2>&1; then
+    "$X86LINT" --json -a correctness "$dir/unwind" >"$dir/unwind.json" 2>/dev/null
+    python3 - "$dir/unwind.json" <<'PYEOF' || fail "--json unwind finding"
+import json, sys
+doc = json.load(open(sys.argv[1]))
+hits = [f for f in doc['findings'] if f['check'] == 'unwind info mismatch']
+assert len(hits) == 1 and hits[0]['function'] == 'missed', hits
+PYEOF
+fi
 
 # .plt and its variants are the dynamic linker's template, not compiler
 # output: one finding from .text by default, all three under -A. The

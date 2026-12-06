@@ -2411,6 +2411,404 @@ static size_t parse_eh_frame_fragments(const uint8_t *buf, uint64_t size,
     return nfdes;
 }
 
+// ==== unwind tables for the correctness class ==========================
+//
+// Each FDE's call-frame program run to a table of rows, pc -> where the
+// canonical frame address is, for x86lint_unwind_check to hold against the
+// code. Only the CFA is followed: the register rules are parsed past.
+
+struct unwind_fde {
+    uint64_t start;
+    uint64_t end;
+    size_t first_row;
+    size_t nrows;
+};
+
+struct unwind_tables {
+    struct unwind_fde *fdes;
+    size_t nfdes, fde_cap;
+    x86lint_cfa_row *rows;
+    size_t nrows, row_cap;
+};
+
+struct cfa_state {
+    uint64_t reg;
+    int64_t offset;
+    bool expr;          // a DW_CFA_def_cfa_expression is in force
+};
+
+static bool unwind_push_row(struct unwind_tables *t, uint64_t pc,
+                            const struct cfa_state *st)
+{
+    if (t->nrows == t->row_cap) {
+        size_t cap = t->row_cap != 0 ? 2 * t->row_cap : 1024;
+        x86lint_cfa_row *grown = realloc(t->rows, cap * sizeof(*grown));
+        if (grown == NULL) {
+            return false;
+        }
+        t->rows = grown;
+        t->row_cap = cap;
+    }
+    t->rows[t->nrows].pc = pc;
+    t->rows[t->nrows].offset = st->offset;
+    t->rows[t->nrows].base = !st->expr && st->reg == 7      // DWARF 7: rsp
+        ? X86LINT_CFA_RSP : X86LINT_CFA_OTHER;
+    t->nrows++;
+    return true;
+}
+
+// Run the call-frame instructions in buf[off, end). With `t` set, a row is
+// recorded for *loc each time the location advances, and the caller records
+// the last. False on anything unrecognized, and the FDE is then dropped:
+// a table half understood is worse than none.
+static bool run_cfa_program(const uint8_t *buf, uint64_t off, uint64_t end,
+                            uint64_t code_align, int64_t data_align,
+                            struct cfa_state *st, struct unwind_tables *t,
+                            uint64_t *loc)
+{
+    struct cfa_state stack[16];
+    size_t depth = 0;
+    while (off < end) {
+        uint8_t op = buf[off++];
+        uint64_t u, v;
+        int64_t sv;
+        uint64_t advance = 0;
+        bool advanced = false;
+        if ((op & 0xc0) == 0x40) {              // DW_CFA_advance_loc
+            advance = op & 0x3f;
+            advanced = true;
+        } else if ((op & 0xc0) == 0x80) {       // DW_CFA_offset
+            if (!read_uleb(buf, end, &off, &u)) {
+                return false;
+            }
+        } else if ((op & 0xc0) == 0xc0) {       // DW_CFA_restore
+        } else {
+            switch (op) {
+            case 0x00:                          // nop
+            case 0x2d:                          // GNU_window_save
+                break;
+            case 0x02:                          // advance_loc1
+                if (end - off < 1) {
+                    return false;
+                }
+                advance = buf[off];
+                off += 1;
+                advanced = true;
+                break;
+            case 0x03: {                        // advance_loc2
+                uint16_t a;
+                if (end - off < 2) {
+                    return false;
+                }
+                memcpy(&a, buf + off, 2);
+                off += 2;
+                advance = a;
+                advanced = true;
+                break;
+            }
+            case 0x04: {                        // advance_loc4
+                uint32_t a;
+                if (end - off < 4) {
+                    return false;
+                }
+                memcpy(&a, buf + off, 4);
+                off += 4;
+                advance = a;
+                advanced = true;
+                break;
+            }
+            case 0x07:                          // undefined
+                if (!read_uleb(buf, end, &off, &u)) {
+                    return false;
+                }
+                if (u == 16) {
+                    // The return address has no value: the outermost frame
+                    // (_start, a thread's entry, the child side of clone),
+                    // where unwinding stops and the CFA means nothing.
+                    return false;
+                }
+                break;
+            case 0x06:                          // restore_extended
+            case 0x08:                          // same_value
+            case 0x2e:                          // GNU_args_size
+                if (!read_uleb(buf, end, &off, &u)) {
+                    return false;
+                }
+                break;
+            case 0x05:                          // offset_extended
+            case 0x09:                          // register
+            case 0x14:                          // val_offset
+            case 0x2f:                          // GNU_negative_offset_extended
+                if (!read_uleb(buf, end, &off, &u) ||
+                    !read_uleb(buf, end, &off, &v)) {
+                    return false;
+                }
+                break;
+            case 0x11:                          // offset_extended_sf
+            case 0x15:                          // val_offset_sf
+                if (!read_uleb(buf, end, &off, &u) ||
+                    !read_sleb(buf, end, &off, &sv)) {
+                    return false;
+                }
+                break;
+            case 0x0a:                          // remember_state
+                if (depth == sizeof(stack) / sizeof(stack[0])) {
+                    return false;
+                }
+                stack[depth++] = *st;
+                break;
+            case 0x0b:                          // restore_state
+                if (depth == 0) {
+                    return false;
+                }
+                *st = stack[--depth];
+                break;
+            case 0x0c:                          // def_cfa
+                if (!read_uleb(buf, end, &off, &u) ||
+                    !read_uleb(buf, end, &off, &v) || v > INT64_MAX) {
+                    return false;
+                }
+                st->reg = u;
+                st->offset = (int64_t) v;
+                st->expr = false;
+                break;
+            case 0x12:                          // def_cfa_sf
+                if (!read_uleb(buf, end, &off, &u) ||
+                    !read_sleb(buf, end, &off, &sv)) {
+                    return false;
+                }
+                st->reg = u;
+                st->offset = sv * data_align;
+                st->expr = false;
+                break;
+            case 0x0d:                          // def_cfa_register
+                if (!read_uleb(buf, end, &off, &u) || st->expr) {
+                    return false;
+                }
+                st->reg = u;
+                break;
+            case 0x0e:                          // def_cfa_offset
+                if (!read_uleb(buf, end, &off, &u) || u > INT64_MAX ||
+                    st->expr) {
+                    return false;
+                }
+                st->offset = (int64_t) u;
+                break;
+            case 0x13:                          // def_cfa_offset_sf
+                if (!read_sleb(buf, end, &off, &sv) || st->expr) {
+                    return false;
+                }
+                st->offset = sv * data_align;
+                break;
+            case 0x0f:                          // def_cfa_expression
+                if (!read_uleb(buf, end, &off, &u) || u > end - off) {
+                    return false;
+                }
+                off += u;
+                st->expr = true;
+                break;
+            case 0x10:                          // expression
+            case 0x16:                          // val_expression
+                if (!read_uleb(buf, end, &off, &u) ||
+                    !read_uleb(buf, end, &off, &v) || v > end - off) {
+                    return false;
+                }
+                off += v;
+                break;
+            default:                            // set_loc and the unknown
+                return false;
+            }
+        }
+        if (advanced && t != NULL) {
+            if (!unwind_push_row(t, *loc, st)) {
+                return false;
+            }
+            *loc += advance * code_align;
+        }
+    }
+    return true;
+}
+
+static int unwind_fde_cmp(const void *a, const void *b)
+{
+    const struct unwind_fde *x = a, *y = b;
+    return x->start < y->start ? -1 : x->start > y->start;
+}
+
+// Walk .eh_frame as parse_eh_frame_fragments does, keeping what that one
+// reads past: each CIE's alignment factors and initial instructions, and
+// each FDE's program.
+static void parse_eh_frame_cfa(const uint8_t *buf, uint64_t size,
+                               uint64_t sec_vaddr, struct unwind_tables *t)
+{
+    struct cie {
+        uint64_t off;
+        uint64_t init_off, init_end;
+        uint64_t code_align;
+        int64_t data_align;
+        uint8_t enc;
+        bool z;
+    } *cies = NULL;
+    size_t ncies = 0, cie_cap = 0, last = 0;
+
+    uint64_t off = 0;
+    while (off + 8 <= size) {
+        uint32_t len32;
+        memcpy(&len32, buf + off, 4);
+        off += 4;
+        if (len32 == 0 || len32 == 0xffffffffu || len32 > size - off ||
+            len32 < 4) {
+            break;
+        }
+        uint64_t next = off + len32;
+        uint64_t id_off = off;
+        uint32_t id;
+        memcpy(&id, buf + off, 4);
+        off += 4;
+
+        if (id == 0) {
+            struct cie c = {id_off - 4, 0, 0, 1, 1, 0x00, false};
+            bool usable = off < next;
+            uint8_t version = usable ? buf[off++] : 0;
+            usable = usable && (version == 1 || version == 3 || version == 4);
+            const uint8_t *nul = usable ? memchr(buf + off, 0, next - off)
+                                        : NULL;
+            if (nul == NULL) {
+                off = next;
+                continue;
+            }
+            const char *aug = (const char *) buf + off;
+            off = (uint64_t) (nul - buf) + 1;
+            if (version == 4) {
+                if (next - off < 2 || buf[off + 1] != 0) {
+                    usable = false;
+                } else {
+                    off += 2;
+                }
+            }
+            uint64_t ra;
+            usable = usable && read_uleb(buf, next, &off, &c.code_align) &&
+                read_sleb(buf, next, &off, &c.data_align);
+            if (usable && version == 1) {
+                usable = off < next;
+                off++;
+            } else if (usable) {
+                usable = read_uleb(buf, next, &off, &ra);
+            }
+            if (usable && aug[0] == 'z') {
+                uint64_t aug_len;
+                c.z = true;
+                if (!read_uleb(buf, next, &off, &aug_len) ||
+                    aug_len > next - off) {
+                    usable = false;
+                }
+                uint64_t aug_end = off + (usable ? aug_len : 0);
+                for (const char *a = aug + 1; usable && *a != '\0'; ++a) {
+                    uint64_t ignored;
+                    switch (*a) {
+                    case 'R':
+                        usable = off < aug_end;
+                        if (usable) {
+                            c.enc = buf[off++];
+                        }
+                        break;
+                    case 'L':
+                        usable = off < aug_end;
+                        off++;
+                        break;
+                    case 'P':
+                        usable = off < aug_end;
+                        if (usable) {
+                            uint8_t penc = buf[off++];
+                            usable = read_eh_pointer(buf, aug_end, &off,
+                                penc & 0x7f, sec_vaddr + off, &ignored);
+                        }
+                        break;
+                    case 'S':
+                    case 'B':
+                        break;
+                    default:
+                        usable = false;
+                    }
+                }
+                off = aug_end;
+            } else if (usable && aug[0] != '\0') {
+                usable = false;
+            }
+            if (usable) {
+                c.init_off = off;
+                c.init_end = next;
+                if (ncies == cie_cap) {
+                    size_t cap = cie_cap != 0 ? 2 * cie_cap : 16;
+                    struct cie *grown = realloc(cies, cap * sizeof(*grown));
+                    if (grown == NULL) {
+                        break;
+                    }
+                    cies = grown;
+                    cie_cap = cap;
+                }
+                cies[ncies++] = c;
+            }
+        } else if ((uint64_t) id <= id_off) {
+            uint64_t cie_off = id_off - id;
+            const struct cie *c = NULL;
+            if (last < ncies && cies[last].off == cie_off) {
+                c = &cies[last];
+            } else {
+                for (size_t k = 0; k < ncies; ++k) {
+                    if (cies[k].off == cie_off) {
+                        c = &cies[k];
+                        last = k;
+                        break;
+                    }
+                }
+            }
+            uint64_t loc, range, aug_len;
+            if (c != NULL &&
+                read_eh_pointer(buf, next, &off, c->enc, sec_vaddr + off,
+                                &loc) &&
+                read_eh_pointer(buf, next, &off, c->enc & 0x0f,
+                                sec_vaddr + off, &range) &&
+                range != 0 && range < UINT64_MAX - loc &&
+                (!c->z || (read_uleb(buf, next, &off, &aug_len) &&
+                           aug_len <= next - off))) {
+                if (c->z) {
+                    off += aug_len;
+                }
+                struct cfa_state st = {0, 0, true};
+                size_t first = t->nrows;
+                uint64_t cur = loc;
+                if (run_cfa_program(buf, c->init_off, c->init_end,
+                        c->code_align, c->data_align, &st, NULL, &cur) &&
+                    run_cfa_program(buf, off, next, c->code_align,
+                        c->data_align, &st, t, &cur) &&
+                    unwind_push_row(t, cur, &st)) {
+                    if (t->nfdes == t->fde_cap) {
+                        size_t cap = t->fde_cap != 0 ? 2 * t->fde_cap : 256;
+                        struct unwind_fde *grown =
+                            realloc(t->fdes, cap * sizeof(*grown));
+                        if (grown == NULL) {
+                            t->nrows = first;
+                            break;
+                        }
+                        t->fdes = grown;
+                        t->fde_cap = cap;
+                    }
+                    t->fdes[t->nfdes].start = loc;
+                    t->fdes[t->nfdes].end = loc + range;
+                    t->fdes[t->nfdes].first_row = first;
+                    t->fdes[t->nfdes].nrows = t->nrows - first;
+                    t->nfdes++;
+                } else {
+                    t->nrows = first;
+                }
+            }
+        }
+        off = next;
+    }
+    free(cies);
+}
+
 static size_t parse_eh_frame(const uint8_t *buf, uint64_t size,
                              uint64_t sec_vaddr, struct evidence_build *b)
 {
@@ -3857,6 +4255,7 @@ static int lint_file(const char *path)
     size_t lang_insns[LANG_KINDS] = {0};
     bool prop_named = false;            // -p's table carries names
     uint64_t *cold_starts = NULL;       // -p: FDEs that start inside a frame
+    struct unwind_tables unwind = {0};  // -a correctness: the CFA tables
     bool mini_return_thunk = false;     // -s: thunks named in MiniDebugInfo
     bool mini_indirect_thunk = false;
     size_t ncold_starts = 0;
@@ -4416,6 +4815,33 @@ static int lint_file(const char *path)
             prop_fdes = true;
         }
         free(fdes.r);
+    }
+
+    // The unwind tables, for the correctness class. A relocatable object's
+    // .eh_frame is unrelocated -- its pointers are placeholders -- and is
+    // left alone.
+    if ((classes & X86LINT_CLASS_CORRECTNESS) != 0 && !census &&
+        ehdr.e_type != ET_REL) {
+        for (uint64_t i = 0; i < shnum; ++i) {
+            const char *nm = shstrtab != NULL &&
+                shdrs[i].sh_name < shstrtab_size
+                ? shstrtab + shdrs[i].sh_name : "";
+            if ((shdrs[i].sh_type != SHT_PROGBITS &&
+                 shdrs[i].sh_type != SHT_X86_64_UNWIND) ||
+                strcmp(nm, ".eh_frame") != 0) {
+                continue;
+            }
+            uint8_t *frame = load_section(f, &shdrs[i], file_size);
+            if (frame != NULL) {
+                parse_eh_frame_cfa(frame, shdrs[i].sh_size, shdrs[i].sh_addr,
+                    &unwind);
+                free(frame);
+            }
+        }
+        if (unwind.nfdes != 0) {
+            qsort(unwind.fdes, unwind.nfdes, sizeof(*unwind.fdes),
+                unwind_fde_cmp);
+        }
     }
 
     xed_tables_init();
@@ -5116,6 +5542,21 @@ static int lint_file(const char *path)
         }
         errors += n;
 
+        // The unwind tables against the code they describe, one function
+        // at a time. The tables are sorted by start; a section holds a run
+        // of them.
+        for (size_t k = 0; k < unwind.nfdes; ++k) {
+            const struct unwind_fde *fde = &unwind.fdes[k];
+            if (fde->start < shdr.sh_addr ||
+                fde->end > shdr.sh_addr + shdr.sh_size) {
+                continue;
+            }
+            errors += x86lint_unwind_check(buf, shdr.sh_size, shdr.sh_addr,
+                fde->start - shdr.sh_addr, fde->end - fde->start,
+                unwind.rows + fde->first_row, fde->nrows, verbose, summary,
+                json ? json_finding : NULL, json ? &jctx : NULL);
+        }
+
         free(buf);
         buf = NULL;
     }
@@ -5449,6 +5890,8 @@ static int lint_file(const char *path)
     }
 
 out:
+    free(unwind.fdes);
+    free(unwind.rows);
     free(cold_starts);
     free(marks.flags);
     call_resolver_free(&resolver);

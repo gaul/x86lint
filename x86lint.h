@@ -952,7 +952,8 @@ enum x86lint_target {
 // compiler. armlint keeps the same kind behind its own opt-in flag (-a pac).
 //
 // A correctness finding says the code is suspected wrong rather than long: a
-// read of a flag the last writer left undefined. It is reported only in code
+// read of a flag the last writer left undefined, or (x86lint_unwind_check) a
+// call made with the unwind table out of step. It is reported only in code
 // a walk from a known entry reaches (x86lint_summary_set_entries), since the
 // linear sweep also decodes data, and data decodes into that pattern.
 //
@@ -1530,6 +1531,33 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                        uint32_t extensions, enum x86lint_target target,
                        uint32_t classes, x86lint_finding_fn on_finding,
                        void *ctx);
+
+// One row of a function's unwind table: from `pc` until the next row's, the
+// canonical frame address is RSP plus `offset` (X86LINT_CFA_RSP), or something
+// this tool does not follow -- another register, a DWARF expression -- for
+// X86LINT_CFA_OTHER.
+enum x86lint_cfa_base {
+    X86LINT_CFA_RSP = 0,
+    X86LINT_CFA_OTHER = 1,
+};
+
+typedef struct {
+    uint64_t pc;
+    int64_t offset;
+    uint8_t base;       // enum x86lint_cfa_base
+} x86lint_cfa_row;
+
+// Compare one function's unwind table with its code: the correctness class's
+// "unwind info mismatch". `inst`, `len` and `vaddr` are the section, as for
+// check_instructions; the function is the `flen` bytes at offset `start`, and
+// `rows` its table, sorted by pc with the first row at the function's start.
+// Findings are tallied into `summary`, printed under `verbose` and handed to
+// `on_finding` exactly as check_instructions does. Returns their number.
+int x86lint_unwind_check(const uint8_t *inst, size_t len, uint64_t vaddr,
+                         size_t start, size_t flen,
+                         const x86lint_cfa_row *rows, size_t nrows,
+                         bool verbose, x86lint_summary *summary,
+                         x86lint_finding_fn on_finding, void *ctx);
 
 // Audit this file's own instruction model against XED's records, by walking
 // every node of XED's static instruction table. Returns the number of

@@ -348,8 +348,11 @@ fit that description, and are reported only when asked for.
   the fix is a flag or a compiler, not these bytes. armlint keeps the same
   kind of finding behind its own `-a pac`.
 * **correctness** says the code is suspected wrong, where every other finding
-  says it is longer or slower than it need be. It holds one check, the
-  [undefined flag read](analyses.md#undefined-flag-read). A wrong accusation
+  says it is longer or slower than it need be. It holds two checks, the
+  [undefined flag read](analyses.md#undefined-flag-read) and the
+  [unwind info mismatch](analyses.md#unwind-info-mismatch), which holds each
+  function's `.eh_frame` table against the stack depth its code produces and
+  runs as a pass of its own after the scan. A wrong accusation
   costs more than a wrong size hint, so the class reports only in code that a
   walk from a known entry reaches: offset 0, a function symbol or an
   `ENDBR64`, then fall-through and direct branches. The linear sweep every

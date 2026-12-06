@@ -120,6 +120,7 @@ with the corpus populations that argue for or against each, live in
 | [unneeded SIB byte](analyses.md#unneeded-sib-byte) | the plain modrm form |
 | [unneeded zero displacement](analyses.md#unneeded-zero-displacement) | drop the displacement |
 | [unprobed stack allocation](analyses.md#unprobed-stack-allocation) | review item: a frame of more than a page allocated in one `SUB`, unprobed |
+| [unwind info mismatch](analyses.md#unwind-info-mismatch) | review item: a call made with `.eh_frame`'s frame address out of step with the stack pointer |
 
 Besides the lint scan, x86lint has modes that measure a whole binary rather
 than report rewrites. Each replaces the lint scan, except `-e`, which runs
@@ -343,8 +344,9 @@ to report the finding classes the default scan withholds. The default reports
 only verified rewrites. An **advisory** finding is a real improvement whose
 fix the tool cannot verify; a **security** finding is a review item, such as a
 NOTRACK call or an unprobed stack allocation, rather than a rewrite; a
-**correctness** finding says the code looks wrong rather than long, which so
-far means a read of a flag the previous writer left undefined.
+**correctness** finding says the code looks wrong rather than long: a read
+of a flag the previous writer left undefined, or an unwind table that
+disagrees with the code at a call.
 [Finding classes](design.md#finding-classes--a) says which checks are in
 each and why.
 

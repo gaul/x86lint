@@ -19,6 +19,9 @@ it -- in [analyses.md](analyses.md). Candidate checks not yet implemented,
 with the corpus populations that argue for or against each, live in
 [TODO.md](TODO.md).
 
+<details>
+<summary>All 100+ analyses (click to expand)</summary>
+
 | Analysis | Rewrite |
 | --- | --- |
 | [ADD foldable into LEA](analyses.md#add-foldable-into-lea) | one `LEA` carrying the ADD's term, where the result stays within two components |
@@ -121,6 +124,8 @@ with the corpus populations that argue for or against each, live in
 | [unneeded zero displacement](analyses.md#unneeded-zero-displacement) | drop the displacement |
 | [unprobed stack allocation](analyses.md#unprobed-stack-allocation) | review item: a frame of more than a page allocated in one `SUB`, unprobed |
 | [unwind info mismatch](analyses.md#unwind-info-mismatch) | review item: a call made with `.eh_frame`'s frame address out of step with the stack pointer |
+
+</details>
 
 Besides the lint scan, x86lint has modes that measure a whole binary rather
 than report rewrites. Each replaces the lint scan, except `-e`, which runs

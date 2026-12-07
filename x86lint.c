@@ -16520,7 +16520,7 @@ static bool unwind_walk(const uint8_t *code, size_t flen, uint64_t pc0,
                         size_t start, const uint8_t *reached,
                         const x86lint_cfa_row *rows, size_t nrows,
                         int64_t *frame_fp, struct finding_sink *sink,
-                        int *errors)
+                        int *errors, uint8_t *flagged)
 {
     struct unwind_state st = {0};
     static const struct unwind_state nothing = {0};
@@ -16581,6 +16581,9 @@ static bool unwind_walk(const uint8_t *code, size_t flen, uint64_t pc0,
                     emit_finding(sink, "unwind info mismatch", start + off,
                         &xedd, code + off);
                     ++*errors;
+                    if (flagged != NULL) {
+                        flagged[off >> 3] |= (uint8_t) (1u << (off & 7));
+                    }
                 }
             }
             st.sp_known = false;
@@ -16612,6 +16615,177 @@ static bool unwind_walk(const uint8_t *code, size_t flen, uint64_t pc0,
         return true;
     }
     return false;
+}
+
+// The DWARF number of the callee-saved general register `reg` is part of,
+// or -1: RBX, RBP and R12 to R15.
+static int callee_saved_dwarf(xed_reg_enum_t reg)
+{
+    switch (xed_get_largest_enclosing_register(reg)) {
+    case XED_REG_RBX: return 3;
+    case XED_REG_RBP: return 6;
+    case XED_REG_R12: return 12;
+    case XED_REG_R13: return 13;
+    case XED_REG_R14: return 14;
+    case XED_REG_R15: return 15;
+    default: return -1;
+    }
+}
+
+// True when the instruction depends on the value of a callee-saved register
+// that nothing on the path has written: `written` is those that have been.
+// Saving one -- a PUSH, a MOV to memory -- is not depending on it, and
+// neither is `xor r, r`.
+static bool reads_unwritten_callee_saved(const xed_decoded_inst_t *xedd,
+                                         unsigned written)
+{
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(xedd);
+    const xed_inst_t *xi = xed_decoded_inst_inst(xedd);
+    unsigned nops = xed_inst_noperands(xi);
+    unsigned nmem = xed_decoded_inst_number_of_memory_operands(xedd);
+    xed_reg_enum_t r0 = xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0);
+    xed_reg_enum_t r1 = xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG1);
+    if (nmem == 0 && r0 != XED_REG_INVALID && r0 == r1 &&
+        (ic == XED_ICLASS_XOR || ic == XED_ICLASS_SUB)) {
+        return false;
+    }
+    bool save = ic == XED_ICLASS_PUSH ||
+        (ic == XED_ICLASS_MOV && nmem != 0 &&
+         xed_operand_name(xed_inst_operand(xi, 0)) == XED_OPERAND_MEM0);
+    for (unsigned i = 0; i < nops; ++i) {
+        const xed_operand_t *operand = xed_inst_operand(xi, i);
+        xed_operand_enum_t name = xed_operand_name(operand);
+        if (!xed_operand_is_register(name) || !xed_operand_read(operand)) {
+            continue;
+        }
+        int r = callee_saved_dwarf(xed_decoded_inst_get_reg(xedd, name));
+        if (r < 0 || (written & (1u << r)) != 0 || save ||
+            (r == 6 && ic == XED_ICLASS_LEAVE)) {
+            continue;
+        }
+        return true;
+    }
+    // Address registers, LEA's included, which is no memory operand.
+    for (unsigned m = 0; m < nmem + (ic == XED_ICLASS_LEA ? 1u : 0u); ++m) {
+        xed_reg_enum_t regs[2] = {
+            xed_decoded_inst_get_base_reg(xedd, m),
+            xed_decoded_inst_get_index_reg(xedd, m),
+        };
+        for (unsigned k = 0; k < 2; ++k) {
+            int r = callee_saved_dwarf(regs[k]);
+            if (r >= 0 && (written & (1u << r)) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// The third pass of x86lint_unwind_check: a CALL made after the function
+// overwrote a callee-saved register, under a row that does not account for
+// that register. The table then says the caller's value is still in it,
+// and whatever unwinds through the call hands the caller's frame the
+// callee's value: a debugger shows the wrong variable, and an exception
+// lands in a handler whose registers are not its own.
+//
+//   * The walk is the fall-through path from the function's start, and the
+//     function must be one whose table starts there.
+//   * A register counts as overwritten from a write to the next CALL. The
+//     call may not return, so what is behind it starts clean.
+//   * `xchg r, r` and `mov r, r` write nothing: the first is Valgrind's
+//     client-request marker.
+//   * A POP, LEAVE or load into the register is taken for the restore.
+//   * A function that depends on a callee-saved register before writing it
+//     is not using this ABI -- an argument arrives in it, as in clang's
+//     preserve_none functions and OpenSSL's internal helpers -- and nothing
+//     is reported in it at all. That is why findings are held to the end.
+//   * A row accounts for a register with any rule: where it was saved, that
+//     it is undefined, or, for DW_CFA_register, that it now holds another
+//     register's value (glibc's ____longjmp_chk, which never returns).
+static void unwind_saved_walk(const uint8_t *code, size_t flen, uint64_t pc0,
+                              size_t start, const uint8_t *reached,
+                              const x86lint_cfa_row *rows, size_t nrows,
+                              struct finding_sink *sink, int *errors,
+                              const uint8_t *flagged)
+{
+    if (rows[0].pc != pc0) {
+        return;
+    }
+    // Findings wait for the walk to end: see the ABI gate above.
+    size_t pending[8];
+    size_t npending = 0;
+    unsigned modified = 0, written = 0, reported = 0;
+    for (size_t off = 0; off < flen;) {
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, code + off, flen - off) != XED_ERROR_NONE ||
+            !reached_at(reached, off)) {
+            break;
+        }
+        size_t next = off + xed_decoded_inst_get_length(&xedd);
+        const x86lint_cfa_row *row = cfa_row_at(rows, nrows, pc0 + off);
+        if (row == NULL) {
+            break;
+        }
+        if (reads_unwritten_callee_saved(&xedd, written)) {
+            return;
+        }
+        xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&xedd);
+        if (xed_decoded_inst_get_category(&xedd) == XED_CATEGORY_CALL) {
+            unsigned unsaved = modified & ~(unsigned) row->saved & ~reported;
+            if (unsaved != 0 && npending < sizeof(pending) / sizeof(pending[0]) &&
+                (flagged == NULL ||
+                 (flagged[off >> 3] & (1u << (off & 7))) == 0)) {
+                pending[npending++] = off;
+            }
+            reported |= unsaved;
+            modified = 0;
+        } else if (unwind_path_ends(&xedd)) {
+            break;
+        } else {
+            unsigned nmem = xed_decoded_inst_number_of_memory_operands(&xedd);
+            xed_reg_enum_t r0 =
+                xed_decoded_inst_get_reg(&xedd, XED_OPERAND_REG0);
+            bool identity = nmem == 0 && r0 != XED_REG_INVALID &&
+                r0 == xed_decoded_inst_get_reg(&xedd, XED_OPERAND_REG1) &&
+                (ic == XED_ICLASS_XCHG || ic == XED_ICLASS_MOV) &&
+                xed_decoded_inst_get_operand_width(&xedd) == 64;
+            bool restore = ic == XED_ICLASS_POP || ic == XED_ICLASS_LEAVE ||
+                (ic == XED_ICLASS_MOV && nmem != 0);
+            const xed_inst_t *xi = xed_decoded_inst_inst(&xedd);
+            unsigned nops = identity ? 0 : xed_inst_noperands(xi);
+            for (unsigned i = 0; i < nops; ++i) {
+                const xed_operand_t *operand = xed_inst_operand(xi, i);
+                xed_operand_enum_t name = xed_operand_name(operand);
+                if (!xed_operand_is_register(name) ||
+                    !xed_operand_written(operand)) {
+                    continue;
+                }
+                int r = callee_saved_dwarf(
+                    xed_decoded_inst_get_reg(&xedd, name));
+                if (r < 0) {
+                    continue;
+                }
+                written |= 1u << r;
+                if (restore) {
+                    modified &= ~(1u << r);
+                } else {
+                    modified |= 1u << r;
+                }
+            }
+        }
+        off = next;
+    }
+    for (size_t i = 0; i < npending; ++i) {
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, code + pending[i], flen - pending[i]) ==
+            XED_ERROR_NONE) {
+            emit_finding(sink, "unwind info mismatch", start + pending[i],
+                &xedd, code + pending[i]);
+            ++*errors;
+        }
+    }
 }
 
 // Correctness review item: a CALL made while the function's unwind table
@@ -16665,6 +16839,9 @@ static bool unwind_walk(const uint8_t *code, size_t flen, uint64_t pc0,
 //     collect_reached), so a jump table inside a function cannot supply a
 //     PUSH.
 //
+// The callee-saved registers are held against the table as well: see
+// unwind_saved_walk.
+//
 // The driver leaves out a table that marks the return address undefined:
 // _start, a thread's entry, the child side of clone. Nothing unwinds past
 // those, and their CFA means nothing.
@@ -16699,9 +16876,15 @@ int x86lint_unwind_check(const uint8_t *inst, size_t len, uint64_t vaddr,
     int64_t frame_fp = 0;
     bool one_frame = by_rbp &&
         unwind_walk(code, flen, vaddr + start, start, reached, rows, nrows,
-                    &frame_fp, NULL, NULL);
+                    &frame_fp, NULL, NULL, NULL);
+    // A call the CFA comparison reports is not reported again for the
+    // registers: one wrong table, one finding.
+    uint8_t *flagged = calloc(flen / 8 + 1, 1);
     unwind_walk(code, flen, vaddr + start, start, reached, rows, nrows,
-                one_frame ? &frame_fp : NULL, &sink, &errors);
+                one_frame ? &frame_fp : NULL, &sink, &errors, flagged);
+    unwind_saved_walk(code, flen, vaddr + start, start, reached, rows, nrows,
+                      &sink, &errors, flagged);
+    free(flagged);
     free(reached);
     return errors;
 }

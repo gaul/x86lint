@@ -1133,7 +1133,9 @@ EOF
 # return address undefined, as _start does, and has no caller to unwind to.
 # framed has a frame pointer and says so; adjusted has one too, and annotates
 # a push as if it had not, behind a jump; realigned rounds RSP down to 32
-# bytes and leaves its CFA on RSP.
+# bytes and leaves its CFA on RSP. clobbered pushes RBX and overwrites it
+# with no rule to say where the caller's went; recorded has the rule; and
+# repurposed says RBX now holds RSI's value, which is accounting enough.
 cat >"$dir/unwind.s" <<'EOF'
     .text
     .globl _start
@@ -1242,6 +1244,44 @@ realigned:
     ret
     .cfi_endproc
     .size realigned, . - realigned
+    .globl clobbered
+    .type clobbered, @function
+clobbered:
+    .cfi_startproc
+    pushq %rbx
+    .cfi_adjust_cfa_offset 8
+    movq %rdi, %rbx
+    call _start
+    popq %rbx
+    .cfi_adjust_cfa_offset -8
+    ret
+    .cfi_endproc
+    .size clobbered, . - clobbered
+    .globl recorded
+    .type recorded, @function
+recorded:
+    .cfi_startproc
+    pushq %rbx
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %rbx, 0
+    movq %rdi, %rbx
+    call _start
+    popq %rbx
+    .cfi_adjust_cfa_offset -8
+    .cfi_restore %rbx
+    ret
+    .cfi_endproc
+    .size recorded, . - recorded
+    .globl repurposed
+    .type repurposed, @function
+repurposed:
+    .cfi_startproc
+    movq %rsi, %rbx
+    .cfi_register %rsi, %rbx
+    call _start
+    ret
+    .cfi_endproc
+    .size repurposed, . - repurposed
     .section .note.GNU-stack, "", @progbits
 EOF
 
@@ -1941,13 +1981,14 @@ expect '^undefined flag read at offset: .*\(mulzero\+0x7\): jz ' \
 run 1 -a all "$dir/undefflag"
 expect '^ +1 +undefined flag read$' "undefined flag read under -a all"
 
-# A call made with the unwind table's CFA out of step with RSP or RBP is a
-# correctness review item, reported at the call: three of unwind's eight
+# A call made with the unwind table's CFA out of step with RSP or RBP, or
+# with a callee-saved register overwritten and no rule for it, is a
+# correctness review item, reported at the call: four of unwind's eleven
 # calls, adjusted's two counting once.
 run 0 "$dir/unwind"
 reject 'unwind info mismatch' "correctness finding in the default scan"
 run 1 -v -a correctness "$dir/unwind"
-expect '^ +3 +unwind info mismatch$' "count of 3 unwind mismatches"
+expect '^ +4 +unwind info mismatch$' "count of 4 unwind mismatches"
 expect '^unwind info mismatch at offset: .*\(missed\+0x1\): call ' \
     "the call in missed named"
 expect '^unwind info mismatch at offset: .*\(adjusted\+0x8\): call ' \
@@ -1956,6 +1997,10 @@ expect '^unwind info mismatch at offset: .*\(realigned\+0x8\): call ' \
     "the call in realigned named"
 reject 'unwind info mismatch at offset: .*\(framed\+' \
     "finding in a function whose frame pointer is annotated"
+expect '^unwind info mismatch at offset: .*\(clobbered\+0x4\): call ' \
+    "the call in clobbered named"
+reject 'unwind info mismatch at offset: .*\((recorded|repurposed)\+' \
+    "finding where the table accounts for RBX"
 if command -v python3 >/dev/null 2>&1; then
     "$X86LINT" --json -a correctness "$dir/unwind" >"$dir/unwind.json" 2>/dev/null
     python3 - "$dir/unwind.json" <<'PYEOF' || fail "--json unwind finding"
@@ -1963,7 +2008,7 @@ import json, sys
 doc = json.load(open(sys.argv[1]))
 hits = [f for f in doc['findings'] if f['check'] == 'unwind info mismatch']
 assert sorted(h['function'] for h in hits) == \
-    ['adjusted', 'missed', 'realigned'], hits
+    ['adjusted', 'clobbered', 'missed', 'realigned'], hits
 PYEOF
 fi
 

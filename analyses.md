@@ -1809,7 +1809,7 @@ stays in the default scan.*
   The claim is the narrow one on purpose. A table may lag the code by an
   instruction, or go stale across an epilogue, without breaking anything
   that unwinds only from call sites, and tables have long been written that
-  way; those are not reported. Three comparisons are made:
+  way; those are not reported. Four comparisons are made:
 
   * **RSP, along a fall-through path.** It starts from a row the table is
     taken at its word for, and starts again after anything whose effect on
@@ -1834,6 +1834,25 @@ stays in the default scan.*
     wrong. `and rsp, -16` is left alone: the ABI has usually aligned the
     stack already, and it moves nothing.
 
+  * **The callee-saved registers.** A call made after the function
+    overwrote RBX, RBP or R12 to R15, under a row with no rule for that
+    register, is reported: the table says the caller's value is still in
+    it, so a debugger shows the caller the wrong variable and an exception
+    lands in a handler whose registers are not its own, though the
+    backtrace itself is right. The walk is the fall-through path from the
+    function's start, and a register counts as overwritten only from the
+    write to the next call, which may not return. Three things keep it
+    quiet. `xchg r, r` and `mov r, r` write nothing; the first is
+    Valgrind's client-request marker. A function that depends on a
+    callee-saved register before writing it takes an argument there and is
+    not using this ABI -- clang's `preserve_none` functions, OpenSSL's
+    internal helpers -- and nothing in it is reported. And any rule
+    accounts for a register, including `DW_CFA_register`'s "this register
+    now holds that one's value", which is how glibc's `____longjmp_chk`
+    describes the RBX it overwrites before a call that never returns.
+    Without those gates the corpus below gave 2,397 findings in 325 files.
+    A call the CFA comparisons already report is not reported twice.
+
   A `NOP` never starts a comparison: GCC opens a cold fragment's FDE one
   byte early, on the padding, under the entry rule. Only code a walk from
   the function's start reaches is compared. A table that marks the return
@@ -1841,10 +1860,10 @@ stays in the default scan.*
   out, since nothing unwinds past it.
 
   Limits. A CFA that is neither RSP- nor RBP-based -- a DWARF expression,
-  GCC's R10 for a dynamically realigned frame -- is not compared. Only the
-  CFA is: a callee-saved register pushed with no row to say where is not
-  seen. And a relocatable object's `.eh_frame` is unrelocated, so `.o`
-  files are skipped.
+  GCC's R10 for a dynamically realigned frame -- is not compared. A
+  register rule is checked for being there, not for naming the right slot.
+  And a relocatable object's `.eh_frame` is unrelocated, so `.o` files are
+  skipped.
 
   Measured on 2026-12-07 over 7,403 ELF files under `/usr/lib64`, `/usr/bin`,
   `/usr/libexec`, Go's tools and two Firefox builds, holding 47.3M calls in
@@ -1862,15 +1881,16 @@ stays in the default scan.*
   of bash's 18,110 calls was in it; 18,070 of them are in the second now.
 
   The RBP comparison found nothing: no table in 33.2M calls disagrees with
-  its frame pointer. The findings are the 14 in 6 files that the RSP
+  its frame pointer. The CFA findings are the 14 in 6 files that the RSP
   comparison gave, each checked against
   `readelf --debug-dump=frames-interp`; six of them are now reported by
   the realigned-frame rule and no longer depend on the `SUB` behind the
-  `AND`.
+  `AND`. The callee-saved registers, held against 6.7M calls made with one
+  of them overwritten, add two findings, both in libmvec, for 16 in all.
 
   | File | Findings | What it is |
   |---|---|---|
-  | `libmvec.so.1` (glibc 2.44) | 9 | wrong annotations in the vector-math wrappers |
+  | `libmvec.so.1` (glibc 2.44) | 11 | wrong annotations in the vector-math wrappers |
   | `libxul.so`, Fedora's and Mozilla's | 1 each | Breakpad's inline `clone`: the child pops its entry point and calls it on the new stack |
   | `libmozjs-140.so` | 1 | `js::wasm::CallOnMainStack` loads RSP from memory, pushes twice and calls |
   | `libpypy3.10-c.so`, `libpypy3.11-c.so` | 1 each | the stacklet switch, six pushes under a table with no rows at all |
@@ -1891,3 +1911,12 @@ stays in the default scan.*
   `_ZGVcN4vvv_sincos` and `_ZGVcN8vvv_sincosf`, do the same with no CFI at
   all. Before the patch gdb loses the stack below these wrappers; after it,
   the backtrace reaches `main`.
+
+  The other two are `_ZGVeN8vl8l8_sincos` and `_ZGVeN16vl4l4_sincosf`, whose
+  CFA is right and whose `push rbx ; push r14` has no rows. The four AVX
+  wrappers above do the same and are counted once, for their CFA. With the
+  first patch alone gdb reaches `main` and shows it the wrapper's RBX and
+  R14; a second patch in the same bug gives the two registers
+  `DW_CFA_expression` rules, their slots being below a realigned stack
+  pointer, and gdb then shows the caller's. glibc master gives 11 findings,
+  6 with the first patch and none with both.

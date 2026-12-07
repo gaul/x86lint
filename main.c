@@ -2415,7 +2415,8 @@ static size_t parse_eh_frame_fragments(const uint8_t *buf, uint64_t size,
 //
 // Each FDE's call-frame program run to a table of rows, pc -> where the
 // canonical frame address is, for x86lint_unwind_check to hold against the
-// code. Only the CFA is followed: the register rules are parsed past.
+// code. Of the register rules only their presence is kept: which of the
+// sixteen general registers the table accounts for.
 
 struct unwind_fde {
     uint64_t start;
@@ -2435,7 +2436,23 @@ struct cfa_state {
     uint64_t reg;
     int64_t offset;
     bool expr;          // a DW_CFA_def_cfa_expression is in force
+    uint16_t saved;     // registers with a rule, by DWARF number
+    uint16_t initial;   // the same as the CIE leaves it, for DW_CFA_restore
 };
+
+// DWARF register `reg` gains a rule, or loses it for the CIE's.
+static void cfa_rule(struct cfa_state *st, uint64_t reg, bool restore)
+{
+    if (reg >= 16) {
+        return;
+    }
+    uint16_t bit = (uint16_t) (1u << reg);
+    if (restore) {
+        st->saved = (uint16_t) ((st->saved & ~bit) | (st->initial & bit));
+    } else {
+        st->saved |= bit;
+    }
+}
 
 static bool unwind_push_row(struct unwind_tables *t, uint64_t pc,
                             const struct cfa_state *st)
@@ -2455,6 +2472,7 @@ static bool unwind_push_row(struct unwind_tables *t, uint64_t pc,
         : st->reg == 7 ? X86LINT_CFA_RSP                    // DWARF 7: rsp
         : st->reg == 6 ? X86LINT_CFA_RBP                    // DWARF 6: rbp
         : X86LINT_CFA_OTHER;
+    t->rows[t->nrows].saved = st->saved;
     t->nrows++;
     return true;
 }
@@ -2483,7 +2501,9 @@ static bool run_cfa_program(const uint8_t *buf, uint64_t off, uint64_t end,
             if (!read_uleb(buf, end, &off, &u)) {
                 return false;
             }
+            cfa_rule(st, op & 0x3f, false);
         } else if ((op & 0xc0) == 0xc0) {       // DW_CFA_restore
+            cfa_rule(st, op & 0x3f, true);
         } else {
             switch (op) {
             case 0x00:                          // nop
@@ -2529,12 +2549,18 @@ static bool run_cfa_program(const uint8_t *buf, uint64_t off, uint64_t end,
                     // where unwinding stops and the CFA means nothing.
                     return false;
                 }
+                cfa_rule(st, u, false);
                 break;
             case 0x06:                          // restore_extended
             case 0x08:                          // same_value
             case 0x2e:                          // GNU_args_size
                 if (!read_uleb(buf, end, &off, &u)) {
                     return false;
+                }
+                if (op == 0x06) {
+                    cfa_rule(st, u, true);
+                } else if (op == 0x08 && u < 16) {
+                    st->saved &= (uint16_t) ~(1u << u);
                 }
                 break;
             case 0x05:                          // offset_extended
@@ -2545,6 +2571,12 @@ static bool run_cfa_program(const uint8_t *buf, uint64_t off, uint64_t end,
                     !read_uleb(buf, end, &off, &v)) {
                     return false;
                 }
+                cfa_rule(st, u, false);
+                if (op == 0x09) {
+                    // "u's value is in v": the table knows v was taken
+                    // over, which is all the check asks of it.
+                    cfa_rule(st, v, false);
+                }
                 break;
             case 0x11:                          // offset_extended_sf
             case 0x15:                          // val_offset_sf
@@ -2552,6 +2584,7 @@ static bool run_cfa_program(const uint8_t *buf, uint64_t off, uint64_t end,
                     !read_sleb(buf, end, &off, &sv)) {
                     return false;
                 }
+                cfa_rule(st, u, false);
                 break;
             case 0x0a:                          // remember_state
                 if (depth == sizeof(stack) / sizeof(stack[0])) {
@@ -2616,6 +2649,7 @@ static bool run_cfa_program(const uint8_t *buf, uint64_t off, uint64_t end,
                     return false;
                 }
                 off += v;
+                cfa_rule(st, u, false);
                 break;
             default:                            // set_loc and the unknown
                 return false;
@@ -2782,6 +2816,7 @@ static void parse_eh_frame_cfa(const uint8_t *buf, uint64_t size,
                 uint64_t cur = loc;
                 if (run_cfa_program(buf, c->init_off, c->init_end,
                         c->code_align, c->data_align, &st, NULL, &cur) &&
+                    ((st.initial = st.saved), true) &&
                     run_cfa_program(buf, off, next, c->code_align,
                         c->data_align, &st, t, &cur) &&
                     unwind_push_row(t, cur, &st)) {

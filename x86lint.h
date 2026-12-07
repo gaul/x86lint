@@ -1535,7 +1535,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
 // One row of a function's unwind table: from `pc` until the next row's, the
 // canonical frame address is RSP plus `offset` (X86LINT_CFA_RSP), RBP plus
 // `offset` (X86LINT_CFA_RBP), or something this tool does not follow --
-// another register, a DWARF expression -- for X86LINT_CFA_OTHER.
+// another register, a DWARF expression -- for X86LINT_CFA_OTHER. `saved` has
+// bit r set where the table accounts for DWARF register r (0 to 15): a rule
+// says where the caller's value is, or that it has none, or that the
+// register now holds another's.
 enum x86lint_cfa_base {
     X86LINT_CFA_RSP = 0,
     X86LINT_CFA_OTHER = 1,
@@ -1546,12 +1549,16 @@ typedef struct {
     uint64_t pc;
     int64_t offset;
     uint8_t base;       // enum x86lint_cfa_base
+    uint16_t saved;
 } x86lint_cfa_row;
 
 // Compare one function's unwind table with its code: the correctness class's
 // "unwind info mismatch". `inst`, `len` and `vaddr` are the section, as for
 // check_instructions; the function is the `flen` bytes at offset `start`, and
 // `rows` its table, sorted by pc with the first row at the function's start.
+// Reported are a CALL made with the CFA out of step with RSP or RBP, and a
+// CALL made after a callee-saved register was overwritten under a row whose
+// `saved` does not account for it.
 // Findings are tallied into `summary`, printed under `verbose` and handed to
 // `on_finding` exactly as check_instructions does. Returns their number.
 int x86lint_unwind_check(const uint8_t *inst, size_t len, uint64_t vaddr,

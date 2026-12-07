@@ -1100,6 +1100,8 @@ static int unwind_findings(const uint8_t *code, size_t len,
                                 false, NULL, NULL, NULL);
 }
 
+#define RBP_SAVED (1 << 6)
+
 static void unwind_check_test(void)
 {
     // push rbx ; call ; pop rbx ; ret, the call's target being the RET.
@@ -1229,15 +1231,15 @@ static void unwind_check_test(void)
     };
     static const x86lint_cfa_row fp_exact[] = {
         {0x1000, 8, X86LINT_CFA_RSP},
-        {0x1001, 16, X86LINT_CFA_RSP},
-        {0x1004, 16, X86LINT_CFA_RBP},
-        {0x100a, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP, RBP_SAVED},
+        {0x1004, 16, X86LINT_CFA_RBP, RBP_SAVED},
+        {0x100a, 8, X86LINT_CFA_RSP, RBP_SAVED},
     };
     assert(unwind_findings(fp_call, sizeof(fp_call), fp_exact, 4) == 0);
     static const x86lint_cfa_row fp_deep[] = {
         {0x1000, 8, X86LINT_CFA_RSP},
-        {0x1001, 16, X86LINT_CFA_RSP},
-        {0x1004, 24, X86LINT_CFA_RBP},
+        {0x1001, 16, X86LINT_CFA_RSP, RBP_SAVED},
+        {0x1004, 24, X86LINT_CFA_RBP, RBP_SAVED},
     };
     assert(unwind_findings(fp_call, sizeof(fp_call), fp_deep, 3) == 1);
 
@@ -1256,9 +1258,9 @@ static void unwind_check_test(void)
     };
     static const x86lint_cfa_row fp_adjusted[] = {
         {0x1000, 8, X86LINT_CFA_RSP},
-        {0x1001, 16, X86LINT_CFA_RSP},
-        {0x1004, 16, X86LINT_CFA_RBP},
-        {0x1005, 24, X86LINT_CFA_RBP},
+        {0x1001, 16, X86LINT_CFA_RSP, RBP_SAVED},
+        {0x1004, 16, X86LINT_CFA_RBP, RBP_SAVED},
+        {0x1005, 24, X86LINT_CFA_RBP, RBP_SAVED},
     };
     assert(unwind_findings(fp_push, sizeof(fp_push), fp_adjusted, 4) == 1);
     assert(unwind_findings(fp_push, sizeof(fp_push), fp_adjusted, 3) == 0);
@@ -1276,15 +1278,15 @@ static void unwind_check_test(void)
     };
     static const x86lint_cfa_row fp_block[] = {
         {0x1000, 8, X86LINT_CFA_RSP},
-        {0x1001, 16, X86LINT_CFA_RSP},
-        {0x1004, 16, X86LINT_CFA_RBP},
-        {0x1007, 24, X86LINT_CFA_RBP},
+        {0x1001, 16, X86LINT_CFA_RSP, RBP_SAVED},
+        {0x1004, 16, X86LINT_CFA_RBP, RBP_SAVED},
+        {0x1007, 24, X86LINT_CFA_RBP, RBP_SAVED},
     };
     assert(unwind_findings(fp_jump, sizeof(fp_jump), fp_block, 4) == 1);
     // A fragment that sets no frame pointer up was entered with one: its
     // RBP-based row is taken at its word.
     static const x86lint_cfa_row fp_fragment[] = {
-        {0x1000, 24, X86LINT_CFA_RBP},
+        {0x1000, 24, X86LINT_CFA_RBP, RBP_SAVED},
     };
     assert(unwind_findings(cold, sizeof(cold), fp_fragment, 1) == 0);
 
@@ -1314,8 +1316,8 @@ static void unwind_check_test(void)
     };
     static const x86lint_cfa_row realign_rows[] = {
         {0x1000, 8, X86LINT_CFA_RSP},
-        {0x1001, 16, X86LINT_CFA_RSP},
-        {0x1004, 16, X86LINT_CFA_RBP},
+        {0x1001, 16, X86LINT_CFA_RSP, RBP_SAVED},
+        {0x1004, 16, X86LINT_CFA_RBP, RBP_SAVED},
     };
     assert(unwind_findings(realign, sizeof(realign), realign_rows, 2) == 1);
     assert(unwind_findings(realign, sizeof(realign), realign_rows, 3) == 0);
@@ -1335,18 +1337,104 @@ static void unwind_check_test(void)
     };
     static const x86lint_cfa_row left[] = {
         {0x1000, 8, X86LINT_CFA_RSP},
-        {0x1001, 16, X86LINT_CFA_RSP},
-        {0x1004, 16, X86LINT_CFA_RBP},
-        {0x1009, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP, RBP_SAVED},
+        {0x1004, 16, X86LINT_CFA_RBP, RBP_SAVED},
+        {0x1009, 8, X86LINT_CFA_RSP, RBP_SAVED},
     };
     static const x86lint_cfa_row left_deep[] = {
         {0x1000, 8, X86LINT_CFA_RSP},
-        {0x1001, 16, X86LINT_CFA_RSP},
-        {0x1004, 16, X86LINT_CFA_RBP},
-        {0x1009, 16, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP, RBP_SAVED},
+        {0x1004, 16, X86LINT_CFA_RBP, RBP_SAVED},
+        {0x1009, 16, X86LINT_CFA_RSP, RBP_SAVED},
     };
     assert(unwind_findings(fp_leave, sizeof(fp_leave), left, 4) == 0);
     assert(unwind_findings(fp_leave, sizeof(fp_leave), left_deep, 4) == 1);
+
+    // A callee-saved register overwritten before a call, under a row with
+    // no rule for it: the unwinder hands the caller RDI's value for RBX.
+    static const uint8_t clobber[] = {
+        0x53,                          // 0x1000 push rbx
+        0x48, 0x89, 0xFB,              // 0x1001 mov rbx, rdi
+        0xE8, 0x02, 0x00, 0x00, 0x00,  // 0x1004 call 0x100b
+        0x5B,                          // 0x1009 pop rbx
+        0xC3,                          // 0x100a ret
+        0xC3,                          // 0x100b ret
+    };
+    static const x86lint_cfa_row unsaved[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP},
+        {0x100a, 8, X86LINT_CFA_RSP},
+    };
+    static const x86lint_cfa_row saved[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP, 1 << 3},
+        {0x100a, 8, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(clobber, sizeof(clobber), unsaved, 3) == 1);
+    assert(unwind_findings(clobber, sizeof(clobber), saved, 3) == 0);
+    // A table whose CFA is wrong at the same call is one finding, not two.
+    assert(unwind_findings(clobber, sizeof(clobber), missed, 1) == 1);
+
+    // Pushed and not overwritten, or overwritten and popped back before
+    // the call: the caller's value is where the table says.
+    static const uint8_t restored[] = {
+        0x53,                          // 0x1000 push rbx
+        0x48, 0x89, 0xFB,              // 0x1001 mov rbx, rdi
+        0x5B,                          // 0x1004 pop rbx
+        0xE8, 0x01, 0x00, 0x00, 0x00,  // 0x1005 call 0x100b
+        0xC3,                          // 0x100a ret
+        0xC3,                          // 0x100b ret
+    };
+    static const x86lint_cfa_row restored_rows[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP},
+        {0x1005, 8, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(restored, sizeof(restored), restored_rows, 3) == 0);
+    assert(unwind_findings(push_call, sizeof(push_call), exact, 3) == 0);
+
+    // `xchg rbx, rbx` writes nothing: it is Valgrind's client-request
+    // marker.
+    static const uint8_t marker[] = {
+        0x48, 0x87, 0xDB,              // 0x1000 xchg rbx, rbx
+        0xE8, 0x01, 0x00, 0x00, 0x00,  // 0x1003 call 0x1009
+        0xC3,                          // 0x1008 ret
+        0xC3,                          // 0x1009 ret
+    };
+    assert(unwind_findings(marker, sizeof(marker), missed, 1) == 0);
+
+    // A function that reads R12 before writing it takes an argument there:
+    // another calling convention, and nothing in it is reported.
+    static const uint8_t other_abi[] = {
+        0x49, 0x8B, 0x04, 0x24,        // 0x1000 mov rax, [r12]
+        0x48, 0x89, 0xFB,              // 0x1004 mov rbx, rdi
+        0xE8, 0x01, 0x00, 0x00, 0x00,  // 0x1007 call 0x100d
+        0xC3,                          // 0x100c ret
+        0xC3,                          // 0x100d ret
+    };
+    assert(unwind_findings(other_abi, sizeof(other_abi), missed, 1) == 0);
+    // The read may come after the write and the call: the finding waits.
+    static const uint8_t other_abi_late[] = {
+        0x48, 0x89, 0xFB,              // 0x1000 mov rbx, rdi
+        0xE8, 0x05, 0x00, 0x00, 0x00,  // 0x1003 call 0x100d
+        0x49, 0x8B, 0x04, 0x24,        // 0x1008 mov rax, [r12]
+        0xC3,                          // 0x100c ret
+        0xC3,                          // 0x100d ret
+    };
+    assert(unwind_findings(other_abi_late, sizeof(other_abi_late),
+                           missed, 1) == 0);
+
+    // What is overwritten behind a call counts from there: the call may
+    // not have returned.
+    static const uint8_t second_call[] = {
+        0xE8, 0x0A, 0x00, 0x00, 0x00,  // 0x1000 call 0x100f
+        0x48, 0x89, 0xFB,              // 0x1005 mov rbx, rdi
+        0xE8, 0x02, 0x00, 0x00, 0x00,  // 0x1008 call 0x100f
+        0xC3,                          // 0x100d ret
+        0x90,                          // 0x100e nop
+        0xC3,                          // 0x100f ret
+    };
+    assert(unwind_findings(second_call, sizeof(second_call), missed, 1) == 1);
 
     // No table, no finding; a range outside the buffer is refused.
     assert(unwind_findings(push_call, sizeof(push_call), NULL, 0) == 0);

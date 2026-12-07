@@ -123,7 +123,7 @@ with the corpus populations that argue for or against each, live in
 | [unneeded SIB byte](analyses.md#unneeded-sib-byte) | the plain modrm form |
 | [unneeded zero displacement](analyses.md#unneeded-zero-displacement) | drop the displacement |
 | [unprobed stack allocation](analyses.md#unprobed-stack-allocation) | review item: a frame of more than a page allocated in one `SUB`, unprobed |
-| [unwind info mismatch](analyses.md#unwind-info-mismatch) | review item: a call made with `.eh_frame`'s frame address out of step with the stack pointer |
+| [unwind info mismatch](analyses.md#unwind-info-mismatch) | review item: a call made with `.eh_frame`'s frame address out of step with the stack pointer or the frame pointer |
 
 </details>
 

@@ -1533,12 +1533,13 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                        void *ctx);
 
 // One row of a function's unwind table: from `pc` until the next row's, the
-// canonical frame address is RSP plus `offset` (X86LINT_CFA_RSP), or something
-// this tool does not follow -- another register, a DWARF expression -- for
-// X86LINT_CFA_OTHER.
+// canonical frame address is RSP plus `offset` (X86LINT_CFA_RSP), RBP plus
+// `offset` (X86LINT_CFA_RBP), or something this tool does not follow --
+// another register, a DWARF expression -- for X86LINT_CFA_OTHER.
 enum x86lint_cfa_base {
     X86LINT_CFA_RSP = 0,
     X86LINT_CFA_OTHER = 1,
+    X86LINT_CFA_RBP = 2,
 };
 
 typedef struct {

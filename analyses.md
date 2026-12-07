@@ -1793,37 +1793,80 @@ stays in the default scan.*
 * `53 E8 ...` (PUSH RBX ; CALL) under a table that still says `CFA = RSP+8`
   -- a call made while the function's `.eh_frame` table places the canonical
   frame address somewhere the code does not. The table gives "CFA = RSP + N"
-  for each pc. The code moves RSP by amounts that can be read off it: `PUSH`,
-  `POP`, `add`/`sub rsp, imm`, `lea rsp, [rsp+d]`. Between two points on a
-  fall-through path the two have to change together. Where they have not and
-  a call is made, whatever unwinds through that call -- an exception, a
-  backtrace, a profiler's stack walk -- reads the return address and the
-  saved registers from the wrong slots. The finding is reported at the call.
-  The usual cause is a stack adjustment with no CFI directive beside it, in
-  inline or hand-written assembly.
+  or "CFA = RBP + N" for each pc. The code moves RSP by amounts that can be
+  read off it: `PUSH`, `POP`, `add`/`sub rsp, imm`, `lea rsp, [rsp+d]`. It
+  sets RBP from RSP (`mov rbp, rsp`, `lea rbp, [rsp+d]`) and RSP from RBP
+  (`mov rsp, rbp`, `lea rsp, [rbp+d]`, `LEAVE`) in ways that can be read off
+  it too. The table and the code have to change together. Where they have
+  not and a call is made, whatever unwinds through that call -- an
+  exception, a backtrace, a profiler's stack walk -- reads the return
+  address and the saved registers from the wrong slots. The finding is
+  reported at the call. The usual cause is a stack adjustment or a frame
+  pointer with no CFI directive beside it, or CFI written for an RSP-based
+  frame in a function that has an RBP-based one, in inline or hand-written
+  assembly.
 
   The claim is the narrow one on purpose. A table may lag the code by an
   instruction, or go stale across an epilogue, without breaking anything
   that unwinds only from call sites, and tables have long been written that
-  way; those are not reported. The comparison starts from a row the table is
-  taken at its word for, and starts again after anything whose effect on RSP
-  is not a constant (`LEAVE`, `mov rsp, rbp`, `and rsp, -32`), after a jump,
-  return or trap, and after every call, which may not return. A `NOP` never
-  starts it: GCC opens a cold fragment's FDE one byte early, on the padding,
-  under the entry rule. Only code a walk from the function's start reaches is
-  compared. A table that marks the return address undefined (`_start`, the
-  child side of glibc's `clone`) is left out, since nothing unwinds past it.
+  way; those are not reported. Three comparisons are made:
 
-  Two limits follow. A function whose CFA is RBP-based is not compared at
-  all, and Fedora builds with frame pointers: of 47.3M calls in the corpus
-  below, 14.0M (29.6%) are made under an RSP-based row with history behind
-  it, in 559 files. None of bash's 18,110 calls is among them; all of
-  libLLVM's 795,016 are. And a relocatable object's `.eh_frame` is
-  unrelocated, so `.o` files are skipped.
+  * **RSP, along a fall-through path.** It starts from a row the table is
+    taken at its word for, and starts again after anything whose effect on
+    RSP is not a constant and not a copy from a known RBP, after a jump,
+    return or trap, after every call, which may not return, and wherever
+    the row is not RSP-based. That last one is not caution for its own
+    sake: GCC's stack-clash probe loop runs under an R11-based row and
+    moves RSP once per page, which a straight-line walk counts once.
+    Following RSP through it gave 492 false findings in the corpus below.
+  * **RBP, across the whole function**, where the function has one frame
+    pointer: every write to RBP is a copy from an RSP at a known distance
+    from the CFA, the copies agreeing, or the `pop rbp` or `LEAVE` that
+    undoes it. RBP at any call is then that frame pointer or the caller's,
+    whatever path led there, so a row that says "RBP + N" with another N is
+    wrong on all of them. `.cfi_adjust_cfa_offset` beside a `PUSH` in such a
+    function is the mistake this is for. It is reported once per function.
+    In a function that writes RBP any other way, RBP is followed along the
+    fall-through path as RSP is, except that it survives a call.
+  * **A realigned frame.** After `and rsp, -32` or wider, RSP is below the
+    CFA by an amount that differs between activations, so a row still
+    "RSP + N" at a call made before RSP is next set from a register is
+    wrong. `and rsp, -16` is left alone: the ABI has usually aligned the
+    stack already, and it moves nothing.
 
-  Measured on 2026-12-06 over 7,397 ELF files under `/usr/lib64`, `/usr/bin`,
-  `/usr/libexec`, Go's tools and two Firefox builds: 14 findings in 6 files,
-  each checked against `readelf --debug-dump=frames-interp`.
+  A `NOP` never starts a comparison: GCC opens a cold fragment's FDE one
+  byte early, on the padding, under the entry rule. Only code a walk from
+  the function's start reaches is compared. A table that marks the return
+  address undefined (`_start`, the child side of glibc's `clone`) is left
+  out, since nothing unwinds past it.
+
+  Limits. A CFA that is neither RSP- nor RBP-based -- a DWARF expression,
+  GCC's R10 for a dynamically realigned frame -- is not compared. Only the
+  CFA is: a callee-saved register pushed with no row to say where is not
+  seen. And a relocatable object's `.eh_frame` is unrelocated, so `.o`
+  files are skipped.
+
+  Measured on 2026-12-07 over 7,403 ELF files under `/usr/lib64`, `/usr/bin`,
+  `/usr/libexec`, Go's tools and two Firefox builds, holding 47.3M calls in
+  7.5M functions:
+
+  | Calls compared | | |
+  |---|---|---|
+  | under an RSP-based row | 14.0M | 29.6% |
+  | under an RBP-based row, against the function's one frame pointer | 30.8M | 65.2% |
+  | under an RBP-based row, along the fall-through path | 2.4M | 5.1% |
+
+  Of the 4.23M functions with an RBP-based row, 3.78M (89%) have one frame
+  pointer; most of the rest are cold fragments, which set none up. Before
+  RBP-based rows were followed only the first line was compared, and none
+  of bash's 18,110 calls was in it; 18,070 of them are in the second now.
+
+  The RBP comparison found nothing: no table in 33.2M calls disagrees with
+  its frame pointer. The findings are the 14 in 6 files that the RSP
+  comparison gave, each checked against
+  `readelf --debug-dump=frames-interp`; six of them are now reported by
+  the realigned-frame rule and no longer depend on the `SUB` behind the
+  `AND`.
 
   | File | Findings | What it is |
   |---|---|---|
@@ -1837,12 +1880,14 @@ stays in the default scan.*
   callee stops or goes astray at that frame; whether to annotate them is the
   project's call.
 
-  The nine in libmvec are plain mistakes of two kinds. `_ZGVbN4vv_atan2f_sse2`,
-  `hypotf` and `powf` do `push rbx ; sub rsp, 0x20` and annotate the SUB as
-  40 bytes, so the table reads `RSP+56` where the code is at `RSP+48`, and
-  stays 8 out until the return (`atan2f` read in full, the other two
-  assumed alike). The six AVX `sincos` wrappers, going by `_ZGVcN4vl8l8_sincos`,
-  do `push rbp ;
-  mov rbp, rsp ; and rsp, -32 ; sub rsp, 0x20 ; push rbx ; push r14` and keep
-  `CFA = RSP+16` throughout, never switching the CFA to RBP, so the table is
-  wrong from the AND onward.
+  The nine in libmvec are plain mistakes of three kinds, reported as
+  [sourceware bug 35128](https://sourceware.org/bugzilla/show_bug.cgi?id=35128)
+  with a patch that was built and tested. `_ZGVbN4vv_atan2f_sse2`, `hypotf`
+  and `powf` do `push rbx ; sub rsp, 0x20` and annotate the SUB as 40 bytes,
+  so the table reads `RSP+56` where the code is at `RSP+48`, and stays 8 out
+  until the return. Four AVX `sincos` wrappers (`_ZGVcN4vl8l8_sincos` and its
+  kin) do `push rbp ; mov rbp, rsp ; and rsp, -32` and keep `CFA = RSP+16`
+  throughout, never switching the CFA to RBP. The two exported ones,
+  `_ZGVcN4vvv_sincos` and `_ZGVcN8vvv_sincosf`, do the same with no CFI at
+  all. Before the patch gdb loses the stack below these wrappers; after it,
+  the backtrace reaches `main`.

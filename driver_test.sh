@@ -1131,6 +1131,9 @@ EOF
 # bytes out at the call; stale only lets its table lapse across the epilogue,
 # which nothing unwinding from a call site notices; outermost marks its
 # return address undefined, as _start does, and has no caller to unwind to.
+# framed has a frame pointer and says so; adjusted has one too, and annotates
+# a push as if it had not, behind a jump; realigned rounds RSP down to 32
+# bytes and leaves its CFA on RSP.
 cat >"$dir/unwind.s" <<'EOF'
     .text
     .globl _start
@@ -1184,6 +1187,61 @@ outermost:
     ret
     .cfi_endproc
     .size outermost, . - outermost
+    .globl framed
+    .type framed, @function
+framed:
+    .cfi_startproc
+    pushq %rbp
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %rbp, 0
+    movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
+    pushq %rbx
+    call _start
+    popq %rbx
+    popq %rbp
+    .cfi_def_cfa %rsp, 8
+    ret
+    .cfi_endproc
+    .size framed, . - framed
+    .globl adjusted
+    .type adjusted, @function
+adjusted:
+    .cfi_startproc
+    pushq %rbp
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %rbp, 0
+    movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
+    jmp 1f
+    ret
+1:
+    pushq %rbx
+    .cfi_adjust_cfa_offset 8
+    call _start
+    call _start
+    popq %rbx
+    .cfi_adjust_cfa_offset -8
+    popq %rbp
+    .cfi_def_cfa %rsp, 8
+    ret
+    .cfi_endproc
+    .size adjusted, . - adjusted
+    .globl realigned
+    .type realigned, @function
+realigned:
+    .cfi_startproc
+    pushq %rbp
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %rbp, 0
+    movq %rsp, %rbp
+    andq $-32, %rsp
+    call _start
+    leave
+    .cfi_def_cfa %rsp, 8
+    ret
+    .cfi_endproc
+    .size realigned, . - realigned
     .section .note.GNU-stack, "", @progbits
 EOF
 
@@ -1883,21 +1941,29 @@ expect '^undefined flag read at offset: .*\(mulzero\+0x7\): jz ' \
 run 1 -a all "$dir/undefflag"
 expect '^ +1 +undefined flag read$' "undefined flag read under -a all"
 
-# A call made with the unwind table's CFA out of step with RSP is a
-# correctness review item, reported at the call: one of unwind's four calls.
+# A call made with the unwind table's CFA out of step with RSP or RBP is a
+# correctness review item, reported at the call: three of unwind's eight
+# calls, adjusted's two counting once.
 run 0 "$dir/unwind"
 reject 'unwind info mismatch' "correctness finding in the default scan"
 run 1 -v -a correctness "$dir/unwind"
-expect '^ +1 +unwind info mismatch$' "count of 1 for the unannotated push"
+expect '^ +3 +unwind info mismatch$' "count of 3 unwind mismatches"
 expect '^unwind info mismatch at offset: .*\(missed\+0x1\): call ' \
     "the call in missed named"
+expect '^unwind info mismatch at offset: .*\(adjusted\+0x8\): call ' \
+    "the first call in adjusted named"
+expect '^unwind info mismatch at offset: .*\(realigned\+0x8\): call ' \
+    "the call in realigned named"
+reject 'unwind info mismatch at offset: .*\(framed\+' \
+    "finding in a function whose frame pointer is annotated"
 if command -v python3 >/dev/null 2>&1; then
     "$X86LINT" --json -a correctness "$dir/unwind" >"$dir/unwind.json" 2>/dev/null
     python3 - "$dir/unwind.json" <<'PYEOF' || fail "--json unwind finding"
 import json, sys
 doc = json.load(open(sys.argv[1]))
 hits = [f for f in doc['findings'] if f['check'] == 'unwind info mismatch']
-assert len(hits) == 1 and hits[0]['function'] == 'missed', hits
+assert sorted(h['function'] for h in hits) == \
+    ['adjusted', 'missed', 'realigned'], hits
 PYEOF
 fi
 

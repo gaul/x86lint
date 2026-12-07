@@ -16384,31 +16384,283 @@ static const x86lint_cfa_row *cfa_row_at(const x86lint_cfa_row *rows,
     return lo == 0 ? NULL : &rows[lo - 1];
 }
 
+// What the unwind check knows of a frame from the code alone, each distance
+// counted from the canonical frame address: `sp_depth` to RSP and `fp_off` to
+// RBP, each with a flag saying it is known on the fall-through path to this
+// instruction. `realigned` says RSP was rounded down to more than the ABI's
+// 16 bytes and not set from a register since, so no constant offset from it
+// can name the CFA.
+struct unwind_state {
+    bool sp_known;
+    bool fp_known;
+    bool realigned;
+    int64_t sp_depth;
+    int64_t fp_off;
+};
+
+// True when the instruction writes any part of `reg`, a 64-bit register.
+static bool writes_gpr64(const xed_decoded_inst_t *xedd, xed_reg_enum_t reg)
+{
+    const xed_inst_t *xi = xed_decoded_inst_inst(xedd);
+    unsigned nops = xed_inst_noperands(xi);
+    for (unsigned i = 0; i < nops; ++i) {
+        const xed_operand_t *operand = xed_inst_operand(xi, i);
+        xed_operand_enum_t name = xed_operand_name(operand);
+        if ((!xed_operand_is_register(name) &&
+             !xed_operand_is_memory_addressing_register(name)) ||
+            !xed_operand_written(operand)) {
+            continue;
+        }
+        if (xed_get_largest_enclosing_register(
+                xed_decoded_inst_get_reg(xedd, name)) == reg) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Carry `st` across one instruction that is not a control transfer. RSP and
+// RBP are each followed through the constant adjustments and through the
+// copies between them that a frame-pointer prologue and epilogue are made
+// of: `mov rbp, rsp`, `lea rbp, [rsp+d]`, `mov rsp, rbp`, `lea rsp, [rbp+d]`
+// and LEAVE. Any other write to either register ends what is known of it.
+static void unwind_step(const xed_decoded_inst_t *xedd, struct unwind_state *st)
+{
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(xedd);
+    xed_reg_enum_t dst = xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0);
+    bool reg_form = xed_decoded_inst_number_of_memory_operands(xedd) == 0;
+    struct unwind_state in = *st;
+
+    if (ic == XED_ICLASS_LEAVE) {
+        // mov rsp, rbp ; pop rbp
+        st->sp_known = in.fp_known;
+        st->sp_depth = in.fp_off - 8;
+        st->fp_known = false;
+        st->realigned = false;
+        return;
+    }
+    if (ic == XED_ICLASS_MOV && reg_form) {
+        xed_reg_enum_t src = xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG1);
+        if (dst == XED_REG_RBP && src == XED_REG_RSP) {
+            st->fp_known = in.sp_known;
+            st->fp_off = in.sp_depth;
+            return;
+        }
+        if (dst == XED_REG_RSP && src == XED_REG_RBP) {
+            st->sp_known = in.fp_known;
+            st->sp_depth = in.fp_off;
+            st->realigned = false;
+            return;
+        }
+    }
+    if (ic == XED_ICLASS_LEA && (dst == XED_REG_RBP || dst == XED_REG_RSP) &&
+        xed_decoded_inst_get_index_reg(xedd, 0) == XED_REG_INVALID) {
+        xed_reg_enum_t base = xed_decoded_inst_get_base_reg(xedd, 0);
+        int64_t disp = xed_decoded_inst_get_memory_displacement_width(xedd, 0)
+            ? xed_decoded_inst_get_memory_displacement(xedd, 0) : 0;
+        if (dst == XED_REG_RBP && base == XED_REG_RSP) {
+            st->fp_known = in.sp_known;
+            st->fp_off = in.sp_depth - disp;
+            return;
+        }
+        if (dst == XED_REG_RSP && base == XED_REG_RBP) {
+            st->sp_known = in.fp_known;
+            st->sp_depth = in.fp_off - disp;
+            st->realigned = false;
+            return;
+        }
+    }
+    if (ic == XED_ICLASS_AND && dst == XED_REG_RSP && reg_form &&
+        xed_decoded_inst_get_immediate_width(xedd) != 0) {
+        // Rounding RSP down. To 16 bytes or fewer it may well do nothing,
+        // the ABI having aligned the stack already, and says nothing either
+        // way; to more it moves RSP by an amount no table can state.
+        int64_t mask = xed_decoded_inst_get_signed_immediate(xedd);
+        st->sp_known = false;
+        st->realigned = mask <= -32 && (-mask & (-mask - 1)) == 0;
+        return;
+    }
+    int64_t delta;
+    if (!rsp_delta(xedd, &delta)) {
+        st->sp_known = false;
+        st->realigned = false;
+    } else if (st->sp_known) {
+        st->sp_depth -= delta;
+    }
+    if (writes_gpr64(xedd, XED_REG_RBP)) {
+        st->fp_known = false;
+    }
+}
+
+// True for the transfers behind which nothing is known on the fall-through
+// path: the next instruction, if it runs at all, was reached from elsewhere.
+static bool unwind_path_ends(const xed_decoded_inst_t *xedd)
+{
+    xed_category_enum_t category = xed_decoded_inst_get_category(xedd);
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(xedd);
+    return category == XED_CATEGORY_UNCOND_BR ||
+        category == XED_CATEGORY_RET ||
+        category == XED_CATEGORY_SYSRET ||
+        category == XED_CATEGORY_INTERRUPT ||
+        ic == XED_ICLASS_UD0 || ic == XED_ICLASS_UD1 ||
+        ic == XED_ICLASS_UD2 || ic == XED_ICLASS_HLT;
+}
+
+// One pass over a function for x86lint_unwind_check, which makes two.
+//
+// With `sink` NULL it only asks whether the function has one frame pointer:
+// whether every write to RBP that the walk reaches is either a copy from an
+// RSP whose distance from the CFA is known, all such copies agreeing on the
+// distance, or the `pop rbp` or LEAVE that hands the caller's RBP back. If
+// so it returns true and the distance in *frame_fp.
+//
+// With `sink` set it compares and reports, and `frame_fp`, when not NULL, is
+// that distance from the first pass.
+static bool unwind_walk(const uint8_t *code, size_t flen, uint64_t pc0,
+                        size_t start, const uint8_t *reached,
+                        const x86lint_cfa_row *rows, size_t nrows,
+                        int64_t *frame_fp, struct finding_sink *sink,
+                        int *errors)
+{
+    struct unwind_state st = {0};
+    static const struct unwind_state nothing = {0};
+    bool one_frame = true, have_copy = false, fp_reported = false;
+    int64_t copy_fp = 0;
+    for (size_t off = 0; off < flen;) {
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, code + off, flen - off) != XED_ERROR_NONE) {
+            st = nothing;
+            off += 1;
+            continue;
+        }
+        size_t next = off + xed_decoded_inst_get_length(&xedd);
+        if (!reached_at(reached, off)) {
+            st = nothing;
+            off = next;
+            continue;
+        }
+        const x86lint_cfa_row *row = cfa_row_at(rows, nrows, pc0 + off);
+        xed_category_enum_t category = xed_decoded_inst_get_category(&xedd);
+        if (row == NULL) {
+            st = nothing;
+            off = next;
+            continue;
+        }
+        if (row->base != X86LINT_CFA_RSP) {
+            // Where the table has left RSP the code may be doing what a
+            // straight-line walk cannot count: a stack-clash probe loop
+            // runs under an R11-based CFA and moves RSP once per page.
+            st.sp_known = false;
+        }
+        if (category != XED_CATEGORY_NOP &&
+            category != XED_CATEGORY_WIDENOP) {
+            if (row->base == X86LINT_CFA_RSP && !st.sp_known &&
+                !st.realigned) {
+                st.sp_known = true;
+                st.sp_depth = row->offset;
+            } else if (row->base == X86LINT_CFA_RBP && !st.fp_known) {
+                st.fp_known = true;
+                st.fp_off = sink != NULL && frame_fp != NULL
+                    ? *frame_fp : row->offset;
+            }
+        }
+        if (category == XED_CATEGORY_CALL) {
+            if (sink != NULL) {
+                bool wrong = false;
+                if (row->base == X86LINT_CFA_RSP) {
+                    wrong = st.sp_known ? row->offset != st.sp_depth
+                                        : st.realigned;
+                } else if (row->base == X86LINT_CFA_RBP && st.fp_known &&
+                           row->offset != st.fp_off) {
+                    wrong = !fp_reported;
+                    fp_reported = true;
+                    st.fp_off = row->offset;
+                }
+                if (wrong) {
+                    emit_finding(sink, "unwind info mismatch", start + off,
+                        &xedd, code + off);
+                    ++*errors;
+                }
+            }
+            st.sp_known = false;
+            st.realigned = false;
+        } else if (unwind_path_ends(&xedd)) {
+            st = nothing;
+        } else {
+            unwind_step(&xedd, &st);
+            if (sink == NULL && writes_gpr64(&xedd, XED_REG_RBP)) {
+                xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&xedd);
+                if (ic == XED_ICLASS_LEAVE ||
+                    (ic == XED_ICLASS_POP &&
+                     xed_decoded_inst_get_reg(&xedd, XED_OPERAND_REG0) ==
+                         XED_REG_RBP)) {
+                    // the caller's RBP back
+                } else if (st.fp_known &&
+                           (!have_copy || copy_fp == st.fp_off)) {
+                    have_copy = true;
+                    copy_fp = st.fp_off;
+                } else {
+                    one_frame = false;
+                }
+            }
+        }
+        off = next;
+    }
+    if (sink == NULL && one_frame && have_copy) {
+        *frame_fp = copy_fp;
+        return true;
+    }
+    return false;
+}
+
 // Correctness review item: a CALL made while the function's unwind table
 // places the canonical frame address somewhere the code does not. The table
-// says "CFA = RSP + N" for each pc; the code moves RSP by amounts that can be
-// read off it -- PUSH, POP, `add/sub rsp, imm`, `lea rsp, [rsp+d]` -- so
-// between two points on a fall-through path the two must change together.
-// Where they have not, and a call is made, anything that unwinds through
-// that call (an exception, a backtrace, a profiler's stack walk) reads the
-// return address and the saved registers from the wrong slots. The usual
-// cause is a stack adjustment with no CFI beside it: inline or hand-written
-// assembly, or a compiler pass that moved one without the other.
+// says "CFA = RSP + N" or "CFA = RBP + N" for each pc. The code moves RSP by
+// amounts that can be read off it -- PUSH, POP, `add/sub rsp, imm`, `lea rsp,
+// [rsp+d]` -- and sets RBP from RSP, and RSP from RBP, in ways that can be
+// read off it too, so the table and the code must change together. Where
+// they have not, and a call is made, anything that unwinds through that call
+// (an exception, a backtrace, a profiler's stack walk) reads the return
+// address and the saved registers from the wrong slots. The usual cause is
+// a stack adjustment or a frame pointer set up with no CFI beside it, or CFI
+// written for an RSP-based frame in a function that has an RBP-based one:
+// inline or hand-written assembly, or a compiler pass that moved one
+// without the other.
 //
 // The claim is deliberately the narrow one. A table may lag the code for an
 // instruction or two, or go stale across an epilogue, without breaking
 // anything that unwinds only from call sites, and tables are written that
 // way on purpose; those are not reported. What is:
 //
-//   * The comparison starts from a row the table is taken at its word for:
-//     the first instruction reached with a "RSP + N" row and no history.
-//     A NOP is never that instruction -- GCC starts a cold fragment's FDE one
-//     byte early, on the padding, under the CIE's entry rule.
-//   * History ends, and the next row is taken at its word again, after
-//     anything whose effect on RSP is not a constant (LEAVE, `mov rsp, rbp`,
-//     `and rsp, -32`), after a jump, return or trap, after a CALL -- which
-//     may not return, so the row behind it can belong to another block --
-//     and wherever the CFA is not RSP-based.
+//   * RSP is compared along a fall-through path. The comparison starts from
+//     a row the table is taken at its word for: the first instruction
+//     reached with a "RSP + N" row and nothing known of RSP. A NOP is never
+//     that instruction -- GCC starts a cold fragment's FDE one byte early,
+//     on the padding, under the CIE's entry rule. What is known ends, and
+//     the next row is taken at its word again, after anything whose effect
+//     on RSP is not a constant and not a copy from a known RBP, after a
+//     jump, return or trap, after a CALL -- which may not return, so the
+//     row behind it can belong to another block -- and wherever the row is
+//     not RSP-based.
+//   * RBP is compared across the whole function where the function has one
+//     frame pointer: every write to RBP is a copy from an RSP at a known
+//     distance from the CFA, the copies agreeing, or the `pop rbp` or LEAVE
+//     that undoes it. Then RBP at any call is that frame pointer or the
+//     caller's, whatever path led there, and a row that says "RBP + N" with
+//     another N is wrong on every one of them. This is where CFI written
+//     for an RSP-based frame shows: `.cfi_adjust_cfa_offset` beside a PUSH
+//     moves a CFA that the PUSH did not.
+//   * In any other function RBP is compared as RSP is, from a row taken at
+//     its word, except that what is known survives a CALL: the callee
+//     preserves RBP.
+//   * A row that is "RSP + N" after `and rsp, -32` or wider is wrong at any
+//     call made before RSP is next set from a register: the AND moved RSP
+//     by an amount that differs from one activation to the next. This is
+//     the frame that needed an RBP-based CFA and was not given one.
+//   * An RBP mismatch is reported once in a function, at the first call it
+//     is seen at, so one wrong annotation is not repeated at every call
+//     behind it.
 //   * Only code a walk from the function's start reaches is compared (see
 //     collect_reached), so a jump table inside a function cannot supply a
 //     PUSH.
@@ -16439,57 +16691,17 @@ int x86lint_unwind_check(const uint8_t *inst, size_t len, uint64_t vaddr,
     uint8_t *reached = collect_reached(code, flen, NULL);
     int errors = 0;
 
-    // `depth` is the CFA's offset from RSP as the code makes it, counted from
-    // the last row taken at its word; `known` says there is such a row behind
-    // this instruction on a fall-through path.
-    bool known = false;
-    int64_t depth = 0;
-    for (size_t off = 0; off < flen;) {
-        xed_decoded_inst_t xedd;
-        decode_init(&xedd);
-        if (xed_decode(&xedd, code + off, flen - off) != XED_ERROR_NONE) {
-            known = false;
-            off += 1;
-            continue;
-        }
-        size_t next = off + xed_decoded_inst_get_length(&xedd);
-        if (!reached_at(reached, off)) {
-            known = false;
-            off = next;
-            continue;
-        }
-        const x86lint_cfa_row *row =
-            cfa_row_at(rows, nrows, vaddr + start + off);
-        xed_category_enum_t category = xed_decoded_inst_get_category(&xedd);
-        if (row == NULL || row->base != X86LINT_CFA_RSP) {
-            known = false;
-        } else if (!known && category != XED_CATEGORY_NOP &&
-                   category != XED_CATEGORY_WIDENOP) {
-            known = true;
-            depth = row->offset;
-        }
-        if (known && row->offset != depth &&
-            category == XED_CATEGORY_CALL) {
-            emit_finding(&sink, "unwind info mismatch", start + off, &xedd,
-                code + off);
-            ++errors;
-        }
-        xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&xedd);
-        int64_t delta;
-        if (category == XED_CATEGORY_CALL ||
-            category == XED_CATEGORY_UNCOND_BR ||
-            category == XED_CATEGORY_RET ||
-            category == XED_CATEGORY_SYSRET ||
-            category == XED_CATEGORY_INTERRUPT ||
-            ic == XED_ICLASS_UD0 || ic == XED_ICLASS_UD1 ||
-            ic == XED_ICLASS_UD2 || ic == XED_ICLASS_HLT ||
-            !rsp_delta(&xedd, &delta)) {
-            known = false;
-        } else if (known) {
-            depth -= delta;
-        }
-        off = next;
+    // The first pass is for the RBP-based rows, and skipped without any.
+    bool by_rbp = false;
+    for (size_t i = 0; i < nrows && !by_rbp; ++i) {
+        by_rbp = rows[i].base == X86LINT_CFA_RBP;
     }
+    int64_t frame_fp = 0;
+    bool one_frame = by_rbp &&
+        unwind_walk(code, flen, vaddr + start, start, reached, rows, nrows,
+                    &frame_fp, NULL, NULL);
+    unwind_walk(code, flen, vaddr + start, start, reached, rows, nrows,
+                one_frame ? &frame_fp : NULL, &sink, &errors);
     free(reached);
     return errors;
 }

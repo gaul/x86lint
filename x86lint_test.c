@@ -1127,11 +1127,11 @@ static void unwind_check_test(void)
         {0x1001, 8, X86LINT_CFA_RSP},
     };
     assert(unwind_findings(push_call, sizeof(push_call), wrong_way, 2) == 1);
-    // A frame-pointer CFA does not move with RSP, and is not followed.
-    static const x86lint_cfa_row by_rbp[] = {
+    // A CFA that is neither RSP- nor RBP-based is not followed.
+    static const x86lint_cfa_row by_other[] = {
         {0x1000, 16, X86LINT_CFA_OTHER},
     };
-    assert(unwind_findings(push_call, sizeof(push_call), by_rbp, 1) == 0);
+    assert(unwind_findings(push_call, sizeof(push_call), by_other, 1) == 0);
 
     // sub rsp, 0x18 and lea rsp, [rsp+0x18] count as the PUSH does.
     static const uint8_t sub_call[] = {
@@ -1216,6 +1216,137 @@ static void unwind_check_test(void)
         0xC3,                          // 0x1008 ret
     };
     assert(unwind_findings(skipped, sizeof(skipped), missed, 1) == 0);
+
+    // A frame-pointer function: the CFA goes over to RBP at the distance
+    // RSP had when RBP was set from it.
+    static const uint8_t fp_call[] = {
+        0x55,                          // 0x1000 push rbp
+        0x48, 0x89, 0xE5,              // 0x1001 mov rbp, rsp
+        0xE8, 0x02, 0x00, 0x00, 0x00,  // 0x1004 call 0x100b
+        0x5D,                          // 0x1009 pop rbp
+        0xC3,                          // 0x100a ret
+        0xC3,                          // 0x100b ret
+    };
+    static const x86lint_cfa_row fp_exact[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP},
+        {0x1004, 16, X86LINT_CFA_RBP},
+        {0x100a, 8, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(fp_call, sizeof(fp_call), fp_exact, 4) == 0);
+    static const x86lint_cfa_row fp_deep[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP},
+        {0x1004, 24, X86LINT_CFA_RBP},
+    };
+    assert(unwind_findings(fp_call, sizeof(fp_call), fp_deep, 3) == 1);
+
+    // CFI written for an RSP-based frame in an RBP-based one: the PUSH is
+    // annotated, and moves a CFA it did not move. Reported once, not at
+    // each call behind it.
+    static const uint8_t fp_push[] = {
+        0x55,                          // 0x1000 push rbp
+        0x48, 0x89, 0xE5,              // 0x1001 mov rbp, rsp
+        0x53,                          // 0x1004 push rbx
+        0xE8, 0x07, 0x00, 0x00, 0x00,  // 0x1005 call 0x1011
+        0xE8, 0x02, 0x00, 0x00, 0x00,  // 0x100a call 0x1011
+        0x5B,                          // 0x100f pop rbx
+        0x5D,                          // 0x1010 pop rbp
+        0xC3,                          // 0x1011 ret
+    };
+    static const x86lint_cfa_row fp_adjusted[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP},
+        {0x1004, 16, X86LINT_CFA_RBP},
+        {0x1005, 24, X86LINT_CFA_RBP},
+    };
+    assert(unwind_findings(fp_push, sizeof(fp_push), fp_adjusted, 4) == 1);
+    assert(unwind_findings(fp_push, sizeof(fp_push), fp_adjusted, 3) == 0);
+
+    // The frame pointer holds on every path, so a wrong row behind a jump
+    // is as wrong as one on the fall-through path.
+    static const uint8_t fp_jump[] = {
+        0x55,                          // 0x1000 push rbp
+        0x48, 0x89, 0xE5,              // 0x1001 mov rbp, rsp
+        0xEB, 0x01,                    // 0x1004 jmp 0x1007
+        0xC3,                          // 0x1006 ret
+        0xE8, 0x01, 0x00, 0x00, 0x00,  // 0x1007 call 0x100d
+        0x5D,                          // 0x100c pop rbp
+        0xC3,                          // 0x100d ret
+    };
+    static const x86lint_cfa_row fp_block[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP},
+        {0x1004, 16, X86LINT_CFA_RBP},
+        {0x1007, 24, X86LINT_CFA_RBP},
+    };
+    assert(unwind_findings(fp_jump, sizeof(fp_jump), fp_block, 4) == 1);
+    // A fragment that sets no frame pointer up was entered with one: its
+    // RBP-based row is taken at its word.
+    static const x86lint_cfa_row fp_fragment[] = {
+        {0x1000, 24, X86LINT_CFA_RBP},
+    };
+    assert(unwind_findings(cold, sizeof(cold), fp_fragment, 1) == 0);
+
+    // RBP written some other way is not one frame pointer: the row after
+    // the write is taken at its word.
+    static const uint8_t fp_reused[] = {
+        0x55,                          // 0x1000 push rbp
+        0x48, 0x89, 0xE5,              // 0x1001 mov rbp, rsp
+        0x48, 0x89, 0xFD,              // 0x1004 mov rbp, rdi
+        0xE8, 0x01, 0x00, 0x00, 0x00,  // 0x1007 call 0x100d
+        0x5D,                          // 0x100c pop rbp
+        0xC3,                          // 0x100d ret
+    };
+    assert(unwind_findings(fp_reused, sizeof(fp_reused), fp_block, 4) == 0);
+
+    // `and rsp, -32` leaves no constant between RSP and the CFA: a row
+    // still RSP-based at the call is wrong, an RBP-based one is the fix,
+    // and `and rsp, -16` may have moved nothing.
+    static uint8_t realign[] = {
+        0x55,                          // 0x1000 push rbp
+        0x48, 0x89, 0xE5,              // 0x1001 mov rbp, rsp
+        0x48, 0x83, 0xE4, 0xE0,        // 0x1004 and rsp, -32
+        0xE8, 0x02, 0x00, 0x00, 0x00,  // 0x1008 call 0x100f
+        0xC9,                          // 0x100d leave
+        0xC3,                          // 0x100e ret
+        0xC3,                          // 0x100f ret
+    };
+    static const x86lint_cfa_row realign_rows[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP},
+        {0x1004, 16, X86LINT_CFA_RBP},
+    };
+    assert(unwind_findings(realign, sizeof(realign), realign_rows, 2) == 1);
+    assert(unwind_findings(realign, sizeof(realign), realign_rows, 3) == 0);
+    realign[7] = 0xF0;                 // and rsp, -16
+    assert(unwind_findings(realign, sizeof(realign), realign_rows, 2) == 0);
+
+    // LEAVE with a known frame pointer leaves a known RSP: the CFA is 8
+    // above it, whatever the frame held.
+    static const uint8_t fp_leave[] = {
+        0x55,                          // 0x1000 push rbp
+        0x48, 0x89, 0xE5,              // 0x1001 mov rbp, rsp
+        0x48, 0x83, 0xEC, 0x20,        // 0x1004 sub rsp, 0x20
+        0xC9,                          // 0x1008 leave
+        0xE8, 0x01, 0x00, 0x00, 0x00,  // 0x1009 call 0x100f
+        0xC3,                          // 0x100e ret
+        0xC3,                          // 0x100f ret
+    };
+    static const x86lint_cfa_row left[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP},
+        {0x1004, 16, X86LINT_CFA_RBP},
+        {0x1009, 8, X86LINT_CFA_RSP},
+    };
+    static const x86lint_cfa_row left_deep[] = {
+        {0x1000, 8, X86LINT_CFA_RSP},
+        {0x1001, 16, X86LINT_CFA_RSP},
+        {0x1004, 16, X86LINT_CFA_RBP},
+        {0x1009, 16, X86LINT_CFA_RSP},
+    };
+    assert(unwind_findings(fp_leave, sizeof(fp_leave), left, 4) == 0);
+    assert(unwind_findings(fp_leave, sizeof(fp_leave), left_deep, 4) == 1);
 
     // No table, no finding; a range outside the buffer is refused.
     assert(unwind_findings(push_call, sizeof(push_call), NULL, 0) == 0);

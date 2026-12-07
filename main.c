@@ -2451,8 +2451,10 @@ static bool unwind_push_row(struct unwind_tables *t, uint64_t pc,
     }
     t->rows[t->nrows].pc = pc;
     t->rows[t->nrows].offset = st->offset;
-    t->rows[t->nrows].base = !st->expr && st->reg == 7      // DWARF 7: rsp
-        ? X86LINT_CFA_RSP : X86LINT_CFA_OTHER;
+    t->rows[t->nrows].base = st->expr ? X86LINT_CFA_OTHER
+        : st->reg == 7 ? X86LINT_CFA_RSP                    // DWARF 7: rsp
+        : st->reg == 6 ? X86LINT_CFA_RBP                    // DWARF 6: rbp
+        : X86LINT_CFA_OTHER;
     t->nrows++;
     return true;
 }

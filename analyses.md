@@ -194,6 +194,34 @@ argue for or against each, live in [TODO.md](TODO.md).
   anywhere in the corpus**, since `LOCK XADD` is the one value-returning
   locked form and LLVM reaches for it directly
 
+## CMP foldable into SUB
+
+* `4883F901 7405 4883E901` (CMP RCX, 1; JE L; SUB RCX, 1) -- the compare and
+  the subtraction on the fall-through compute the same difference. SUB r, X
+  sets every arithmetic flag exactly as CMP r, X does, so the SUB can take
+  the CMP's place ahead of the branch, which then reads the same flags, and
+  the later SUB is deleted. CMP and SUB of one form encode at one length, so
+  the rewrite drops a whole instruction. `ADD r, -X` matches as the SUB it
+  is, and up to eight instructions may sit between the branch and the SUB
+* What changes is the register: from the branch on it holds r - X. So it
+  must be dead where the branch goes (a RET or call there keeps it live),
+  and nothing on the fall-through before the SUB may read it, write it,
+  write the register X names, read the flags or transfer control. No edge
+  may enter at the branch or through the SUB, and an `ADD r, -X`, whose CF
+  differs from the SUB's, or a flag write between, which the moved SUB no
+  longer overwrites, needs every arithmetic flag dead past it. Register
+  operands only; a branch that reads the register (`JRCXZ`, `LOOP`) is
+  not matched
+* LLVM #195589 and #58636. Across the 7,403-file Fedora corpus, 6,671 in
+  1,121 files: libpypy 252, Chromium 227, Fedora's libxul 224, OpenBLAS
+  209, libnode 140, Mozilla's libxul 98. Every compiler leaves it: glibc's
+  `__pthread_mutex_cond_lock` (`cmp eax, -1 ; ... ; add eax, 1`), libstdc++
+  17, libLLVM 15, rg 6, Go's compiler 4. The typical site is a bounds or
+  length check whose taken side is the epilogue, which reloads the
+  register: `cmp rbx, rdx ; jb L ; sub rbx, rdx`, `L: mov rbx, [rbp-0x28]`.
+  The census in `tools/shapescan` counts 10,918 by treating the scratch
+  registers as dead at a RET; the check keeps them live
+
 ## constant condition after immediate
 
 * `B910000000 4883F928 77xx` (MOV ECX, 0x10; CMP RCX, 0x28; JA) -- the

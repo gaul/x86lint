@@ -7814,6 +7814,181 @@ static void check_cmp_128_branch_test(void)
     ASSERT_FINDINGS_AMONG(edge_on_branch, "oversized CMP 128", 0, 1);
 }
 
+// Multi-instruction peephole: cmp r, X ; jcc ; ... ; sub r, X subtracts twice,
+// and the SUB can take the CMP's place. The register must be dead where the
+// branch goes, since it now arrives subtracted; fixtures kill it there with a
+// MOV and keep it live with a RET.
+static void check_cmp_sub_test(void)
+{
+    // cmp rcx, 8 ; je L ; sub rcx, 8 ; ret ; L: mov ecx, 5 ; ret: fires.
+    static const uint8_t imm64[] = {
+        0x48, 0x83, 0xF9, 0x08,              // 0: cmp rcx, 8
+        0x74, 0x05,                          // 4: je 11
+        0x48, 0x83, 0xE9, 0x08,              // 6: sub rcx, 8
+        0xC3,                                // 10: ret
+        0xB9, 0x05, 0x00, 0x00, 0x00,        // 11: mov ecx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(imm64, "CMP foldable into SUB", 1);
+
+    // Register operands: cmp eax, ecx ; jb L ; sub eax, ecx: fires.
+    static const uint8_t regs[] = {
+        0x39, 0xC8,                          // 0: cmp eax, ecx
+        0x72, 0x03,                          // 2: jb 7
+        0x29, 0xC8,                          // 4: sub eax, ecx
+        0xC3,                                // 6: ret
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 7: mov eax, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(regs, "CMP foldable into SUB", 1);
+
+    // ADD r, -X with the flags dead past it (RET): fires.
+    static const uint8_t add_neg[] = {
+        0x83, 0xFB, 0x08,                    // 0: cmp ebx, 8
+        0x73, 0x04,                          // 3: jae 9
+        0x83, 0xC3, 0xF8,                    // 5: add ebx, -8
+        0xC3,                                // 8: ret
+        0xBB, 0x05, 0x00, 0x00, 0x00,        // 9: mov ebx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(add_neg, "CMP foldable into SUB", 1);
+
+    // ADD r, -X sets another CF, and SETB reads it: suppress.
+    static const uint8_t add_cf_read[] = {
+        0x83, 0xFB, 0x08,                    // 0: cmp ebx, 8
+        0x73, 0x07,                          // 3: jae 12
+        0x83, 0xC3, 0xF8,                    // 5: add ebx, -8
+        0x0F, 0x92, 0xC0,                    // 8: setb al
+        0xC3,                                // 11: ret
+        0xBB, 0x05, 0x00, 0x00, 0x00,        // 12: mov ebx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(add_cf_read, "CMP foldable into SUB", 0);
+    // The SUB's own flags are CMP's, so SETB after SUB reads the same: fires.
+    static const uint8_t sub_cf_read[] = {
+        0x83, 0xFB, 0x08,                    // 0: cmp ebx, 8
+        0x73, 0x07,                          // 3: jae 12
+        0x83, 0xEB, 0x08,                    // 5: sub ebx, 8
+        0x0F, 0x92, 0xC0,                    // 8: setb al
+        0xC3,                                // 11: ret
+        0xBB, 0x05, 0x00, 0x00, 0x00,        // 12: mov ebx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(sub_cf_read, "CMP foldable into SUB", 1);
+
+    // An unrelated instruction between: fires.
+    static const uint8_t between[] = {
+        0x48, 0x83, 0xF9, 0x08,              // 0: cmp rcx, 8
+        0x74, 0x0A,                          // 4: je 16
+        0xBA, 0x05, 0x00, 0x00, 0x00,        // 6: mov edx, 5
+        0x48, 0x83, 0xE9, 0x08,              // 11: sub rcx, 8
+        0xC3,                                // 15: ret
+        0xB9, 0x05, 0x00, 0x00, 0x00,        // 16: mov ecx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(between, "CMP foldable into SUB", 1);
+    // A flag write between, then a reader past the SUB, which would now see
+    // the ADD's flags rather than the SUB's: suppress.
+    static const uint8_t between_flags[] = {
+        0x48, 0x83, 0xF9, 0x08,              // 0: cmp rcx, 8
+        0x74, 0x0B,                          // 4: je 17
+        0x01, 0xD2,                          // 6: add edx, edx
+        0x48, 0x83, 0xE9, 0x08,              // 8: sub rcx, 8
+        0x0F, 0x92, 0xC0,                    // 12: setb al
+        0xC3,                                // 15: ret
+        0xC3,                                // 16: ret
+        0xB9, 0x05, 0x00, 0x00, 0x00,        // 17: mov ecx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(between_flags, "CMP foldable into SUB", 0);
+    // The same with nothing reading them: fires.
+    static const uint8_t between_flags_dead[] = {
+        0x48, 0x83, 0xF9, 0x08,              // 0: cmp rcx, 8
+        0x74, 0x07,                          // 4: je 13
+        0x01, 0xD2,                          // 6: add edx, edx
+        0x48, 0x83, 0xE9, 0x08,              // 8: sub rcx, 8
+        0xC3,                                // 12: ret
+        0xB9, 0x05, 0x00, 0x00, 0x00,        // 13: mov ecx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(between_flags_dead, "CMP foldable into SUB", 1);
+
+    // The register reaches a RET on the taken side: suppress.
+    static const uint8_t taken_live[] = {
+        0x48, 0x83, 0xF9, 0x08,              // 0: cmp rcx, 8
+        0x74, 0x05,                          // 4: je 11
+        0x48, 0x83, 0xE9, 0x08,              // 6: sub rcx, 8
+        0xC3,                                // 10: ret
+        0xC3,                                // 11: ret
+    };
+    ASSERT_FINDINGS(taken_live, "CMP foldable into SUB", 0);
+
+    // A read of the register between: suppress.
+    static const uint8_t between_read[] = {
+        0x48, 0x83, 0xF9, 0x08,              // 0: cmp rcx, 8
+        0x74, 0x07,                          // 4: je 13
+        0x89, 0xCA,                          // 6: mov edx, ecx
+        0x48, 0x83, 0xE9, 0x08,              // 8: sub rcx, 8
+        0xC3,                                // 12: ret
+        0xB9, 0x05, 0x00, 0x00, 0x00,        // 13: mov ecx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(between_read, "CMP foldable into SUB", 0);
+    // A write of the source register between: suppress.
+    static const uint8_t source_written[] = {
+        0x39, 0xC8,                          // 0: cmp eax, ecx
+        0x72, 0x08,                          // 2: jb 12
+        0xB9, 0x01, 0x00, 0x00, 0x00,        // 4: mov ecx, 1
+        0x29, 0xC8,                          // 9: sub eax, ecx
+        0xC3,                                // 11: ret
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 12: mov eax, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(source_written, "CMP foldable into SUB", 0);
+
+    // Another constant, and another width of the register: suppress.
+    static const uint8_t other_imm[] = {
+        0x48, 0x83, 0xF9, 0x08,              // 0: cmp rcx, 8
+        0x74, 0x05,                          // 4: je 11
+        0x48, 0x83, 0xE9, 0x02,              // 6: sub rcx, 2
+        0xC3,                                // 10: ret
+        0xB9, 0x05, 0x00, 0x00, 0x00,        // 11: mov ecx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(other_imm, "CMP foldable into SUB", 0);
+    static const uint8_t other_width[] = {
+        0x83, 0xF9, 0x08,                    // 0: cmp ecx, 8
+        0x74, 0x05,                          // 3: je 10
+        0x48, 0x83, 0xE9, 0x08,              // 5: sub rcx, 8
+        0xC3,                                // 9: ret
+        0xB9, 0x05, 0x00, 0x00, 0x00,        // 10: mov ecx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(other_width, "CMP foldable into SUB", 0);
+
+    // An edge onto the SUB arrives with the register unsubtracted: suppress.
+    static const uint8_t edge_on_sub[] = {
+        0x48, 0x83, 0xF9, 0x08,              // 0: cmp rcx, 8
+        0x74, 0x05,                          // 4: je 11
+        0x48, 0x83, 0xE9, 0x08,              // 6: sub rcx, 8  <- edge
+        0xC3,                                // 10: ret
+        0xB9, 0x05, 0x00, 0x00, 0x00,        // 11: mov ecx, 5
+        0xEB, 0xF4,                          // 16: jmp 6
+    };
+    ASSERT_FINDINGS(edge_on_sub, "CMP foldable into SUB", 0);
+
+    // A compare with memory is not matched.
+    static const uint8_t mem[] = {
+        0x48, 0x83, 0x39, 0x08,              // 0: cmp qword [rcx], 8
+        0x74, 0x05,                          // 4: je 11
+        0x48, 0x83, 0x29, 0x08,              // 6: sub qword [rcx], 8
+        0xC3,                                // 10: ret
+        0xB9, 0x05, 0x00, 0x00, 0x00,        // 11: mov ecx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(mem, "CMP foldable into SUB", 0);
+}
+
 // Multi-instruction peephole: setcc X ; test X, X ; je/jne branches on a
 // condition the preceding compare's flags already hold (setcc preserves them),
 // so the test is redundant. check_instructions reports it against the setcc. The
@@ -12376,6 +12551,7 @@ int main(int argc, char *argv[])
     check_shift_pair_extend_test();
     check_cmp_one_branch_test();
     check_cmp_128_branch_test();
+    check_cmp_sub_test();
     check_setcc_branch_test();
     check_setcc_movzx_test();
     check_setcc_invert_test();

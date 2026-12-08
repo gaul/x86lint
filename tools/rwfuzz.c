@@ -1166,7 +1166,73 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 20)) {
+    switch (rnd(&g->rng, 21)) {
+    case 20: { // CMP r, X ; Jcc ; ... ; SUB r, X (or ADD r, -X)
+        static const int64_t XS[] = {1, 8, 16, 100, 127, -128, -1, 128,
+                                     4096};
+        if (s == r) {
+            s = body_reg_other(g, r);
+        }
+        int t = body_reg_other(g, r);
+        while (t == s) {
+            t = body_reg_other(g, r);
+        }
+        bool reg = chance(&g->rng, 35);
+        int nx = w == 8 ? 7 : 9;
+        int64_t x = XS[rnd(&g->rng, (unsigned) nx)];
+        char xs[24];
+        if (reg) {
+            snprintf(xs, sizeof(xs), "%s", gpr(s, w));
+        } else {
+            snprintf(xs, sizeof(xs), "%" PRId64, x);
+        }
+        int taken = new_label(g->p), join = new_label(g->p);
+        int start = g->p->n;
+        ADD("cmp %s, %s", gpr(r, w), xs);
+        ADD("j%s @%d", rand_cc(g), taken);
+        for (int k = (int) rnd(&g->rng, 3); k > 0; --k) {
+            switch (rnd(&g->rng, 10)) {
+            case 0: // reads r: refused
+                ADD("lea %s, [%s+8]", gpr(t, 64), gpr(r, 64));
+                break;
+            case 1: // writes the source: refused when it is one
+                ADD("mov %s, %d", gpr(s, 32), (int) rnd(&g->rng, 300));
+                break;
+            case 2: case 3: // writes flags
+                ADD("add %s, %s", gpr(t, 64), gpr(s, 64));
+                break;
+            default:
+                ADD("mov %s, %d", gpr(t, 32), (int) rnd(&g->rng, 300));
+                break;
+            }
+        }
+        // A wrong immediate or width now and then, which must not match.
+        int sw = chance(&g->rng, 8) && w != 8 ? (w == 64 ? 32 : 64) : w;
+        if (!reg && x > 0 && chance(&g->rng, 30)) {
+            ADD("add %s, %" PRId64, gpr(r, sw), -x);
+        } else if (!reg && chance(&g->rng, 5)) {
+            ADD("sub %s, %" PRId64, gpr(r, sw), x + 1);
+        } else {
+            ADD("sub %s, %s", gpr(r, sw), reg ? gpr(s, sw) : xs);
+        }
+        if (chance(&g->rng, 30)) { // reads the flags the SUB/ADD left
+            ADD("set%s %s", rand_cc(g), gpr(t, 8));
+        } else if (chance(&g->rng, 60)) { // or overwrites them all
+            ADD("add %s, %s", gpr(t, 64), gpr(r, 64));
+        }
+        ADD("jmp @%d", join);
+        // Where the branch goes, r is mostly redefined.
+        if (chance(&g->rng, 80)) {
+            ADD("mov %s, %d", gpr(r, 32), (int) rnd(&g->rng, 300))->label =
+                (short) taken;
+        } else {
+            ADD("lea %s, [%s+1]", gpr(t, 64), gpr(r, 64))->label =
+                (short) taken;
+        }
+        ADD("add %s, %s", gpr(t, 64), gpr(r, 64))->label = (short) join;
+        seal_last(g, g->p->n - start);
+        return;
+    }
     case 19: { // AND/OR/XOR whose immediate acts on the low byte or word
         static const char *const OPS[] = {"and", "or", "xor"};
         const char *op = OPS[rnd(&g->rng, 3)];
@@ -4991,6 +5057,53 @@ static bool rw_cmp_128(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// cmp r, X ; jcc ; ... ; sub r, X (or add r, -X): the CMP becomes the SUB
+// and the later SUB/ADD goes.
+static bool rw_cmp_sub(const struct view *v, int i, struct prog *out,
+                       char *why, size_t whylen)
+{
+    struct ins a, b;
+    ins_parse(itext(v, i), &a);
+    int r, bits;
+    if (strcmp(a.mn, "cmp") != 0 || a.nop != 2 ||
+        !reg_op(a.op[0], &r, &bits)) {
+        FAIL("not CMP reg, x");
+    }
+    int64_t x;
+    bool imm = imm_parse(a.op[1], &x);
+    int j = next_insn(v, i);
+    if (j < 0) {
+        FAIL("no branch");
+    }
+    ins_parse(itext(v, j), &b);
+    if (b.mn[0] != 'j' || strcmp(b.mn, "jmp") == 0) {
+        FAIL("`%s` is not a Jcc", b.mn);
+    }
+    int k = j;
+    for (int step = 0; step < 9; ++step) {
+        k = next_insn(v, k);
+        if (k < 0) {
+            break;
+        }
+        struct ins c;
+        ins_parse(itext(v, k), &c);
+        bool sub = strcmp(c.mn, "sub") == 0, add = strcmp(c.mn, "add") == 0;
+        if ((!sub && !add) || c.nop != 2 || strcmp(c.op[0], a.op[0]) != 0) {
+            continue;
+        }
+        int64_t y;
+        if (imm ? imm_parse(c.op[1], &y) &&
+                  ((uint64_t) y & width_mask(bits)) ==
+                  ((sub ? (uint64_t) x : 0 - (uint64_t) x) & width_mask(bits))
+                : sub && strcmp(c.op[1], a.op[1]) == 0) {
+            item_set(&out->it[i], "sub %s, %s", a.op[0], a.op[1]);
+            delete_item(out, k);
+            return true;
+        }
+    }
+    FAIL("no SUB of the compared operands");
+}
+
 static bool rw_neg_fold(const struct view *v, int i, struct prog *out,
                         char *why, size_t whylen)
 {
@@ -5068,6 +5181,7 @@ static const struct kind KINDS[] = {
     {"constant condition after immediate", rw_const_condition, MODE_FLAGS},
     {"suboptimal CMP one", rw_cmp_one, MODE_FLAGS},
     {"oversized CMP 128", rw_cmp_128, MODE_FLAGS},
+    {"CMP foldable into SUB", rw_cmp_sub, MODE_FLAGS},
     {"redundant TEST after SETcc", rw_setcc_test, MODE_FLAGS},
     {"suboptimal SETcc inversion", rw_setcc_xor, MODE_FLAGS},
     {"missing ANDN", rw_andn, MODE_FOLD},

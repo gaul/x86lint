@@ -11579,6 +11579,156 @@ static bool cmp_128_branch_foldable(const uint8_t *inst, size_t len,
     return !flags_live_after(inst, len, (size_t) target, FLAG_ARITH);
 }
 
+// Multi-instruction peephole. A compare whose branch falls through to a
+// subtraction of the same operands computes the subtraction twice:
+//
+//   cmp r13, 1 ; je L ; ... ; sub r13, 1   ->   sub r13, 1 ; je L ; ...
+//   cmp eax, ecx ; jb L ; sub eax, ecx     ->   sub eax, ecx ; jb L
+//   cmp ebx, 8 ; jae L ; add ebx, -8       ->   sub ebx, 8 ; jae L
+//
+// The CMP becomes the SUB (the same length: CMP and SUB are the /7 and /5
+// of one opcode group, and 38-3D and 28-2D of the same forms) and the later
+// SUB or ADD is deleted. LLVM #195589 and #58636. `cmp` is the decoded
+// instruction ending at `jcc_offset`; the caller reports against it.
+//
+// Soundness. SUB r, X sets OF, SF, ZF, AF, PF and CF exactly as CMP r, X
+// does, so the branch, and every reader of the flags on the taken side,
+// sees what it saw. What changes is r, which now holds r - X from the
+// branch on, and so:
+//
+// * r is dead at the taken target: reg_live_after_branch on the 64-bit
+//   register, LIVE at any RET or call, so a value that escapes is kept;
+// * on the fall-through, the instructions up to the SUB neither read nor
+//   write any part of r, read no flags, and are not control transfers, and
+//   none writes the register X names, so the SUB at the top computes what
+//   it computed at the bottom;
+// * the SUB matched has the CMP's destination register exactly (not a
+//   wider or narrower alias, which would set other flags) and the same
+//   source: the same register, or an immediate equal at the operand width,
+//   negated for ADD;
+// * no direct edge enters at the branch or anywhere through the SUB, which
+//   would arrive with r not yet subtracted;
+// * the flags the SUB/ADD left past itself are what they were, unless the
+//   instruction was ADD r, -X (whose CF, and OF at X = the minimum, differ
+//   from SUB r, X) or something between wrote flags (which the moved SUB
+//   no longer overwrites). Either way every arithmetic flag must be dead
+//   past it.
+//
+// A memory operand on either side is not matched, nor is a branch that
+// reads r (JRCXZ, LOOP). A fault between the two would observe r already
+// subtracted; like every reordering here, the rewrite is for code whose
+// faults are not resumed.
+static bool cmp_sub_foldable(const uint8_t *inst, size_t len,
+                             const uint8_t *branch_targets, size_t jcc_offset,
+                             const xed_decoded_inst_t *cmp)
+{
+    if (xed_decoded_inst_get_iclass(cmp) != XED_ICLASS_CMP ||
+        xed_decoded_inst_number_of_memory_operands(cmp) != 0) {
+        return false;
+    }
+    xed_reg_enum_t r = xed_decoded_inst_get_reg(cmp, XED_OPERAND_REG0);
+    if (xed_reg_class(r) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    bool imm = xed_operand_values_has_immediate(
+        xed_decoded_inst_operands_const(cmp));
+    xed_reg_enum_t s = XED_REG_INVALID;
+    if (!imm) {
+        s = xed_decoded_inst_get_reg(cmp, XED_OPERAND_REG1);
+        if (xed_reg_class(s) != XED_REG_CLASS_GPR) {
+            return false;
+        }
+    }
+    xed_reg_enum_t r64 = xed_get_largest_enclosing_register(r);
+    xed_reg_enum_t s64 = imm ? XED_REG_INVALID :
+        xed_get_largest_enclosing_register(s);
+    unsigned width = xed_decoded_inst_get_operand_width(cmp);
+    uint64_t opmask = width >= 64 ? UINT64_MAX : (((uint64_t) 1 << width) - 1);
+    uint64_t x = imm ? (uint64_t) xed_decoded_inst_get_signed_immediate(cmp) &
+                       opmask : 0;
+
+    if (jcc_offset >= len) {
+        return false;
+    }
+    xed_decoded_inst_t jcc;
+    decode_init(&jcc);
+    if (xed_decode(&jcc, inst + jcc_offset, len - jcc_offset) !=
+            XED_ERROR_NONE ||
+        xed_decoded_inst_get_category(&jcc) != XED_CATEGORY_COND_BR ||
+        xed_decoded_inst_get_branch_displacement_width(&jcc) == 0 ||
+        inst_reads_reg64(&jcc, r64)) {
+        return false;
+    }
+    size_t fall = jcc_offset + xed_decoded_inst_get_length(&jcc);
+    int64_t target = (int64_t) fall +
+        xed_decoded_inst_get_branch_displacement(&jcc);
+    if (target < 0 || (uint64_t) target >= (uint64_t) len) {
+        return false;
+    }
+
+    const int MAX_BETWEEN = 8;
+    bool flags_between = false;
+    size_t offset = fall;
+    for (int step = 0; step <= MAX_BETWEEN && offset < len; ++step) {
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, inst + offset, len - offset) != XED_ERROR_NONE) {
+            return false;
+        }
+        size_t after = offset + xed_decoded_inst_get_length(&xedd);
+        xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&xedd);
+        if ((ic == XED_ICLASS_SUB || ic == XED_ICLASS_ADD) &&
+            xed_decoded_inst_number_of_memory_operands(&xedd) == 0 &&
+            xed_decoded_inst_get_reg(&xedd, XED_OPERAND_REG0) == r) {
+            bool same;
+            if (imm) {
+                same = xed_operand_values_has_immediate(
+                           xed_decoded_inst_operands_const(&xedd)) &&
+                    xed_decoded_inst_get_operand_width(&xedd) == width &&
+                    ((uint64_t) xed_decoded_inst_get_signed_immediate(&xedd) &
+                     opmask) == (ic == XED_ICLASS_SUB ? x : (0 - x) & opmask);
+            } else {
+                same = ic == XED_ICLASS_SUB &&
+                    !xed_operand_values_has_immediate(
+                        xed_decoded_inst_operands_const(&xedd)) &&
+                    xed_decoded_inst_get_reg(&xedd, XED_OPERAND_REG1) == s;
+            }
+            if (!same || branch_target_in(branch_targets, jcc_offset, after) ||
+                reg_live_after_branch(inst, len, (size_t) target, r64)) {
+                return false;
+            }
+            return !((ic == XED_ICLASS_ADD || flags_between) &&
+                     flags_live_after(inst, len, after, FLAG_ARITH));
+        }
+        if (step == MAX_BETWEEN) {
+            return false;
+        }
+        xed_category_enum_t category = xed_decoded_inst_get_category(&xedd);
+        if (category == XED_CATEGORY_CALL ||
+            category == XED_CATEGORY_RET ||
+            category == XED_CATEGORY_UNCOND_BR ||
+            category == XED_CATEGORY_COND_BR ||
+            category == XED_CATEGORY_SYSCALL ||
+            category == XED_CATEGORY_SYSRET ||
+            category == XED_CATEGORY_INTERRUPT ||
+            inst_reads_reg64(&xedd, r64) || inst_writes_reg64(&xedd, r64) ||
+            (s64 != XED_REG_INVALID && inst_writes_reg64(&xedd, s64))) {
+            return false;
+        }
+        const xed_simple_flag_t *fi = xed_decoded_inst_get_rflags_info(&xedd);
+        if (fi != NULL) {
+            if (flag_set_to_mask(xed_simple_flag_get_read_flag_set(fi)) != 0) {
+                return false;
+            }
+            flags_between |=
+                flag_set_to_mask(xed_simple_flag_get_written_flag_set(fi)) != 0 ||
+                flag_set_to_mask(xed_simple_flag_get_undefined_flag_set(fi)) != 0;
+        }
+        offset = after;
+    }
+    return false;
+}
+
 // Multi-instruction peephole (three instructions). setcc X ; test X, X ; je/jne
 // materializes a condition into a byte register and then branches on that
 // register -- but SETcc writes no flags, so the flags the branch needs are the
@@ -16190,6 +16340,15 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // Reported against the cmp (at `offset`). See cmp_128_branch_foldable.
         if (cmp_128_branch_foldable(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "oversized CMP 128", offset, &xedd,
+                inst + offset);
+            ++errors;
+        }
+
+        // Multi-instruction peephole: cmp r, X ; jcc ; ... ; sub r, X
+        // subtracts twice; the SUB can take the CMP's place. Reported against
+        // the cmp (at `offset`). See cmp_sub_foldable.
+        if (cmp_sub_foldable(inst, len, branch_targets, next, &xedd)) {
+            emit_finding(&sink, "CMP foldable into SUB", offset, &xedd,
                 inst + offset);
             ++errors;
         }

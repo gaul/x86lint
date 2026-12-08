@@ -30,6 +30,7 @@ with the corpus populations that argue for or against each, live in
 | [bit-cast routed through a frame slot](analyses.md#bit-cast-routed-through-a-frame-slot) | `MOVD`/`MOVQ` between the register files, without the slot |
 | [branch to the next instruction](analyses.md#branch-to-the-next-instruction) | delete; control arrives there either way |
 | [CAS loop foldable into LOCK op](analyses.md#cas-loop-foldable-into-lock-op) | `LOCK OR`/`AND`/`XOR` |
+| [CMP foldable into SUB](analyses.md#cmp-foldable-into-sub) | the later `SUB` in the `CMP`'s place, ahead of the branch |
 | [constant condition after immediate](analyses.md#constant-condition-after-immediate) | delete the compare; the `Jcc`/`CMOVcc`/`SETcc` reading it has one outcome |
 | [constant condition after zeroing](analyses.md#constant-condition-after-zeroing) | same, the tested register being provably zero at any width |
 | [dead compare](analyses.md#dead-compare) | delete it; nothing reads the flags it sets |

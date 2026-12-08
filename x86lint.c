@@ -12057,6 +12057,93 @@ static bool sub_cmp_redundant(const uint8_t *inst, size_t len,
     return false;
 }
 
+// Multi-instruction peephole: a copy that is ANDed only for the flags is a
+// TEST of the original:
+//
+//   mov edx, ebp ; and edx, 0xf ; jne L   ->   test ebp, 0xf ; jne L
+//   mov rax, rdi ; and rax, rsi ; je L    ->   test rdi, rsi ; je L
+//
+// GCC #122533. `mov` is the decoded instruction ending at `and_offset`; the
+// caller reports against it, the instruction that goes, and the AND becomes
+// the TEST.
+//
+// Soundness. TEST b, X sets OF, CF (both cleared), SF, ZF and PF from
+// b & X exactly as AND does, AF undefined in both, so the flags agree
+// provided:
+//
+// * the MOV copies b into a, distinct 64-bit registers, and the AND names a
+//   exactly, so all three share one width;
+// * X is the same: an immediate, a register other than a (b itself is fine),
+//   or a memory operand whose address does not use a, which the rewrite no
+//   longer sets;
+// * a is dead after the AND (reg_live_after_branch on the 64-bit register:
+//   down both sides of a Jcc that follows, LIVE at any other control
+//   transfer), since the rewrite leaves it as it was;
+// * no direct edge enters at the AND, which the rewrite turns into a read
+//   of b.
+//
+// The flags must be live after the AND: if nothing reads them either, the
+// pair is dead code, which is a different finding. An AND whose imm8 is
+// sign-extended into high bits (`and eax, -16`) is not reported: TEST has
+// no sign-extended imm8 form, and its imm32 makes the result a byte longer
+// than the pair.
+static bool mov_and_test_foldable(const uint8_t *inst, size_t len,
+                                  const uint8_t *branch_targets,
+                                  size_t and_offset,
+                                  const xed_decoded_inst_t *mov)
+{
+    if (xed_decoded_inst_get_iclass(mov) != XED_ICLASS_MOV ||
+        xed_decoded_inst_number_of_memory_operands(mov) != 0 ||
+        xed_operand_values_has_immediate(xed_decoded_inst_operands_const(mov)) ||
+        and_offset >= len) {
+        return false;
+    }
+    xed_reg_enum_t a = xed_decoded_inst_get_reg(mov, XED_OPERAND_REG0);
+    xed_reg_enum_t b = xed_decoded_inst_get_reg(mov, XED_OPERAND_REG1);
+    if (xed_reg_class(a) != XED_REG_CLASS_GPR ||
+        xed_reg_class(b) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    xed_reg_enum_t a64 = xed_get_largest_enclosing_register(a);
+    if (xed_get_largest_enclosing_register(b) == a64) {
+        return false;
+    }
+    xed_decoded_inst_t and;
+    decode_init(&and);
+    if (xed_decode(&and, inst + and_offset, len - and_offset) !=
+            XED_ERROR_NONE ||
+        xed_decoded_inst_get_iclass(&and) != XED_ICLASS_AND ||
+        xed_decoded_inst_get_reg(&and, XED_OPERAND_REG0) != a) {
+        return false;
+    }
+    unsigned width = xed_decoded_inst_get_operand_width(&and);
+    if (xed_decoded_inst_number_of_memory_operands(&and) != 0) {
+        if (xed_get_largest_enclosing_register(
+                xed_decoded_inst_get_base_reg(&and, 0)) == a64 ||
+            xed_get_largest_enclosing_register(
+                xed_decoded_inst_get_index_reg(&and, 0)) == a64) {
+            return false;
+        }
+    } else if (xed_operand_values_has_immediate(
+                   xed_decoded_inst_operands_const(&and))) {
+        if (width > 8 &&
+            xed_decoded_inst_get_immediate_width_bits(&and) == 8 &&
+            xed_decoded_inst_get_signed_immediate(&and) < 0) {
+            return false;
+        }
+    } else {
+        xed_reg_enum_t x = xed_decoded_inst_get_reg(&and, XED_OPERAND_REG1);
+        if (xed_reg_class(x) != XED_REG_CLASS_GPR ||
+            xed_get_largest_enclosing_register(x) == a64) {
+            return false;
+        }
+    }
+    size_t after = and_offset + xed_decoded_inst_get_length(&and);
+    return !branch_target_in(branch_targets, and_offset, and_offset + 1) &&
+           !reg_live_after_branch(inst, len, after, a64) &&
+           flags_live_after(inst, len, after, FLAG_ARITH);
+}
+
 // The condition (the low nibble of the Jcc opcode) a CMOVcc, SETcc or Jcc
 // tests, or -1 for anything else. *kind is 'c', 's' or 'j'.
 static int condition_reader(xed_iclass_enum_t ic, char *kind)
@@ -16959,6 +17046,15 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                 &sub_cmp, inst + sub_cmp_offset);
             ++errors;
             deleted_cmp = sub_cmp_offset;
+        }
+
+        // Multi-instruction peephole: mov a, b ; and a, X with a dead and
+        // the flags read is test b, X. Reported against the mov (at
+        // `offset`), which goes. See mov_and_test_foldable.
+        if (mov_and_test_foldable(inst, len, branch_targets, next, &xedd)) {
+            emit_finding(&sink, "MOV+AND foldable to TEST", offset, &xedd,
+                inst + offset);
+            ++errors;
         }
 
         // Multi-instruction peephole: a compare read by CMOVBE/CMOVA or

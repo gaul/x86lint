@@ -965,6 +965,28 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   MOV RBX, [RSP+0x70]; ADD RCX, RBX` (a Go site) it would read RBX
   before the load
 
+## MOV+AND foldable to TEST
+
+* `89EA 83E20F 75xx` (MOV EDX, EBP; AND EDX, 0xF; JNE) instead of
+  `F7C50F000000 75xx` (TEST EBP, 0xF; JNE), or `40F6C50F` once
+  [oversized TEST immediate](#oversized-test-immediate) has its say. TEST
+  sets the flags from the AND of its operands exactly as AND does, so a
+  copy that is ANDed only to be branched on is a TEST of the original. GCC
+  [PR122533](https://gcc.gnu.org/PR122533)
+* The MOV copies b into a, the AND names a exactly, and X is an
+  immediate, a register other than a, or a memory operand whose address
+  does not use a. The AND's result must be dead, down both sides of a Jcc
+  that follows (a RET or call keeps it live), and no edge may enter at the
+  AND. The flags must be read: an unread pair is dead code, not a TEST. A
+  negative imm8 (`and eax, -16`) is left alone, since TEST has no
+  sign-extended imm8 and its imm32 would make the result a byte longer
+  than the pair
+* Measured on 2026-12-08 over the 7,403-file Fedora 45 corpus: 4,522 in
+  57 files. 4,235 are in 23 clang-built files, about 400 in each copy of
+  libclang-cpp and libclang (`mov eax, edx` begins 2,739 of all the
+  sites), and Mozilla's libxul has 126. Of the GCC-built rest, each
+  WebKitGTK has 49
+
 ## MOV copy foldable
 
 * `4D89CB 4D89DF 49C1EF0C 4D31DF 478D1C27` (MOV R11, R9; MOV R15, R11; SHR

@@ -1169,7 +1169,55 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 24)) {
+    switch (rnd(&g->rng, 25)) {
+    case 24: { // MOV a, b ; AND a, X ; a flags reader ; a mostly dead
+        if (s == r) {
+            s = body_reg_other(g, r);
+        }
+        int t = body_reg_other(g, r);
+        while (t == s) {
+            t = body_reg_other(g, r);
+        }
+        // The AND now and then at another width, which must not match.
+        int aw = chance(&g->rng, 8) && w != 8 ? (w == 64 ? 32 : 64) : w;
+        char xs[48];
+        switch (rnd(&g->rng, 4)) {
+        case 0:
+            snprintf(xs, sizeof(xs), "%s", gpr(chance(&g->rng, 15) ? s : t, aw));
+            break;
+        case 1:
+            any_mem(g, aw, xs, sizeof(xs));
+            break;
+        default:
+            imm_text(g, aw, xs, sizeof(xs));
+            break;
+        }
+        int start = g->p->n;
+        ADD("mov %s, %s", gpr(r, w), gpr(s, w));
+        ADD("and %s, %s", gpr(r, aw), xs);
+        if (chance(&g->rng, 85)) {
+            if (chance(&g->rng, 50)) {
+                ADD("set%s %s", rand_cc(g), gpr(t, 8));
+            } else {
+                ADD("cmov%s %s, %s", rand_cc(g), gpr(t, 64), gpr(s, 64));
+            }
+        }
+        switch (rnd(&g->rng, 5)) {
+        case 0: // reads a: refused
+            ADD("lea %s, [%s+1]", gpr(t, 64), gpr(r, 64));
+            break;
+        case 1: // a partial write leaves a live
+            ADD("mov %s, %d", gpr(r, 16), (int) rnd(&g->rng, 300));
+            break;
+        default:
+            ADD("mov %s, %d", gpr(r, 32), (int) rnd(&g->rng, 300));
+            break;
+        }
+        if (chance(&g->rng, 70)) {  // else a label may land inside
+            seal_last(g, g->p->n - start);
+        }
+        return;
+    }
     case 23: { // CMOVcc b, a ; MOV a, b, b then mostly dead
         int cw = w == 8 ? 32 : w;
         if (s == r) {
@@ -5437,6 +5485,30 @@ static bool rw_cmov_mov(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// mov a, b ; and a, X -> test b, X (test X, b for a memory X).
+static bool rw_mov_and_test(const struct view *v, int i, struct prog *out,
+                            char *why, size_t whylen)
+{
+    struct ins m, a;
+    ins_parse(itext(v, i), &m);
+    int j = next_insn(v, i);
+    if (strcmp(m.mn, "mov") != 0 || m.nop != 2 || j < 0) {
+        FAIL("not MOV then an instruction");
+    }
+    ins_parse(itext(v, j), &a);
+    if (strcmp(a.mn, "and") != 0 || a.nop != 2 ||
+        strcmp(a.op[0], m.op[0]) != 0) {
+        FAIL("`%s` is not an AND of the copy", itext(v, j));
+    }
+    if (strstr(a.op[1], "ptr") != NULL) {
+        item_set(&out->it[j], "test %s, %s", a.op[1], m.op[1]);
+    } else {
+        item_set(&out->it[j], "test %s, %s", m.op[1], a.op[1]);
+    }
+    delete_item(out, i);
+    return true;
+}
+
 // mov a, c ; sub a, X ; ... ; cmp c, X: the CMP goes.
 static bool rw_sub_cmp(const struct view *v, int i, struct prog *out,
                        char *why, size_t whylen)
@@ -5529,6 +5601,7 @@ static const struct kind KINDS[] = {
     {"oversized CMP 128", rw_cmp_128, MODE_FLAGS},
     {"CMP foldable into SUB", rw_cmp_sub, MODE_FLAGS},
     {"redundant CMP after SUB", rw_sub_cmp, MODE_FLAGS},
+    {"MOV+AND foldable to TEST", rw_mov_and_test, MODE_FLAGS},
     {"CMOV+MOV foldable", rw_cmov_mov, MODE_FLAGS},
     {"suboptimal BE/A compare", rw_cmov_be, MODE_FLAGS},
     {"redundant TEST after SETcc", rw_setcc_test, MODE_FLAGS},

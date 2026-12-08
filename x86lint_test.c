@@ -8191,6 +8191,114 @@ static void check_cmov_mov_test(void)
     ASSERT_FINDINGS(mem, "CMOV+MOV foldable", 0);
 }
 
+// Multi-instruction peephole: mov a, b ; and a, X, a dead and the flags
+// read, is test b, X. The fixtures kill a with a MOV; a RET keeps it live.
+static void check_mov_and_test_test(void)
+{
+    // mov edx, ebp ; and edx, 0xf ; setne al: fires.
+    static const uint8_t imm[] = {
+        0x89, 0xEA,                          // 0: mov edx, ebp
+        0x83, 0xE2, 0x0F,                    // 2: and edx, 0xf
+        0x0F, 0x95, 0xC0,                    // 5: setne al
+        0xBA, 0x05, 0x00, 0x00, 0x00,        // 8: mov edx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(imm, "MOV+AND foldable to TEST", 1);
+
+    // clang's alignment test: the JNE splits, a dead on both sides. Fires.
+    static const uint8_t jcc[] = {
+        0x89, 0xEA,                          // 0: mov edx, ebp
+        0x83, 0xE2, 0x0F,                    // 2: and edx, 0xf
+        0x75, 0x06,                          // 5: jne 13
+        0xBA, 0x05, 0x00, 0x00, 0x00,        // 7: mov edx, 5
+        0xC3,
+        0xBA, 0x06, 0x00, 0x00, 0x00,        // 13: mov edx, 6
+        0xC3,
+    };
+    ASSERT_FINDINGS(jcc, "MOV+AND foldable to TEST", 1);
+
+    // A register source, 64-bit: fires.
+    static const uint8_t regs[] = {
+        0x48, 0x89, 0xF8,                    // 0: mov rax, rdi
+        0x48, 0x21, 0xF0,                    // 3: and rax, rsi
+        0x0F, 0x94, 0xC1,                    // 6: sete cl
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 9: mov eax, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(regs, "MOV+AND foldable to TEST", 1);
+
+    // A memory source, read by a CMOV: fires.
+    static const uint8_t mem[] = {
+        0x89, 0xF8,                          // 0: mov eax, edi
+        0x23, 0x46, 0x08,                    // 2: and eax, [rsi+8]
+        0x0F, 0x45, 0xCE,                    // 5: cmovne ecx, esi
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 8: mov eax, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(mem, "MOV+AND foldable to TEST", 1);
+
+    // An imm32 mask, which TEST also takes as an imm32: fires.
+    static const uint8_t imm32[] = {
+        0x89, 0xEA,                          // 0: mov edx, ebp
+        0x81, 0xE2, 0x45, 0x23, 0x01, 0x00,  // 2: and edx, 0x12345
+        0x0F, 0x95, 0xC0,                    // 8: setne al
+        0xBA, 0x05, 0x00, 0x00, 0x00,        // 11: mov edx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(imm32, "MOV+AND foldable to TEST", 1);
+
+    // A negative imm8 sign-extends; TEST would need an imm32 and grow the
+    // pair by a byte. No finding.
+    static const uint8_t neg[] = {
+        0x89, 0xEA,                          // 0: mov edx, ebp
+        0x83, 0xE2, 0xF0,                    // 2: and edx, -16
+        0x0F, 0x95, 0xC0,                    // 5: setne al
+        0xBA, 0x05, 0x00, 0x00, 0x00,        // 8: mov edx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(neg, "MOV+AND foldable to TEST", 0);
+
+    // a escapes at the RET: no finding.
+    static const uint8_t ret_live[] = {
+        0x89, 0xEA,                          // 0: mov edx, ebp
+        0x83, 0xE2, 0x0F,                    // 2: and edx, 0xf
+        0x0F, 0x95, 0xC0,                    // 5: setne al
+        0xC3,
+    };
+    ASSERT_FINDINGS(ret_live, "MOV+AND foldable to TEST", 0);
+
+    // Nothing reads the flags: the pair is dead, not a TEST. No finding.
+    static const uint8_t flags_dead[] = {
+        0x89, 0xEA,                          // 0: mov edx, ebp
+        0x83, 0xE2, 0x0F,                    // 2: and edx, 0xf
+        0xBA, 0x05, 0x00, 0x00, 0x00,        // 5: mov edx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS_AMONG(flags_dead, "MOV+AND foldable to TEST", 0, 0);
+
+    // The address reads the copy: no finding.
+    static const uint8_t addr_reads[] = {
+        0x89, 0xEA,                          // 0: mov edx, ebp
+        0x23, 0x52, 0x08,                    // 2: and edx, [rdx+8]
+        0x0F, 0x95, 0xC0,                    // 5: setne al
+        0xBA, 0x05, 0x00, 0x00, 0x00,        // 8: mov edx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(addr_reads, "MOV+AND foldable to TEST", 0);
+
+    // A loop's back edge enters at the AND: no finding.
+    static const uint8_t edge[] = {
+        0x89, 0xEA,                          // 0: mov edx, ebp
+        0x83, 0xE2, 0x0F,                    // 2: and edx, 0xf
+        0x0F, 0x95, 0xC0,                    // 5: setne al
+        0xBA, 0x05, 0x00, 0x00, 0x00,        // 8: mov edx, 5
+        0xFF, 0xCE,                          // 13: dec esi
+        0x75, 0xF1,                          // 15: jne 2
+        0xC3,
+    };
+    ASSERT_FINDINGS(edge, "MOV+AND foldable to TEST", 0);
+}
+
 // Multi-instruction peephole: mov a, c ; sub a, X ; ... ; cmp c, X compares
 // what the SUB already compared, so the CMP goes.
 static void check_sub_cmp_test(void)
@@ -13085,6 +13193,7 @@ int main(int argc, char *argv[])
     check_cmp_128_branch_test();
     check_cmp_sub_test();
     check_sub_cmp_test();
+    check_mov_and_test_test();
     check_cmov_mov_test();
     check_cmov_be_compare_test();
     check_oversized_vex_displacement_test();

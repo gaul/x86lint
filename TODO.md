@@ -2909,6 +2909,9 @@ in the remainder.
     (`add rax, 2 ; cmp rax, 2 ; jae`).
   - *MOV and AND:* 3,803 of 4,158 are clang's alignment tests (`mov edx,
     ebp ; and edx, 0xf ; jne`).
+    **Shipped** as "MOV+AND foldable to TEST" (2026-12-08): 4,522 in 57
+    files, 4,235 clang-built. Plain reg_live_after found 45, calling the
+    copy live at the Jcc after the AND; the check splits there.
   - All three are sound, local, and save 2-3 bytes and a uop a site.
     **Worth checks**, and GCC's 1,888, 626 and 351 come along.
 * **BTS/BTR is Mesa's bit-scan loop.** 615 sites: `mov eax, 1 ; shl eax,

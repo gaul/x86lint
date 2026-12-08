@@ -2760,6 +2760,62 @@ became 11.2% by body, because Fedora's build spends ENDBR64, a frame and a
 RET -- ten bytes -- in every function, and a 16-byte threshold on symbol
 size was a 6-byte threshold on work. The measure to trust is the body.
 
+## LLVM missed-optimization census (2026-12-07)
+
+The 431 open llvm-project issues labelled `missed-optimization` and
+`backend:X86` on 2026-12-07, read for rewrites a binary can show. Most
+are IR-level (a missed fold of a computation) or need the source; the
+handful below name a machine-code shape and a condition that can be
+checked in it. Each is a candidate in `tools/shapescan.c` (the
+"2026-12-07" block), run over the 7,403 Fedora 45 ELF files of the
+soundness sweep, 1.14 billion instructions. Liveness at a CALL or RET
+there follows the SysV ABI (`abi_reg_live`, `abi_flags_live`: flags dead
+at a call, RCX/RSI/RDI/R8-R11 dead at a return), which is looser than the
+shipped checks' gates, so a realized count is an upper bound on what a
+check would report. Every candidate passed an assembled control with
+firing and refused cases, and each was spot-checked in the corpus.
+
+| issue | shape | rewrite | shape | realized (files) | main refusals | status |
+| --- | --- | --- | --- | --- | --- | --- |
+| [#113965](https://github.com/llvm/llvm-project/issues/113965) | `CMP` feeding `CMOVBE`/`CMOVNBE` | swap the operands (B<->A, AE<->BE, L<->G, GE<->LE) or compare C+1 (BE->B, A->AE), so no reader is a 2-uop CMOVBE/CMOVNBE | 267,127 | **226,526** (3,107) | flags live afterward 17,455; an edge among the readers 16,668; no fewer 2-uop readers 5,001; C+1 needs a wider immediate 832 | **Open: worth a `-t`-gated check.** CMOVBE/CMOVNBE are 2 uops on Intel P-cores only (AMD runs them in one); confirm per microarchitecture on uops.info first. Of all 290,640 CMOVBE/CMOVNBE in the corpus, 78% are realized |
+| [#195589](https://github.com/llvm/llvm-project/issues/195589), [#58636](https://github.com/llvm/llvm-project/issues/58636) | `CMP r, X ; Jcc ; ... ; SUB r, X` (or `ADD r, -X`) on the fall-through | the SUB replaces the CMP, delete the later SUB/ADD | 56,138 | **10,918** (1,350) | r read on the taken path 38,416; an edge at the Jcc or after it 5,821; an ADD's flags read afterward 983 | **Building as a check** |
+| [#206963](https://github.com/llvm/llvm-project/issues/206963) | VEX instruction with a disp32 that EVEX's disp8*N reaches | the EVEX encoding, 1-2 bytes shorter | 412,192 | **19,919** (36) | no EVEX form 173,645; the function has no EVEX code 140,197; not a multiple of N 47,664; beyond disp8*N 30,485 | **Open, narrow: AVX-512 functions only.** Without the gate it read 160,116, nearly all AVX2 dispatch paths that cannot assume AVX-512 |
+| [#215488](https://github.com/llvm/llvm-project/issues/215488) | `VZEROUPPER` after `VZEROUPPER`, no call or YMM/ZMM write between | delete the second | 10,376 | 771 (1) | a call between 8,892; a YMM/ZMM write between 546 | **Rejected: one file.** Every site is OpenBLAS's hand-written kernels (`vmovups [rdx+rax*4-0x20], ymm15 ; vzeroupper ; vzeroupper ; ret`) |
+| #215488, looser | `VZEROUPPER` in a function that names no YMM/ZMM register | delete it | 67,557 | 7,030 (74) | the function names YMM/ZMM 54,444; no function symbol 6,083 | **Rejected: not provable.** Mapped through MiniDebugInfo, the sites are GCC's `.cold` fragments (rapidfuzz 1,200 of 2,467 and 2,719 of 2,937; libmozinference 65 of 65), whose parent function does use YMM, often a landing pad ahead of `__cxa_free_exception`. OpenBLAS's 726 are in `caxpy_kernel_8` and the like, which use YMM throughout: the file keeps its symbols only in MiniDebugInfo, so shapescan's `.dynsym` function ranges are wrong there. Whether the upper halves are dirty is a property of the caller |
+| [#43757](https://github.com/llvm/llvm-project/issues/43757) | `ADD r, -1 ; CMP r, -1 ; JE/JNE` | branch on the ADD's CF, delete the CMP | 439 | 113 (68) | DEC sets no CF 217; an edge at the CMP or Jcc 67 | **Rejected: 113 sites** |
+
+Rates per million instructions in binaries whose compiler is known
+(Fedora strips `.comment`, so the census cannot attribute the rest; the
+libxul and LLVM attributions are those of "Four-toolchain corpus" above,
+the others are the projects' own builds):
+
+| binary | Minsn | CMOVBE/A rewrite | CMP+SUB | EVEX disp8 |
+| --- | --- | --- | --- | --- |
+| libstdc++ (GCC) | 0.4 | 798 | 60 | 0 |
+| libc (GCC) | 0.4 | 289 | 31 | 0 |
+| bash (GCC) | 0.4 | 10 | 13 | 0 |
+| Fedora libxul (GCC C++, Rust) | 27.1 | 415 | 15 | 17 |
+| Mozilla libxul 160 (clang, Rust) | 31.9 | 207 | 9 | **212** |
+| Chromium (clang) | 74.5 | 234 | 5 | 6 |
+| libLLVM 23 (clang) | 18.8 | 129 | 2 | 8 |
+| libclang-cpp 23 (clang) | 10.9 | 53 | 1 | 0 |
+| uv (Rust) | 7.7 | 489 | 3 | 0 |
+| rg (Rust) | 0.7 | 625 | 16 | 0 |
+| go compile (Go) | 3.1 | 89 | 4 | 0 |
+
+* **CMOVBE/CMOVNBE is GCC's habit more than LLVM's.** The sites are
+  mostly `min`/`max` (`cmp rbx, r13 ; cmova rbx, r13`), and GCC emits
+  them at three to six times clang's rate. The issue is filed against
+  LLVM, but a check would mostly report GCC code.
+* **CMP then SUB appears under every compiler**, GCC most:
+  glibc's `msort` (`cmp r13, 1 ; je ; sub r13, 1`) and
+  `__pthread_mutex_cond_lock` are typical. Most shapes are refused
+  because the register is still read where the branch goes.
+* **EVEX disp8 is LLVM's**, as the issue says: 6,761 of the 19,919 are in
+  Mozilla's clang-built libxul, in functions that already run EVEX code
+  and where the EVEX-to-VEX compression pass chose the longer VEX form.
+  1-2 bytes a site, and a target-gated check (AVX512VL) at best.
+
 ## Candidate lenses (2026-11-05)
 
 The whole-binary analyses proposed on 2026-11-05 in the spirit of `-r`,

@@ -1437,6 +1437,667 @@ static bool c_stack_copy(const uint8_t *inst, size_t len,
     return true;
 }
 
+// === 2026-12-07: LLVM's open backend:X86 missed-optimization issues ===
+//
+// The issues on that list whose shape a binary can show and x86lint does not
+// yet report. Each predicate names its issue; TODO.md "LLVM missed-optimization
+// census" has the corpus figures.
+
+// The section scan_section is on, for a candidate that needs the function
+// ranges rather than the window.
+static const corpus_section *g_sec;
+
+// The condition-code number (the low nibble of the Jcc opcode) a CMOVcc,
+// SETcc or Jcc tests, or -1.
+static int cc_of(xed_iclass_enum_t ic)
+{
+    switch (ic) {
+    case XED_ICLASS_CMOVO: case XED_ICLASS_SETO: case XED_ICLASS_JO: return 0;
+    case XED_ICLASS_CMOVNO: case XED_ICLASS_SETNO: case XED_ICLASS_JNO: return 1;
+    case XED_ICLASS_CMOVB: case XED_ICLASS_SETB: case XED_ICLASS_JB: return 2;
+    case XED_ICLASS_CMOVNB: case XED_ICLASS_SETNB: case XED_ICLASS_JNB: return 3;
+    case XED_ICLASS_CMOVZ: case XED_ICLASS_SETZ: case XED_ICLASS_JZ: return 4;
+    case XED_ICLASS_CMOVNZ: case XED_ICLASS_SETNZ: case XED_ICLASS_JNZ: return 5;
+    case XED_ICLASS_CMOVBE: case XED_ICLASS_SETBE: case XED_ICLASS_JBE: return 6;
+    case XED_ICLASS_CMOVNBE: case XED_ICLASS_SETNBE: case XED_ICLASS_JNBE: return 7;
+    case XED_ICLASS_CMOVS: case XED_ICLASS_SETS: case XED_ICLASS_JS: return 8;
+    case XED_ICLASS_CMOVNS: case XED_ICLASS_SETNS: case XED_ICLASS_JNS: return 9;
+    case XED_ICLASS_CMOVP: case XED_ICLASS_SETP: case XED_ICLASS_JP: return 10;
+    case XED_ICLASS_CMOVNP: case XED_ICLASS_SETNP: case XED_ICLASS_JNP: return 11;
+    case XED_ICLASS_CMOVL: case XED_ICLASS_SETL: case XED_ICLASS_JL: return 12;
+    case XED_ICLASS_CMOVNL: case XED_ICLASS_SETNL: case XED_ICLASS_JNL: return 13;
+    case XED_ICLASS_CMOVLE: case XED_ICLASS_SETLE: case XED_ICLASS_JLE: return 14;
+    case XED_ICLASS_CMOVNLE: case XED_ICLASS_SETNLE: case XED_ICLASS_JNLE: return 15;
+    default: return -1;
+    }
+}
+
+static bool is_cmov_be_a(const xed_decoded_inst_t *d)
+{
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(d);
+    return ic == XED_ICLASS_CMOVBE || ic == XED_ICLASS_CMOVNBE;
+}
+
+static uint64_t eff_imm(const xed_decoded_inst_t *d)
+{
+    unsigned w = xed_decoded_inst_get_operand_width(d);
+    uint64_t m = w >= 64 ? UINT64_MAX : (((uint64_t) 1 << w) - 1);
+    return (uint64_t) xed_decoded_inst_get_signed_immediate(d) & m;
+}
+
+// reg_live_after with the SysV ABI applied at a RET, where the scratch
+// registers that carry no return value (RCX, RSI, RDI, R8-R11) are dead, and
+// with the zeroing idioms counted as writes rather than reads. A Jcc splits
+// the walk once, as reg_live_after_branch does. LIVE on anything unknown.
+static bool abi_reg_live(const uint8_t *inst, size_t len, size_t offset,
+                         xed_reg_enum_t r64, int depth)
+{
+    for (int step = 0; step < 16 && offset < len; ++step) {
+        xed_decoded_inst_t x;
+        if (!decode_at(inst, len, offset, &x)) {
+            return true;
+        }
+        size_t after = offset + xed_decoded_inst_get_length(&x);
+        xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&x);
+        xed_reg_enum_t a = xed_decoded_inst_get_reg(&x, XED_OPERAND_REG0);
+        xed_reg_enum_t b = xed_decoded_inst_get_reg(&x, XED_OPERAND_REG1);
+        if ((ic == XED_ICLASS_XOR || ic == XED_ICLASS_SUB) && a == b &&
+            xed_reg_class(a) == XED_REG_CLASS_GPR &&
+            xed_get_register_width_bits64(a) >= 32 &&
+            xed_get_largest_enclosing_register(a) == r64) {
+            return false;
+        }
+        if (inst_reads_reg64(&x, r64)) {
+            return true;
+        }
+        xed_category_enum_t cat = xed_decoded_inst_get_category(&x);
+        if (cat == XED_CATEGORY_RET) {
+            switch (r64) {
+            case XED_REG_RCX: case XED_REG_RSI: case XED_REG_RDI:
+            case XED_REG_R8: case XED_REG_R9: case XED_REG_R10:
+            case XED_REG_R11:
+                return false;
+            default:
+                return true;
+            }
+        }
+        if (cat == XED_CATEGORY_COND_BR && depth == 0 &&
+            xed_decoded_inst_get_branch_displacement_width(&x) != 0) {
+            int64_t t = (int64_t) after +
+                xed_decoded_inst_get_branch_displacement(&x);
+            if (t < 0 || (uint64_t) t >= (uint64_t) len) {
+                return true;
+            }
+            return abi_reg_live(inst, len, after, r64, 1) ||
+                   abi_reg_live(inst, len, (size_t) t, r64, 1);
+        }
+        if (cat == XED_CATEGORY_UNCOND_BR && depth == 0 &&
+            xed_decoded_inst_get_branch_displacement_width(&x) != 0) {
+            int64_t t = (int64_t) after +
+                xed_decoded_inst_get_branch_displacement(&x);
+            if (t < 0 || (uint64_t) t >= (uint64_t) len) {
+                return true;
+            }
+            return abi_reg_live(inst, len, (size_t) t, r64, 1);
+        }
+        if (cat == XED_CATEGORY_CALL || cat == XED_CATEGORY_RET ||
+            cat == XED_CATEGORY_UNCOND_BR || cat == XED_CATEGORY_COND_BR ||
+            cat == XED_CATEGORY_SYSCALL || cat == XED_CATEGORY_SYSRET ||
+            cat == XED_CATEGORY_INTERRUPT) {
+            return true;
+        }
+        if (redefines_reg_ge32(&x, r64)) {
+            return false;
+        }
+        offset = after;
+    }
+    return true;
+}
+
+// Flags: dead at a CALL too, which neither ABI preserves them across.
+static bool abi_flags_live(const uint8_t *inst, size_t len, size_t offset)
+{
+    return flags_live_after_ext(inst, len, offset, FLAG_ARITH, true);
+}
+
+// Whether the function holding `offset` contains an EVEX instruction, cached
+// for the last function asked about.
+static bool function_has_evex(const uint8_t *inst, size_t len, size_t offset)
+{
+    static const corpus_section *sec;
+    static size_t lo = 1, hi = 0;
+    static bool has;
+    if (sec == g_sec && offset >= lo && offset < hi) {
+        return has;
+    }
+    sec = g_sec;
+    lo = 1; hi = 0; has = false;
+    for (size_t i = 0; g_sec != NULL && i < g_sec->nranges; ++i) {
+        if (offset >= g_sec->ranges[i].start && offset < g_sec->ranges[i].end) {
+            lo = g_sec->ranges[i].start;
+            hi = g_sec->ranges[i].end;
+            break;
+        }
+    }
+    if (lo > hi) {
+        return false;
+    }
+    for (size_t off = lo; off < hi && off < len;) {
+        xed_decoded_inst_t x;
+        if (!decode_at(inst, len, off, &x)) {
+            off += 1;
+            continue;
+        }
+        if (xed3_operand_get_vexvalid(&x) == 2) {
+            has = true;
+            break;
+        }
+        off += xed_decoded_inst_get_length(&x);
+    }
+    return has;
+}
+
+// #206963. A VEX instruction whose memory operand needs a disp32, where the
+// EVEX form's compressed disp8*N reaches the same address: the EVEX prefix
+// is 1-2 bytes longer, the displacement 3 shorter. Decided by building the
+// EVEX encoding from the VEX fields and decoding it: the scale N is what XED
+// reports for a disp8 of 1, and the rewrite must disassemble exactly as the
+// original. Needs AVX512VL on the target (AVX512F for the scalar forms).
+static bool c_evex_disp8(const uint8_t *inst, size_t len,
+                         const uint8_t *targets, size_t offset, size_t next,
+                         const xed_decoded_inst_t *d, const char **why)
+{
+    (void) targets; (void) len;
+    if (xed3_operand_get_vexvalid(d) != 1 ||
+        xed_decoded_inst_number_of_memory_operands(d) == 0 ||
+        xed_decoded_inst_get_memory_displacement_width_bits(d, 0) != 32) {
+        return false;
+    }
+    xed_reg_enum_t base = xed_decoded_inst_get_base_reg(d, 0);
+    if (base == XED_REG_INVALID || base == XED_REG_RIP ||
+        base == XED_REG_EIP) {
+        return false;                   // no disp8 form at all
+    }
+    const uint8_t *p = inst + offset;
+    size_t n = next - offset, v = 0;
+    while (v < n && (p[v] == 0x2E || p[v] == 0x36 || p[v] == 0x3E ||
+                     p[v] == 0x26 || p[v] == 0x64 || p[v] == 0x65 ||
+                     p[v] == 0x67)) {
+        ++v;
+    }
+    if (v + 3 >= n || (p[v] != 0xC4 && p[v] != 0xC5)) {
+        REFUSE("prefix layout not understood");
+    }
+    unsigned R, X, B, W, map, vvvv, L, pp;
+    size_t op;
+    if (p[v] == 0xC5) {
+        R = (p[v + 1] >> 7) & 1; X = 1; B = 1; map = 1; W = 0;
+        vvvv = (p[v + 1] >> 3) & 15; L = (p[v + 1] >> 2) & 1;
+        pp = p[v + 1] & 3; op = v + 2;
+    } else {
+        R = (p[v + 1] >> 7) & 1; X = (p[v + 1] >> 6) & 1;
+        B = (p[v + 1] >> 5) & 1; map = p[v + 1] & 31;
+        W = (p[v + 2] >> 7) & 1; vvvv = (p[v + 2] >> 3) & 15;
+        L = (p[v + 2] >> 2) & 1; pp = p[v + 2] & 3; op = v + 3;
+    }
+    if (map < 1 || map > 3) {
+        REFUSE("no EVEX form (opcode map)");
+    }
+    if (op + 1 >= n) {
+        REFUSE("prefix layout not understood");
+    }
+    uint8_t modrm = p[op + 1];
+    if ((modrm >> 6) != 2) {
+        REFUSE("prefix layout not understood");
+    }
+    size_t dpos = op + 2 + ((modrm & 7) == 4 ? 1 : 0);
+    if (dpos + 4 > n) {
+        REFUSE("prefix layout not understood");
+    }
+
+    uint8_t e[XED_MAX_INSTRUCTION_BYTES + 4];
+    size_t k = 0;
+    memcpy(e, p, v);
+    k = v;
+    e[k++] = 0x62;
+    e[k++] = (uint8_t) ((R << 7) | (X << 6) | (B << 5) | (1u << 4) | map);
+    e[k++] = (uint8_t) ((W << 7) | (vvvv << 3) | (1u << 2) | pp);
+    e[k++] = (uint8_t) ((L << 5) | (1u << 3));
+    e[k++] = p[op];
+    e[k++] = (uint8_t) ((modrm & 0x3F) | 0x40);
+    if ((modrm & 7) == 4) {
+        e[k++] = p[op + 2];
+    }
+    size_t d8 = k++;
+    memcpy(e + k, p + dpos + 4, n - (dpos + 4));
+    k += n - (dpos + 4);
+
+    // VEX ignores W for many forms whose EVEX twin fixes it by element
+    // size: try the VEX value, then the other. The disassembly check below
+    // is what makes either choice safe.
+    xed_decoded_inst_t x;
+    e[d8] = 1;
+    bool found = false;
+    for (int t = 0; t < 2 && !found; ++t) {
+        e[v + 2] = (uint8_t) (((W ^ (unsigned) t) << 7) | (vvvv << 3) |
+                              (1u << 2) | pp);
+        decode_init(&x);
+        found = xed_decode(&x, e, (unsigned) k) == XED_ERROR_NONE &&
+            xed_decoded_inst_get_iclass(&x) == xed_decoded_inst_get_iclass(d) &&
+            xed_decoded_inst_get_length(&x) == k;
+    }
+    if (!found) {
+        REFUSE("no EVEX form");
+    }
+    int64_t N = xed_decoded_inst_get_memory_displacement(&x, 0);
+    int64_t disp = xed_decoded_inst_get_memory_displacement(d, 0);
+    if (N <= 0 || disp % N != 0) {
+        REFUSE("displacement not a multiple of N");
+    }
+    if (disp / N < -128 || disp / N > 127) {
+        REFUSE("beyond disp8*N");
+    }
+    e[d8] = (uint8_t) (int8_t) (disp / N);
+    decode_init(&x);
+    char a[160], b[160];
+    if (xed_decode(&x, e, (unsigned) k) != XED_ERROR_NONE ||
+        !xed_format_context(XED_SYNTAX_INTEL, d, a, sizeof(a), 0, NULL, NULL) ||
+        !xed_format_context(XED_SYNTAX_INTEL, &x, b, sizeof(b), 0, NULL, NULL) ||
+        strcmp(a, b) != 0) {
+        REFUSE("the EVEX form disassembles differently");
+    }
+    if (k >= n) {
+        return false;
+    }
+    // The rewrite needs AVX-512, which most VEX code (AVX2 dispatch paths)
+    // cannot assume. Count only a function that already runs EVEX code.
+    if (!function_has_evex(inst, len, offset)) {
+        REFUSE("the function has no EVEX code (not an AVX-512 path)");
+    }
+    return true;
+}
+
+// #113965, census only: every CMOVBE/CMOVNBE, which Intel's P-cores run as
+// two uops where every other CMOVcc is one.
+static bool c_cmov_be_all(const uint8_t *inst, size_t len,
+                          const uint8_t *targets, size_t offset, size_t next,
+                          const xed_decoded_inst_t *d, const char **why)
+{
+    (void) inst; (void) len; (void) targets; (void) offset; (void) next;
+    (void) why;
+    return is_cmov_be_a(d);
+}
+
+// #113965. A CMP whose flags reach a CMOVBE or CMOVNBE, where swapping the
+// operands (CMP a, b -> CMP b, a; BE <-> AE, A <-> B, LE <-> GE, L <-> G) or,
+// for an immediate, comparing against C + 1 (BE -> B, A -> AE, LE -> L,
+// G -> GE) leaves fewer two-uop readers. Every reader up to the next flag
+// write or the first Jcc must translate, no edge may enter among them, and
+// the flags must be dead after, since the new CMP sets different ones.
+static bool c_cmov_be_swap(const uint8_t *inst, size_t len,
+                           const uint8_t *targets, size_t offset, size_t next,
+                           const xed_decoded_inst_t *d, const char **why)
+{
+    (void) offset;
+    if (xed_decoded_inst_get_iclass(d) != XED_ICLASS_CMP) {
+        return false;
+    }
+    int cc[8];
+    bool two_uop[8], cmovset[8];
+    int nr = 0;
+    bool other_reader = false, any = false, killed = false;
+    size_t off = next, jcc_at = SIZE_MAX;
+    for (int step = 0; step < 8 && off < len; ++step) {
+        xed_decoded_inst_t x;
+        if (!decode_at(inst, len, off, &x)) {
+            break;
+        }
+        const xed_simple_flag_t *fi = xed_decoded_inst_get_rflags_info(&x);
+        bool reads = fi != NULL &&
+            flag_set_to_mask(xed_simple_flag_get_read_flag_set(fi)) != 0;
+        xed_category_enum_t cat = xed_decoded_inst_get_category(&x);
+        if (reads) {
+            int c = cc_of(xed_decoded_inst_get_iclass(&x));
+            if (c < 0 || nr == 8) {
+                other_reader = true;
+            } else {
+                cmovset[nr] = cat != XED_CATEGORY_COND_BR;
+                two_uop[nr] = cmovset[nr] && (c == 6 || c == 7);
+                any |= is_cmov_be_a(&x);
+                cc[nr++] = c;
+            }
+            if (cat == XED_CATEGORY_COND_BR) {
+                jcc_at = off;
+                off += xed_decoded_inst_get_length(&x);
+                break;
+            }
+        }
+        if (cat == XED_CATEGORY_CALL || cat == XED_CATEGORY_UNCOND_BR ||
+            cat == XED_CATEGORY_RET || cat == XED_CATEGORY_COND_BR) {
+            break;
+        }
+        off += xed_decoded_inst_get_length(&x);
+        if (fi != NULL && !xed_simple_flag_get_may_write(fi) &&
+            (flag_set_to_mask(xed_simple_flag_get_written_flag_set(fi)) &
+             FLAG_ARITH) == FLAG_ARITH) {
+            killed = true;
+            break;
+        }
+    }
+    if (!any) {
+        return false;
+    }
+    if (other_reader) {
+        REFUSE("a reader that is not CMOVcc/SETcc/Jcc");
+    }
+    if (branch_target_in(targets, next, off)) {
+        REFUSE("an edge enters among the readers");
+    }
+    bool imm = xed_operand_values_has_immediate(
+        xed_decoded_inst_operands_const(d));
+    int before = 0, after = 0;
+    for (int i = 0; i < nr; ++i) {
+        int c = cc[i], t;
+        if (!imm) {
+            static const int SWAP[16] = {-1, -1, 7, 6, 4, 5, 3, 2,
+                                         -1, -1, -1, -1, 15, 14, 13, 12};
+            t = SWAP[c];
+        } else {
+            static const int PLUS1[16] = {-1, -1, -1, -1, -1, -1, 2, 3,
+                                          -1, -1, -1, -1, -1, -1, 12, 13};
+            t = PLUS1[c];
+        }
+        if (t < 0) {
+            REFUSE(imm ? "a reader C+1 cannot express"
+                       : "a reader the swap cannot express");
+        }
+        before += two_uop[i];
+        after += cmovset[i] && (t == 6 || t == 7);
+    }
+    if (imm) {
+        unsigned w = xed_decoded_inst_get_operand_width(d);
+        uint64_t c = eff_imm(d);
+        uint64_t m = w >= 64 ? UINT64_MAX : (((uint64_t) 1 << w) - 1);
+        if (c == m || c == (m >> 1)) {
+            REFUSE("C+1 wraps");
+        }
+        int64_t s = xed_decoded_inst_get_signed_immediate(d);
+        if (xed_decoded_inst_get_immediate_width_bits(d) == 8 && s == 127) {
+            REFUSE("C+1 needs a wider immediate");
+        }
+    }
+    if (after >= before) {
+        REFUSE("no fewer two-uop readers");
+    }
+    if (jcc_at != SIZE_MAX) {
+        xed_decoded_inst_t j;
+        decode_at(inst, len, jcc_at, &j);
+        int64_t t = direct_target(&j, off, len);
+        if (abi_flags_live(inst, len, off) || t < 0 ||
+            abi_flags_live(inst, len, (size_t) t)) {
+            REFUSE("the flags are live afterward");
+        }
+    } else if (!killed && abi_flags_live(inst, len, off)) {
+        REFUSE("the flags are live afterward");
+    }
+    return true;
+}
+
+static bool names_wide_vector(const xed_decoded_inst_t *x, bool writes_only)
+{
+    const xed_inst_t *xi = xed_decoded_inst_inst(x);
+    for (unsigned i = 0; i < xed_inst_noperands(xi); ++i) {
+        const xed_operand_t *op = xed_inst_operand(xi, i);
+        xed_operand_enum_t name = xed_operand_name(op);
+        if (!xed_operand_is_register(name) ||
+            (writes_only && !xed_operand_written(op))) {
+            continue;
+        }
+        xed_reg_class_enum_t rc =
+            xed_reg_class(xed_decoded_inst_get_reg(x, name));
+        if (rc == XED_REG_CLASS_YMM || rc == XED_REG_CLASS_ZMM) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// #215488, the provable half. A VZEROUPPER reached on the straight line from
+// another with no YMM/ZMM write, call or incoming edge between: the upper
+// halves are already zero.
+static bool c_vzu_repeat(const uint8_t *inst, size_t len,
+                         const uint8_t *targets, size_t offset, size_t next,
+                         const xed_decoded_inst_t *d, const char **why)
+{
+    (void) offset;
+    if (xed_decoded_inst_get_iclass(d) != XED_ICLASS_VZEROUPPER &&
+        xed_decoded_inst_get_iclass(d) != XED_ICLASS_VZEROALL) {
+        return false;
+    }
+    const char *bar = NULL;
+    size_t off = next;
+    for (int step = 0; step < 64 && off < len; ++step) {
+        xed_decoded_inst_t x;
+        if (!decode_at(inst, len, off, &x)) {
+            return false;
+        }
+        if (xed_decoded_inst_get_iclass(&x) == XED_ICLASS_VZEROUPPER) {
+            if (bar != NULL) {
+                REFUSE(bar);
+            }
+            if (branch_target_in(targets, next, off + 1)) {
+                REFUSE("an edge enters before the second");
+            }
+            return true;
+        }
+        xed_category_enum_t cat = xed_decoded_inst_get_category(&x);
+        if (cat == XED_CATEGORY_RET || cat == XED_CATEGORY_UNCOND_BR) {
+            return false;
+        }
+        if (cat == XED_CATEGORY_CALL && bar == NULL) {
+            bar = "a call between";
+        }
+        if (bar == NULL && names_wide_vector(&x, true)) {
+            bar = "a YMM/ZMM write between";
+        }
+        off += xed_decoded_inst_get_length(&x);
+    }
+    return false;
+}
+
+// #215488, the issue's own shape. A VZEROUPPER in a function that names no
+// YMM or ZMM register at all. It is dead only if no caller hands the function
+// dirty upper halves, which compilers avoid except when passing __m256
+// arguments, so this is a heuristic count, not a proof.
+static bool c_vzu_no_wide(const uint8_t *inst, size_t len,
+                          const uint8_t *targets, size_t offset, size_t next,
+                          const xed_decoded_inst_t *d, const char **why)
+{
+    (void) targets; (void) next;
+    if (xed_decoded_inst_get_iclass(d) != XED_ICLASS_VZEROUPPER) {
+        return false;
+    }
+    const corpus_range *r = NULL;
+    for (size_t i = 0; g_sec != NULL && i < g_sec->nranges; ++i) {
+        if (offset >= g_sec->ranges[i].start && offset < g_sec->ranges[i].end) {
+            r = &g_sec->ranges[i];
+            break;
+        }
+    }
+    if (r == NULL || !g_sec->by_symbol) {
+        REFUSE("no function symbol");
+    }
+    for (size_t off = r->start; off < r->end && off < len;) {
+        xed_decoded_inst_t x;
+        if (!decode_at(inst, len, off, &x)) {
+            off += 1;
+            continue;
+        }
+        if (names_wide_vector(&x, false)) {
+            REFUSE("the function names a YMM/ZMM register");
+        }
+        off += xed_decoded_inst_get_length(&x);
+    }
+    return true;
+}
+
+// #195589 and #58636. CMP r, X ; Jcc T ; ... ; SUB r, X (or ADD r, -X) on
+// the fall-through: SUB sets exactly CMP's flags, so it can move up and
+// replace the compare, provided r is dead on the taken path, nothing between
+// reads r or the flags, no edge enters at the Jcc or after it, and the flags
+// the original SUB/ADD left are not read (ADD -X sets a different CF; an
+// intervening flag write would be exposed).
+static bool c_cmp_then_sub(const uint8_t *inst, size_t len,
+                           const uint8_t *targets, size_t offset, size_t next,
+                           const xed_decoded_inst_t *d, const char **why)
+{
+    (void) offset;
+    if (xed_decoded_inst_get_iclass(d) != XED_ICLASS_CMP ||
+        xed_decoded_inst_number_of_memory_operands(d) != 0) {
+        return false;
+    }
+    xed_reg_enum_t r = xed_decoded_inst_get_reg(d, XED_OPERAND_REG0);
+    xed_reg_enum_t s = xed_decoded_inst_get_reg(d, XED_OPERAND_REG1);
+    bool imm = xed_operand_values_has_immediate(
+        xed_decoded_inst_operands_const(d));
+    if (xed_reg_class(r) != XED_REG_CLASS_GPR || (!imm &&
+        xed_reg_class(s) != XED_REG_CLASS_GPR)) {
+        return false;
+    }
+    xed_reg_enum_t r64 = xed_get_largest_enclosing_register(r);
+    xed_reg_enum_t s64 = imm ? XED_REG_INVALID :
+        xed_get_largest_enclosing_register(s);
+    unsigned w = xed_decoded_inst_get_operand_width(d);
+    uint64_t m = w >= 64 ? UINT64_MAX : (((uint64_t) 1 << w) - 1);
+    xed_decoded_inst_t j;
+    if (!decode_at(inst, len, next, &j) ||
+        xed_decoded_inst_get_category(&j) != XED_CATEGORY_COND_BR ||
+        cc_of(xed_decoded_inst_get_iclass(&j)) < 0) {
+        return false;
+    }
+    size_t fall = next + xed_decoded_inst_get_length(&j);
+    int64_t tgt = direct_target(&j, fall, len);
+    bool between_flags = false;
+    size_t off = fall;
+    for (int step = 0; step < 8 && off < len; ++step) {
+        xed_decoded_inst_t x;
+        if (!decode_at(inst, len, off, &x)) {
+            return false;
+        }
+        size_t after = off + xed_decoded_inst_get_length(&x);
+        xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&x);
+        if ((ic == XED_ICLASS_SUB || ic == XED_ICLASS_ADD) &&
+            xed_decoded_inst_number_of_memory_operands(&x) == 0 &&
+            xed_decoded_inst_get_reg(&x, XED_OPERAND_REG0) == r) {
+            bool same;
+            if (imm) {
+                same = xed_operand_values_has_immediate(
+                           xed_decoded_inst_operands_const(&x)) &&
+                    xed_decoded_inst_get_operand_width(&x) == w &&
+                    eff_imm(&x) == (ic == XED_ICLASS_SUB ? eff_imm(d)
+                                                         : (-eff_imm(d)) & m);
+            } else {
+                same = ic == XED_ICLASS_SUB &&
+                    xed_decoded_inst_get_reg(&x, XED_OPERAND_REG1) == s;
+            }
+            if (!same) {
+                return false;
+            }
+            if (branch_target_in(targets, next, after)) {
+                REFUSE("an edge enters at the Jcc or after it");
+            }
+            if (tgt < 0 || abi_reg_live(inst, len, (size_t) tgt, r64, 0)) {
+                REFUSE("the register is read on the taken path");
+            }
+            if ((ic == XED_ICLASS_ADD || between_flags) &&
+                abi_flags_live(inst, len, after)) {
+                REFUSE("the ADD/SUB's flags are read afterward");
+            }
+            return true;
+        }
+        xed_category_enum_t cat = xed_decoded_inst_get_category(&x);
+        if (cat == XED_CATEGORY_CALL || cat == XED_CATEGORY_UNCOND_BR ||
+            cat == XED_CATEGORY_COND_BR || cat == XED_CATEGORY_RET ||
+            inst_reads_reg64(&x, r64) || inst_writes_reg64(&x, r64) ||
+            (s64 != XED_REG_INVALID && inst_writes_reg64(&x, s64))) {
+            return false;
+        }
+        const xed_simple_flag_t *fi = xed_decoded_inst_get_rflags_info(&x);
+        if (fi != NULL) {
+            if (flag_set_to_mask(xed_simple_flag_get_read_flag_set(fi)) != 0) {
+                return false;
+            }
+            between_flags |= flag_set_to_mask(
+                xed_simple_flag_get_written_flag_set(fi)) != 0;
+        }
+        off = after;
+    }
+    return false;
+}
+
+// #43757. ADD r, -1 (or SUB r, 1) ; CMP r, -1 ; JE/JNE: the result is -1
+// exactly when the old value was 0, which is the decrement's carry (borrow
+// for SUB), so JNB/JB (JB/JNB for SUB) on the decrement's own CF replaces
+// the compare. DEC sets no CF, so it is counted and refused. The flags left
+// past the branch differ, so they must be dead on both successors.
+static bool c_dec_cmp_minus_one(const uint8_t *inst, size_t len,
+                                const uint8_t *targets, size_t offset,
+                                size_t next, const xed_decoded_inst_t *d,
+                                const char **why)
+{
+    (void) offset;
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(d);
+    if ((ic != XED_ICLASS_ADD && ic != XED_ICLASS_SUB &&
+         ic != XED_ICLASS_DEC) ||
+        xed_decoded_inst_number_of_memory_operands(d) != 0) {
+        return false;
+    }
+    xed_reg_enum_t r = xed_decoded_inst_get_reg(d, XED_OPERAND_REG0);
+    if (xed_reg_class(r) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    unsigned w = xed_decoded_inst_get_operand_width(d);
+    uint64_t m = w >= 64 ? UINT64_MAX : (((uint64_t) 1 << w) - 1);
+    if (ic != XED_ICLASS_DEC) {
+        if (!xed_operand_values_has_immediate(
+                xed_decoded_inst_operands_const(d)) ||
+            eff_imm(d) != (ic == XED_ICLASS_ADD ? m : 1)) {
+            return false;
+        }
+    }
+    xed_decoded_inst_t c, j;
+    if (!decode_at(inst, len, next, &c) ||
+        xed_decoded_inst_get_iclass(&c) != XED_ICLASS_CMP ||
+        xed_decoded_inst_number_of_memory_operands(&c) != 0 ||
+        xed_decoded_inst_get_reg(&c, XED_OPERAND_REG0) != r ||
+        !xed_operand_values_has_immediate(
+            xed_decoded_inst_operands_const(&c)) ||
+        eff_imm(&c) != m) {
+        return false;
+    }
+    size_t jat = next + xed_decoded_inst_get_length(&c);
+    if (!decode_at(inst, len, jat, &j)) {
+        return false;
+    }
+    xed_iclass_enum_t jc = xed_decoded_inst_get_iclass(&j);
+    if (jc != XED_ICLASS_JZ && jc != XED_ICLASS_JNZ) {
+        return false;
+    }
+    if (ic == XED_ICLASS_DEC) {
+        REFUSE("DEC sets no CF");
+    }
+    size_t fall = jat + xed_decoded_inst_get_length(&j);
+    if (branch_target_in(targets, next, fall)) {
+        REFUSE("an edge enters at the CMP or the Jcc");
+    }
+    int64_t t = direct_target(&j, fall, len);
+    if (abi_flags_live(inst, len, fall) || t < 0 ||
+        abi_flags_live(inst, len, (size_t) t)) {
+        REFUSE("the flags are live afterward");
+    }
+    return true;
+}
+
 static const struct candidate candidates[] = {
     { "CAS loop foldable into LOCK op", "LOCK OR/AND/XOR",
       w_cas, NULL },
@@ -1497,6 +2158,22 @@ static const struct candidate candidates[] = {
       c_store_reload, NULL },
     { "stack-to-stack copy through a register", "advisory: elide the copy",
       c_stack_copy, NULL },
+
+    // 2026-12-07: LLVM's open backend:X86 missed-optimization issues.
+    { "VEX with disp32 that EVEX disp8*N shortens (#206963)",
+      "the EVEX encoding (AVX512VL)", c_evex_disp8, NULL },
+    { "CMOVBE/CMOVNBE, all (#113965)", "census", c_cmov_be_all, NULL },
+    { "CMP feeding CMOVBE/CMOVNBE (#113965)",
+      "swap the operands, or compare with C+1", c_cmov_be_swap, NULL },
+    { "VZEROUPPER after VZEROUPPER (#215488)", "delete the second",
+      c_vzu_repeat, NULL },
+    { "VZEROUPPER in a function naming no YMM/ZMM (#215488)",
+      "delete (heuristic: a caller may pass dirty uppers)",
+      c_vzu_no_wide, NULL },
+    { "CMP r, X; Jcc; SUB r, X (#195589, #58636)",
+      "SUB r, X; Jcc, the CMP deleted", c_cmp_then_sub, NULL },
+    { "ADD r, -1; CMP r, -1; JE/JNE (#43757)",
+      "branch on the decrement's CF", c_dec_cmp_minus_one, NULL },
 };
 
 #define NCAND (sizeof(candidates) / sizeof(candidates[0]))
@@ -1521,6 +2198,7 @@ struct scan_ctx {
 static void scan_section(const corpus_section *sec, void *vctx)
 {
     struct scan_ctx *ctx = vctx;
+    g_sec = sec;
     uint8_t *buf = malloc(sec->size);
     if (buf == NULL) {
         return;

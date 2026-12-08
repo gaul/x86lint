@@ -2816,6 +2816,112 @@ the others are the projects' own builds):
   and where the EVEX-to-VEX compression pass chose the longer VEX form.
   1-2 bytes a site, and a target-gated check (AVX512VL) at best.
 
+## GCC missed-optimization census (2026-12-08)
+
+The companion to the LLVM census above. GCC's Bugzilla had 4,589 open
+bugs with the `missed-optimization` keyword on 2026-12-08; 1,154 name an
+x86 target or x86 terms (576 `target`, 306 `tree-optimization`, 123
+`middle-end`, 118 `rtl-optimization`, the rest elsewhere), and every
+summary was read. As with LLVM, most are IR-level, vectorizer cost or
+SPEC regressions that a binary cannot show. Many of the rest are shapes
+x86lint already reports:
+
+- PR114490 is "redundant TEST after shift".
+- PR88271 and PR105328 are "redundant TEST after flags".
+- PR82328 and PR96289 are "redundant TEST after SETcc".
+- PR96062 and PR96846 are "suboptimal SETcc zero-extension".
+- PR110457 is "unneeded MOVSX"; PR120434 is "unneeded MOVSXD".
+- PR54174 is "suboptimal lane-0 extract"; PR120728 is "oversized EVEX
+  encoding"; PR126000 is "oversized VEX displacement" (LLVM #206963).
+- PR85610 is "load foldable into compare"; PR104773 is "CMP foldable into
+  SUB"; PR86693 and PR102566 are the CAS fold.
+- PR34452 is "suboptimal IMUL constant"; PR80571 is "missing SSE
+  dependency break"; PR94860, PR107328 and PR120034 are "missing BZHI".
+- PR47253 and PR124383 are "Jcc over a JMP", and the tail-call PRs are
+  "CALL then RET", both measured in "Four-toolchain corpus".
+- PR101456 is the VZEROUPPER row rejected above.
+
+The remainder name a machine-code shape. Each became a candidate in
+`tools/shapescan.c` (the "2026-12-08" block), was checked against an
+assembled control with firing and refused cases, and ran over the same
+7,403 Fedora 45 files (1.14 billion instructions) with the same SysV
+liveness. Two rows carry no PR: they are controls for folds GCC
+already does. Each PR's first comment was read to confirm that the
+candidate is its shape. PR60778 and PR129053 turned out not to be what
+their titles suggested, and those rows were rewritten to match.
+
+| PR | shape | rewrite | shape | realized (files) | clang-built | main refusals |
+| --- | --- | --- | --- | --- | --- | --- |
+| [124769](https://gcc.gnu.org/PR124769) | VEX `VPERMILPS/PD x, y, imm` | `VSHUFPS/PD x, y, y, imm`, 1 byte shorter | 30,407 | **21,780** (28) | 0 | source xmm8-15 (no two-byte VEX either way) 6,675; memory source 1,952 |
+| [40072](https://gcc.gnu.org/PR40072) | `CMOVcc b, a ; MOV a, b`, b dead | `CMOVNcc a, b` | 48,616 | **12,091** (532) | 10,159 | b read afterward 32,108; an edge at the MOV 4,417 |
+| [30315](https://gcc.gnu.org/PR30315) | `ADD a, X ; ... ; CMP a, X ; JB` (or `CMP X, a ; JA`) | delete the CMP, branch on the ADD's CF | 61,442 | **9,801** (122) | 9,048 | the reader wants ZF too 42,397; flags live 9,218 |
+| [122533](https://gcc.gnu.org/PR122533) | `MOV a, b ; AND a, k/r/[m]`, then a flags reader, a dead | `TEST b, k/r/[m]` | 93,868 | **4,158** (98) | 3,803 | a read afterward 88,896; the TEST would need an imm32 681 |
+| [92592](https://gcc.gnu.org/PR92592) | `MOV a, c ; SUB a, X ; ... ; CMP c, X` | delete the CMP | 2,236 | **2,014** (527) | 147 | an edge between 222 |
+| [47769](https://gcc.gnu.org/PR47769) | `MOV m, 1 ; SHL m, CL ; OR/XOR/NOT+AND/ANDN x, m` | `BTS/BTC/BTR x, rcx` | 1,433 | **615** (92) | 0 | mask read afterward 523; flags live 151 |
+| [78579](https://gcc.gnu.org/PR78579) | `CMP r, r` | constant flags | 456 | 456 (38) | 10 | none |
+| [90094](https://gcc.gnu.org/PR90094) | `MOVABS a, INT64_MIN ; CMP b, a ; JZ` | `CMP b, 1 ; JO` | 12,460 | 379 (62) | 138 | reader wants more than ZF 3,924; constant read afterward 3,233; 32-bit (CMP+JO does not fuse on Intel) 2,567 |
+| [93990](https://gcc.gnu.org/PR93990) | `SETB r8 ; ... ; ADD r8, -1` rebuilding CF for ADC/SBB | delete the rebuild | 360 | 356 (10) | 178 | an edge between 4 |
+| [98737](https://gcc.gnu.org/PR98737) | `MOV a, v ; LOCK XADD [m], a ; ADD a, v` (or `CMP a, -v ; JZ`) | `LOCK ADD [m], v` | 70,525 | 190 (20) | 158 | flags live 49,620; reader wants more than ZF 11,659; old value read 7,301 |
+| [117126](https://gcc.gnu.org/PR117126) | `MOVQ x, x` right after a write that zeroed bits 64-127 | delete | 29,654 | 151 (35) | 16 | the previous instruction leaves bits 64-127 29,246 |
+| (none) | `shift r, a ; shift r, b`, same kind | one shift by a+b | 84 | 54 (14) | 3 | an edge at the second 29 |
+| (none) | `AND count, k ; SHL r, CL` with k covering the count mask | delete the AND | 7,267 | 47 (17) | 1 | the masked count read afterward 6,687 |
+| [25671](https://gcc.gnu.org/PR25671) | `MOV m, 1 ; SHL m, CL ; TEST x, m ; JZ` | `BT x, rcx ; JNB` | 2,470 | 35 (19) | 4 | mask read afterward 2,027; flags live 392 |
+| [129053](https://gcc.gnu.org/PR129053) | `AND r, k ; ... ; TEST r, j` with k & j = 0 | constant flags | 455 | 30 (18) | 23 | an edge between 425 |
+| [107671](https://gcc.gnu.org/PR107671) | `SHR/SAR x, CL ; TEST x, 1 ; JZ`, x dead | `BT x, rcx ; JNB` | 2,001 | 22 (17) | 0 | flags live 1,261; x read afterward 665 |
+| [60778](https://gcc.gnu.org/PR60778) | `SHR/SAR r, k ; [... + r*2^k]` | `AND r, -2^k ; [... + r]`, without a base the SIB goes | 537 | 6 (2) | 0 | a base keeps the SIB 232; r read afterward 218 |
+
+"Clang-built" counts the files known to be: Fedora's LLVM and clang
+packages, Chromium, and the local Mozilla obj-opt build. Fedora strips
+`.comment`, so the rest are presumed GCC's, except Go's and the Rust
+binaries. Mozilla's release libxul and freebl are also clang's and sit
+in the remainder.
+
+* **VPERMILPS is the one GCC gap that is large, local and free.**
+  - *Where:* 21,780 sites, all GCC-built. libfftw3 has 9,071 and
+    libfftw3f 8,973, from FFTW's `_mm256_permute_pd` swap of the real and
+    imaginary halves (`vpermilpd ymm0, ymm0, 5`). zimg has 1,693 and
+    OpenBLAS 1,428. LLVM already makes this rewrite.
+  - *Cost:* uops.info shows VSHUFPS/PD costing the same uops as VPERMILPS/PD
+    on every core it measures, from Sandy Bridge to Arrow Lake and Zen+ to
+    Zen 5, E-cores included. On Ice Lake and later P-cores it has twice the
+    throughput (p15 against p5).
+  - *Gates:* the rewrite needs no liveness and no target gate. The only
+    condition is the register index, which decides whether the two-byte
+    VEX applies.
+  - **Worth a check**, and rwfuzz can run it.
+* **SUB then CMP of the same operands is PR92592 exactly, and mostly
+  GCC's.** For example libgmp's `mov rax, rdx ; sub rax, r8 ; cmp rdx, r8
+  ; cmovg`. The SUB sets exactly the CMP's flags, so there is no flag gate;
+  91% of the shapes realize, in 527 files. **Worth a check**: the mirror
+  of "CMP foldable into SUB".
+* **The three large clang rows are LLVM gaps filed against GCC.**
+  - *CMOV then MOV:* 10,159 of 12,091 are in the clang packages, such as
+    `cmove eax, ebx ; mov ebx, eax` in libclang-cpp, with eax dead.
+  - *ADD then CMP:* 9,048 of 9,801 are Chromium's checked arithmetic
+    (`add rax, 2 ; cmp rax, 2 ; jae`).
+  - *MOV and AND:* 3,803 of 4,158 are clang's alignment tests (`mov edx,
+    ebp ; and edx, 0xf ; jne`).
+  - All three are sound, local, and save 2-3 bytes and a uop a site.
+    **Worth checks**, and GCC's 1,888, 626 and 351 come along.
+* **BTS/BTR is Mesa's bit-scan loop.** 615 sites: `mov eax, 1 ; shl eax,
+  cl ; not eax ; and r15d, eax` in every Vulkan driver. Small but clean.
+  The BT forms the PRs mostly ask about are dead (35 and 22): the mask or
+  the shifted value is nearly always reused, or the flags outlive the
+  branch.
+* **The rest are small.**
+  - *CMP r, r:* 456 sites, Go's (256) and GHC's (shellcheck, 143), not
+    GCC's. Go's `init` functions test `cmp rax, rax ; jne`.
+  - *INT64_MIN:* 379 sites, FFmpeg's `AV_NOPTS_VALUE` tests among them.
+  - *SETB rebuild:* 356, nearly all NSS freebl's carry chains (160 in each
+    build), and those are clang's.
+  - *LOCK XADD:* 190 sites, `shared_ptr`'s release, which LLVM does not
+    fold either (158 of the 190 are clang-built).
+  - *MOVQ self:* 151 sites, such as `movd xmm0, [rdi] ; movq xmm0, xmm0`
+    in libvvdec.
+  - *Effectively absent:* PR129053 and PR60778 (30 and 6). PR129053's AND
+    is hoisted out of the loop in the PR, which a window cannot see.
+    PR60778's shift is nearly always followed by an access with a base.
+
 ## Candidate lenses (2026-11-05)
 
 The whole-binary analyses proposed on 2026-11-05 in the spirit of `-r`,

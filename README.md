@@ -86,6 +86,7 @@ with the corpus populations that argue for or against each, live in
 | [redundant CMOVcc reg, reg](analyses.md#redundant-cmovcc-reg-reg) | remove; a conditional move onto itself |
 | [redundant AND immediate](analyses.md#redundant-and-immediate) | `TEST reg, reg` |
 | [redundant bit-scan default](analyses.md#redundant-bit-scan-default) | delete the MOV; needs `-t skylake` or later |
+| [redundant CMP after ADD](analyses.md#redundant-cmp-after-add) | delete the `CMP`; the `ADD`'s carry already says whether the sum wrapped |
 | [redundant CMP after SUB](analyses.md#redundant-cmp-after-sub) | delete the `CMP`; the `SUB` of a copy already compared the same operands |
 | [redundant MOV constant](analyses.md#redundant-mov-constant) | delete; the destination already holds it |
 | [redundant MOV reg, reg](analyses.md#redundant-mov-reg-reg) | remove |

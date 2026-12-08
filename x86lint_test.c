@@ -8299,6 +8299,125 @@ static void check_mov_and_test_test(void)
     ASSERT_FINDINGS(edge, "MOV+AND foldable to TEST", 0);
 }
 
+// Multi-instruction peephole: add a, X ; ... ; cmp a, X reads the carry the
+// ADD already set. The fixtures end the readers with a Jcc whose both
+// successors drop the flags, or with a full flag write.
+static void check_add_cmp_test(void)
+{
+    // add rax, 2 ; cmp rax, 2 ; jae: fires.
+    static const uint8_t fwd[] = {
+        0x48, 0x83, 0xC0, 0x02,              // 0: add rax, 2
+        0x48, 0x83, 0xF8, 0x02,              // 4: cmp rax, 2
+        0x73, 0x02,                          // 8: jae 12
+        0x31, 0xC0,                          // 10: xor eax, eax
+        0xC3,
+    };
+    ASSERT_FINDINGS(fwd, "redundant CMP after ADD", 1);
+
+    // add rax, rdx ; cmp rdx, rax ; ja: fires, the JA becoming JB.
+    static const uint8_t rev[] = {
+        0x48, 0x01, 0xD0,                    // 0: add rax, rdx
+        0x48, 0x39, 0xC2,                    // 3: cmp rdx, rax
+        0x77, 0x02,                          // 6: ja 10
+        0x31, 0xC0,                          // 8: xor eax, eax
+        0xC3,
+    };
+    ASSERT_FINDINGS(rev, "redundant CMP after ADD", 1);
+
+    // The old value kept: mov rcx, rax ; add rax, rdx ; cmp rax, rcx ; setb.
+    static const uint8_t keep[] = {
+        0x48, 0x89, 0xC1,                    // 0: mov rcx, rax
+        0x48, 0x01, 0xD0,                    // 3: add rax, rdx
+        0x48, 0x39, 0xC8,                    // 6: cmp rax, rcx
+        0x0F, 0x92, 0xC1,                    // 9: setb cl
+        0x01, 0xC8,                          // 12: add eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(keep, "redundant CMP after ADD", 1);
+
+    // ... and reversed, read by CMOVA: fires, and the BE/A swap stays away.
+    static const uint8_t keep_rev[] = {
+        0x48, 0x89, 0xC1,                    // 0: mov rcx, rax
+        0x48, 0x01, 0xD0,                    // 3: add rax, rdx
+        0x48, 0x39, 0xC1,                    // 6: cmp rcx, rax
+        0x48, 0x0F, 0x47, 0xC2,              // 9: cmova rax, rdx
+        0x01, 0xC8,                          // 13: add eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(keep_rev, "redundant CMP after ADD", 1);
+
+    // A SETAE with the flags dead at the RET: fires.
+    static const uint8_t setae[] = {
+        0x48, 0x83, 0xC0, 0x02,              // 0: add rax, 2
+        0x48, 0x83, 0xF8, 0x02,              // 4: cmp rax, 2
+        0x0F, 0x93, 0xC1,                    // 8: setae cl
+        0xC3,
+    };
+    ASSERT_FINDINGS(setae, "redundant CMP after ADD", 1);
+
+    // JE reads ZF, which the ADD sets otherwise: no finding.
+    static const uint8_t zf[] = {
+        0x48, 0x83, 0xC0, 0x02,              // 0: add rax, 2
+        0x48, 0x83, 0xF8, 0x02,              // 4: cmp rax, 2
+        0x74, 0x02,                          // 8: je 12
+        0x31, 0xC0,                          // 10: xor eax, eax
+        0xC3,
+    };
+    ASSERT_FINDINGS(zf, "redundant CMP after ADD", 0);
+
+    // Reversed, JB asks "X below the sum", which is not the carry.
+    static const uint8_t rev_jb[] = {
+        0x48, 0x01, 0xD0,                    // 0: add rax, rdx
+        0x48, 0x39, 0xC2,                    // 3: cmp rdx, rax
+        0x72, 0x02,                          // 6: jb 10
+        0x31, 0xC0,                          // 8: xor eax, eax
+        0xC3,
+    };
+    ASSERT_FINDINGS(rev_jb, "redundant CMP after ADD", 0);
+
+    // A 32-bit ADD and a 64-bit CMP: no finding.
+    static const uint8_t widths[] = {
+        0x83, 0xC0, 0x02,                    // 0: add eax, 2
+        0x48, 0x83, 0xF8, 0x02,              // 3: cmp rax, 2
+        0x73, 0x02,                          // 7: jae 11
+        0x31, 0xC0,                          // 9: xor eax, eax
+        0xC3,
+    };
+    ASSERT_FINDINGS(widths, "redundant CMP after ADD", 0);
+
+    // Another addend: no finding.
+    static const uint8_t other[] = {
+        0x48, 0x83, 0xC0, 0x02,              // 0: add rax, 2
+        0x48, 0x83, 0xF8, 0x03,              // 4: cmp rax, 3
+        0x73, 0x02,                          // 8: jae 12
+        0x31, 0xC0,                          // 10: xor eax, eax
+        0xC3,
+    };
+    ASSERT_FINDINGS(other, "redundant CMP after ADD", 0);
+
+    // The flags are rewritten between: no finding.
+    static const uint8_t between[] = {
+        0x48, 0x83, 0xC0, 0x02,              // 0: add rax, 2
+        0x31, 0xC9,                          // 4: xor ecx, ecx
+        0x48, 0x83, 0xF8, 0x02,              // 6: cmp rax, 2
+        0x73, 0x02,                          // 10: jae 14
+        0x31, 0xC0,                          // 12: xor eax, eax
+        0xC3,
+    };
+    ASSERT_FINDINGS(between, "redundant CMP after ADD", 0);
+
+    // A loop's back edge enters at the CMP: no finding.
+    static const uint8_t edge[] = {
+        0x48, 0x83, 0xC0, 0x02,              // 0: add rax, 2
+        0x48, 0x83, 0xF8, 0x02,              // 4: cmp rax, 2
+        0x73, 0x04,                          // 8: jae 14
+        0xFF, 0xCE,                          // 10: dec esi
+        0x75, 0xF6,                          // 12: jne 4
+        0xC3,
+    };
+    ASSERT_FINDINGS(edge, "redundant CMP after ADD", 0);
+}
+
 // Multi-instruction peephole: mov a, c ; sub a, X ; ... ; cmp c, X compares
 // what the SUB already compared, so the CMP goes.
 static void check_sub_cmp_test(void)
@@ -13193,6 +13312,7 @@ int main(int argc, char *argv[])
     check_cmp_128_branch_test();
     check_cmp_sub_test();
     check_sub_cmp_test();
+    check_add_cmp_test();
     check_mov_and_test_test();
     check_cmov_mov_test();
     check_cmov_be_compare_test();

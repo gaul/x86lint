@@ -1169,7 +1169,84 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 25)) {
+    switch (rnd(&g->rng, 26)) {
+    case 25: { // [MOV c, a ;] ADD a, X ; ... ; CMP a, X (or X, a) ; readers
+        static const char *const RD[] = {"b", "ae", "a", "be", "b", "ae", "a",
+                                         "be", "e", "ne", "l", "s"};
+        if (s == r) {
+            s = body_reg_other(g, r);
+        }
+        int c = body_reg_other(g, r);
+        while (c == s) {
+            c = body_reg_other(g, r);
+        }
+        int t = body_reg_other(g, r);
+        while (t == s || t == c) {
+            t = body_reg_other(g, r);
+        }
+        bool keep = chance(&g->rng, 30);
+        bool reg = keep || chance(&g->rng, 50);
+        char xs[24];
+        if (reg) {
+            snprintf(xs, sizeof(xs), "%s", gpr(s, w));
+        } else {
+            imm_text(g, w, xs, sizeof(xs));
+        }
+        int start = g->p->n;
+        if (keep) {
+            ADD("mov %s, %s", gpr(c, w), gpr(r, w));
+        }
+        ADD("add %s, %s", gpr(r, w), xs);
+        for (int k = (int) rnd(&g->rng, 3); k > 0; --k) {
+            switch (rnd(&g->rng, 12)) {
+            case 0: // writes a: refused
+                ADD("mov %s, %d", gpr(r, 32), (int) rnd(&g->rng, 300));
+                break;
+            case 1: // writes the addend or the copy: refused
+                ADD("mov %s, %d", gpr(keep && chance(&g->rng, 50) ? c : s, 32),
+                    (int) rnd(&g->rng, 300));
+                break;
+            case 2: // writes flags: refused
+                ADD("add %s, %s", gpr(t, 64), gpr(s, 64));
+                break;
+            case 3: // reads the ADD's flags
+                ADD("set%s %s", rand_cc(g), gpr(t, 8));
+                break;
+            default:
+                ADD("mov %s, %d", gpr(t, 32), (int) rnd(&g->rng, 300));
+                break;
+            }
+        }
+        // Forward or reversed, against X or the copy; now and then another
+        // width or another addend, which must not match.
+        int cw = chance(&g->rng, 8) && w != 8 ? (w == 64 ? 32 : 64) : w;
+        const char *y = keep ? gpr(c, cw) : reg ? gpr(s, cw) : xs;
+        if (!reg && chance(&g->rng, 8)) {
+            ADD("cmp %s, %d", gpr(r, cw), (int) rnd(&g->rng, 100));
+        } else if (reg && chance(&g->rng, 50)) {
+            ADD("cmp %s, %s", y, gpr(r, cw));
+        } else {
+            ADD("cmp %s, %s", gpr(r, cw), y);
+        }
+        for (int k = 1 + (int) rnd(&g->rng, 2); k > 0; --k) {
+            if (chance(&g->rng, 50)) {
+                ADD("set%s %s", RD[rnd(&g->rng, 12)], gpr(t, 8));
+            } else {
+                ADD("cmov%s %s, %s", RD[rnd(&g->rng, 12)], gpr(t, 64),
+                    gpr(s, 64));
+            }
+        }
+        if (chance(&g->rng, 15)) {  // INC keeps CF for a later reader
+            ADD("inc %s", gpr(t, 64));
+            ADD("set%s %s", rand_cc(g), gpr(t, 8));
+        } else if (chance(&g->rng, 60)) {  // or the flags run on
+            ADD("add %s, %s", gpr(t, 64), gpr(c, 64));
+        }
+        if (chance(&g->rng, 70)) {  // else a label may land inside
+            seal_last(g, g->p->n - start);
+        }
+        return;
+    }
     case 24: { // MOV a, b ; AND a, X ; a flags reader ; a mostly dead
         if (s == r) {
             s = body_reg_other(g, r);
@@ -3031,6 +3108,16 @@ typedef bool (*rewrite_fn)(const struct view *v, int i, struct prog *out,
 static int next_insn(const struct view *v, int i)
 {
     for (int j = i + 1; j < v->p->n; ++j) {
+        if (v->c->len[j] != 0) {
+            return j;
+        }
+    }
+    return -1;
+}
+
+static int prev_insn(const struct view *v, int i)
+{
+    for (int j = i - 1; j >= 0; --j) {
         if (v->c->len[j] != 0) {
             return j;
         }
@@ -5509,6 +5596,73 @@ static bool rw_mov_and_test(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// [mov c, a ;] add a, X ; ... ; cmp a, X (or cmp X, a): the CMP goes, and
+// for the reversed compare its A/BE readers become B/AE.
+static bool rw_add_cmp(const struct view *v, int i, struct prog *out,
+                       char *why, size_t whylen)
+{
+    struct ins a;
+    ins_parse(itext(v, i), &a);
+    if (strcmp(a.mn, "cmp") != 0 || a.nop != 2) {
+        FAIL("not CMP x, y");
+    }
+    // The ADD the compare follows says which side the sum is on.
+    int reverse = -1;
+    int k = i;
+    for (int step = 0; step < 10 && reverse < 0; ++step) {
+        k = prev_insn(v, k);
+        if (k < 0) {
+            break;
+        }
+        struct ins d;
+        ins_parse(itext(v, k), &d);
+        if (strcmp(d.mn, "add") == 0 && d.nop == 2) {
+            reverse = strcmp(d.op[0], a.op[1]) == 0 ? 1
+                    : strcmp(d.op[0], a.op[0]) == 0 ? 0 : -1;
+        }
+    }
+    if (reverse < 0) {
+        FAIL("no ADD to either operand before the CMP");
+    }
+    static const int REVERSE[16] = {-1, -1, -1, -1, -1, -1, 3, 2,
+                                    -1, -1, -1, -1, -1, -1, -1, -1};
+    for (int j = next_insn(v, i); reverse && j >= 0; j = next_insn(v, j)) {
+        const xed_decoded_inst_t *d = &v->dec[j];
+        const xed_simple_flag_t *fi = xed_decoded_inst_get_rflags_info(d);
+        xed_category_enum_t cat = xed_decoded_inst_get_category(d);
+        if (fi != NULL && xed_simple_flag_get_read_flag_set(fi)->flat != 0) {
+            struct ins c;
+            ins_parse(itext(v, j), &c);
+            const char *pre = strncmp(c.mn, "cmov", 4) == 0 ? "cmov"
+                            : strncmp(c.mn, "set", 3) == 0  ? "set"
+                            : c.mn[0] == 'j'                ? "j"
+                                                            : NULL;
+            int code = pre != NULL ? cc_code(c.mn + strlen(pre)) : -1;
+            if (code < 0 || REVERSE[code] < 0) {
+                FAIL("`%s` reads flags the ADD cannot answer", c.mn);
+            }
+            const char *t = itext(v, j), *at = strstr(t, c.mn);
+            if (at == NULL) {
+                FAIL("`%s` not found in its own text", c.mn);
+            }
+            item_set(&out->it[j], "%.*s%s%s%s", (int) (at - t), t, pre,
+                     CC[REVERSE[code]], at + strlen(c.mn));
+            if (cat == XED_CATEGORY_COND_BR) {
+                break;
+            }
+            continue;
+        }
+        if (cat == XED_CATEGORY_CALL || cat == XED_CATEGORY_RET ||
+            cat == XED_CATEGORY_UNCOND_BR || cat == XED_CATEGORY_COND_BR ||
+            (fi != NULL &&
+             xed_simple_flag_get_written_flag_set(fi)->flat != 0)) {
+            break;
+        }
+    }
+    delete_item(out, i);
+    return true;
+}
+
 // mov a, c ; sub a, X ; ... ; cmp c, X: the CMP goes.
 static bool rw_sub_cmp(const struct view *v, int i, struct prog *out,
                        char *why, size_t whylen)
@@ -5601,6 +5755,7 @@ static const struct kind KINDS[] = {
     {"oversized CMP 128", rw_cmp_128, MODE_FLAGS},
     {"CMP foldable into SUB", rw_cmp_sub, MODE_FLAGS},
     {"redundant CMP after SUB", rw_sub_cmp, MODE_FLAGS},
+    {"redundant CMP after ADD", rw_add_cmp, MODE_FLAGS},
     {"MOV+AND foldable to TEST", rw_mov_and_test, MODE_FLAGS},
     {"CMOV+MOV foldable", rw_cmov_mov, MODE_FLAGS},
     {"suboptimal BE/A compare", rw_cmov_be, MODE_FLAGS},

@@ -2907,6 +2907,9 @@ in the remainder.
     7,515 of them clang-built, with a RET keeping the registers live.
   - *ADD then CMP:* 9,048 of 9,801 are Chromium's checked arithmetic
     (`add rax, 2 ; cmp rax, 2 ; jae`).
+    **Shipped** as "redundant CMP after ADD" (2026-12-08): 6,436 in 104
+    files, Chromium 5,532. Its readers must all test B/AE (A/BE reversed)
+    with the flags dead after them.
   - *MOV and AND:* 3,803 of 4,158 are clang's alignment tests (`mov edx,
     ebp ; and edx, 0xf ; jne`).
     **Shipped** as "MOV+AND foldable to TEST" (2026-12-08): 4,522 in 57

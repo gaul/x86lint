@@ -12393,6 +12393,227 @@ static bool cmov_mov_foldable(const uint8_t *inst, size_t len,
            !reg_live_after(inst, len, after, b64);
 }
 
+// Multi-instruction peephole: an addition's carry already says whether the
+// sum wrapped, which is what a compare of the sum against an addend asks:
+//
+//   add rax, 2 ; cmp rax, 2 ; jae L              ->   add rax, 2 ; jae L
+//   add rax, rdx ; cmp rdx, rax ; ja L           ->   add rax, rdx ; jb L
+//   mov rcx, rax ; add rax, rdx ; cmp rax, rcx ; jb L  ->  ... ; jb L
+//
+// GCC #30315. `first` is the decoded instruction ending at `next`: the ADD
+// itself, or a MOV keeping a copy of the ADD's destination ahead of it. On a
+// match the CMP is decoded into *cmp_out at *cmp_offset, which the caller
+// reports, since the CMP is the instruction that goes.
+//
+// Soundness. With a' = a + X at width w, the ADD carries exactly when
+// a + X >= 2^w, which is exactly when a' < X unsigned, and exactly when
+// a' < a. So CMP a', X (or CMP a', old a) sets CF to the ADD's CF, and
+// CMP X, a' (or CMP old a, a') sets "above" to it, "below or equal" to its
+// negation. Every other flag differs. So:
+//
+// * the ADD names a and the CMP names a, X or the copy exactly, so all
+//   share a width; X is an immediate equal at that width (forward only:
+//   CMP has no immediate first operand) or a register other than a; the
+//   copy is a MOV into a register other than a and X, of a, at that width;
+// * between the ADD and the CMP nothing writes a flag, a, X or the copy, or
+//   transfers control (flags_gap_transparent);
+// * the readers are the instructions after the CMP up to the first that
+//   writes every arithmetic flag unconditionally, or up to and including
+//   the first Jcc. Each must be a CMOVcc, SETcc or Jcc testing B or AE
+//   (forward) or A or BE (reverse, which become B and AE); any other
+//   reader, or an instruction that writes some flags but not all or only
+//   conditionally, refuses. Where the walk ends without that full write,
+//   the flags are dead on every successor (flags_live_after);
+// * no direct edge enters after the ADD (after the MOV for the copy) and
+//   through the readers, which would arrive without the ADD's flags.
+static bool add_cmp_redundant(const uint8_t *inst, size_t len,
+                              const uint8_t *branch_targets, size_t next,
+                              const xed_decoded_inst_t *first,
+                              xed_decoded_inst_t *cmp_out, size_t *cmp_offset)
+{
+    xed_decoded_inst_t addbuf;
+    const xed_decoded_inst_t *add = first;
+    xed_reg_enum_t keep = XED_REG_INVALID, keep64 = XED_REG_INVALID;
+    size_t offset = next;
+    if (xed_decoded_inst_get_iclass(first) == XED_ICLASS_MOV) {
+        if (xed_decoded_inst_number_of_memory_operands(first) != 0 ||
+            xed_operand_values_has_immediate(
+                xed_decoded_inst_operands_const(first)) ||
+            next >= len) {
+            return false;
+        }
+        keep = xed_decoded_inst_get_reg(first, XED_OPERAND_REG0);
+        decode_init(&addbuf);
+        if (xed_decode(&addbuf, inst + next, len - next) != XED_ERROR_NONE ||
+            xed_decoded_inst_get_iclass(&addbuf) != XED_ICLASS_ADD ||
+            xed_decoded_inst_get_reg(&addbuf, XED_OPERAND_REG0) !=
+                xed_decoded_inst_get_reg(first, XED_OPERAND_REG1)) {
+            return false;
+        }
+        add = &addbuf;
+        offset = next + xed_decoded_inst_get_length(&addbuf);
+    } else if (xed_decoded_inst_get_iclass(first) != XED_ICLASS_ADD) {
+        return false;
+    }
+    if (xed_decoded_inst_number_of_memory_operands(add) != 0) {
+        return false;
+    }
+    xed_reg_enum_t a = xed_decoded_inst_get_reg(add, XED_OPERAND_REG0);
+    if (xed_reg_class(a) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    xed_reg_enum_t a64 = xed_get_largest_enclosing_register(a);
+    unsigned width = xed_decoded_inst_get_operand_width(add);
+    uint64_t opmask = width >= 64 ? UINT64_MAX : (((uint64_t) 1 << width) - 1);
+    bool imm = xed_operand_values_has_immediate(
+        xed_decoded_inst_operands_const(add));
+    uint64_t k = 0;
+    xed_reg_enum_t x = XED_REG_INVALID, x64 = XED_REG_INVALID;
+    if (imm) {
+        k = (uint64_t) xed_decoded_inst_get_signed_immediate(add) & opmask;
+    } else {
+        x = xed_decoded_inst_get_reg(add, XED_OPERAND_REG1);
+        if (xed_reg_class(x) != XED_REG_CLASS_GPR) {
+            return false;
+        }
+        x64 = xed_get_largest_enclosing_register(x);
+        if (x64 == a64) {
+            return false;
+        }
+    }
+    if (keep != XED_REG_INVALID) {
+        if (xed_reg_class(keep) != XED_REG_CLASS_GPR) {
+            return false;
+        }
+        keep64 = xed_get_largest_enclosing_register(keep);
+        if (keep64 == a64 || keep64 == x64) {
+            return false;
+        }
+    }
+
+    // The CMP, through a gap that leaves the ADD's flags and operands alone.
+    const int MAX_BETWEEN = 8;
+    xed_decoded_inst_t cmp;
+    bool found = false, reverse = false;
+    for (int step = 0; step <= MAX_BETWEEN && offset < len; ++step) {
+        decode_init(&cmp);
+        if (xed_decode(&cmp, inst + offset, len - offset) != XED_ERROR_NONE) {
+            return false;
+        }
+        if (xed_decoded_inst_get_iclass(&cmp) == XED_ICLASS_CMP) {
+            if (xed_decoded_inst_number_of_memory_operands(&cmp) != 0) {
+                return false;
+            }
+            xed_reg_enum_t p = xed_decoded_inst_get_reg(&cmp, XED_OPERAND_REG0);
+            bool cimm = xed_operand_values_has_immediate(
+                xed_decoded_inst_operands_const(&cmp));
+            xed_reg_enum_t q = cimm ? XED_REG_INVALID :
+                xed_decoded_inst_get_reg(&cmp, XED_OPERAND_REG1);
+            // The addend the sum is compared against: X, or the old a.
+            xed_reg_enum_t y = keep != XED_REG_INVALID ? keep : x;
+            if (p == a && (keep == XED_REG_INVALID && imm
+                           ? cimm && ((uint64_t)
+                                 xed_decoded_inst_get_signed_immediate(&cmp) &
+                                 opmask) == k
+                           : !cimm && q == y)) {
+                found = true;
+            } else if (!cimm && q == a && y != XED_REG_INVALID && p == y) {
+                found = reverse = true;
+            }
+            break;
+        }
+        if (step == MAX_BETWEEN || !flags_gap_transparent(&cmp, a64) ||
+            (x64 != XED_REG_INVALID && !flags_gap_transparent(&cmp, x64)) ||
+            (keep64 != XED_REG_INVALID &&
+             !flags_gap_transparent(&cmp, keep64))) {
+            return false;
+        }
+        offset += xed_decoded_inst_get_length(&cmp);
+    }
+    if (!found) {
+        return false;
+    }
+    size_t at = offset;
+
+    // The readers: B/AE forward, A/BE reverse.
+    static const int FORWARD[16] = {-1, -1, 2, 3, -1, -1, -1, -1,
+                                    -1, -1, -1, -1, -1, -1, -1, -1};
+    static const int REVERSE[16] = {-1, -1, -1, -1, -1, -1, 3, 2,
+                                    -1, -1, -1, -1, -1, -1, -1, -1};
+    const int *map = reverse ? REVERSE : FORWARD;
+    const int MAX_LOOKAHEAD = 16;
+    int readers = 0;
+    bool killed = false;
+    int64_t jcc_target = -1;
+    offset = at + xed_decoded_inst_get_length(&cmp);
+    for (int step = 0; step < MAX_LOOKAHEAD && offset < len; ++step) {
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, inst + offset, len - offset) != XED_ERROR_NONE) {
+            return false;
+        }
+        size_t following = offset + xed_decoded_inst_get_length(&xedd);
+        xed_category_enum_t category = xed_decoded_inst_get_category(&xedd);
+        const xed_simple_flag_t *fi = xed_decoded_inst_get_rflags_info(&xedd);
+        uint32_t reads = fi == NULL ? 0 :
+            flag_set_to_mask(xed_simple_flag_get_read_flag_set(fi));
+        uint32_t writes = fi == NULL ? 0 :
+            flag_set_to_mask(xed_simple_flag_get_written_flag_set(fi)) |
+            flag_set_to_mask(xed_simple_flag_get_undefined_flag_set(fi));
+        if (reads != 0) {
+            char kind;
+            int c = condition_reader(xed_decoded_inst_get_iclass(&xedd), &kind);
+            if (c < 0 || map[c] < 0) {
+                return false;
+            }
+            ++readers;
+            if (kind == 'j') {
+                if (xed_decoded_inst_get_branch_displacement_width(&xedd) ==
+                        0) {
+                    return false;
+                }
+                jcc_target = (int64_t) following +
+                    xed_decoded_inst_get_branch_displacement(&xedd);
+                if (jcc_target < 0 || (uint64_t) jcc_target >= len) {
+                    return false;
+                }
+                offset = following;
+                break;
+            }
+        }
+        if (category == XED_CATEGORY_CALL ||
+            category == XED_CATEGORY_RET ||
+            category == XED_CATEGORY_UNCOND_BR ||
+            category == XED_CATEGORY_COND_BR ||
+            category == XED_CATEGORY_SYSCALL ||
+            category == XED_CATEGORY_SYSRET ||
+            category == XED_CATEGORY_INTERRUPT) {
+            break;
+        }
+        if (writes != 0) {
+            if (xed_simple_flag_get_may_write(fi) ||
+                (writes & FLAG_ARITH) != FLAG_ARITH) {
+                return false;
+            }
+            killed = true;
+            break;
+        }
+        offset = following;
+    }
+    if (readers == 0 || branch_target_in(branch_targets, next, offset)) {
+        return false;
+    }
+    if (!killed &&
+        (flags_live_after(inst, len, offset, FLAG_ARITH) ||
+         (jcc_target >= 0 &&
+          flags_live_after(inst, len, (size_t) jcc_target, FLAG_ARITH)))) {
+        return false;
+    }
+    *cmp_out = cmp;
+    *cmp_offset = at;
+    return true;
+}
+
 // Multi-instruction peephole (three instructions). setcc X ; test X, X ; je/jne
 // materializes a condition into a byte register and then branches on that
 // register -- but SETcc writes no flags, so the flags the branch needs are the
@@ -16499,11 +16720,14 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
     size_t bzhi_not_offset = SIZE_MAX;
 
     // The offset of a CMP that an earlier window already reported deleting
-    // ("redundant CMP after SUB"), whose own rewrites -- a shorter
-    // encoding, swapped operands, a TEST -- are then moot. The window is
-    // dispatched at its first instruction, so it always runs before the
-    // loop reaches the CMP.
+    // ("redundant CMP after SUB" or "after ADD"), whose own rewrites -- a
+    // shorter encoding, swapped operands, a TEST -- are then moot. The
+    // window is dispatched at its first instruction, so it always runs
+    // before the loop reaches the CMP.
     size_t deleted_cmp = SIZE_MAX;
+    // The offset of the ADD that "MOV+ADD foldable to LEA" just folded,
+    // which then sets no flags for "redundant CMP after ADD" to read.
+    size_t lea_add_at = SIZE_MAX;
     for (size_t offset = 0; offset < len;) {
         xed_decoded_inst_t xedd;
         decode_init(&xedd);
@@ -16977,6 +17201,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             emit_finding(&sink, "MOV+ADD foldable to LEA", offset, &xedd,
                 inst + offset);
             ++errors;
+            lea_add_at = next;
         }
 
         // Multi-instruction peephole: mov B, A whose readers could all read
@@ -17046,6 +17271,22 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                 &sub_cmp, inst + sub_cmp_offset);
             ++errors;
             deleted_cmp = sub_cmp_offset;
+        }
+
+        // Multi-instruction peephole: add a, X ; ... ; cmp a, X ; jb (or
+        // cmp X, a ; ja) asks for the carry the ADD already set. Reported
+        // against the cmp, the instruction that goes. See add_cmp_redundant.
+        // Like the SUB window it yields to "MOV+ADD foldable to LEA", whose
+        // LEA would set no carry.
+        xed_decoded_inst_t add_cmp;
+        size_t add_cmp_offset;
+        if (offset != lea_add_at &&
+            add_cmp_redundant(inst, len, branch_targets, next, &xedd,
+                              &add_cmp, &add_cmp_offset)) {
+            emit_finding(&sink, "redundant CMP after ADD", add_cmp_offset,
+                &add_cmp, inst + add_cmp_offset);
+            ++errors;
+            deleted_cmp = add_cmp_offset;
         }
 
         // Multi-instruction peephole: mov a, b ; and a, X with a dead and

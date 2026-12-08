@@ -1316,6 +1316,29 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   register, and it loads unconditionally, so it is not a no-op at all.
 * 3 sites in libxul and none elsewhere in the corpus
 
+## redundant CMP after ADD
+
+* `4883C002 4883F802 73xx` (ADD RAX, 2; CMP RAX, 2; JAE) -- the sum is
+  below an addend exactly when the ADD carried, so the CMP is deleted and
+  the JAE reads the ADD's CF. Also `CMP X, a ; JA`, which becomes JB, and
+  the old value kept in a copy (`MOV RCX, RAX; ADD RAX, RDX; CMP RAX, RCX`).
+  GCC [PR30315](https://gcc.gnu.org/PR30315). Up to eight instructions may
+  sit between the ADD and the CMP
+* Only CF carries over; every other flag differs. So the readers, up to
+  the first full flag write or through the first Jcc, must all be CMOVcc,
+  SETcc or Jcc testing B or AE (A or BE for the reversed compare), the
+  flags dead past them on every successor, and an instruction that writes
+  only some flags refuses. The ADD and CMP name the same registers at one
+  width, X is the same register or an equal immediate, nothing between
+  writes a flag, the sum, X or the copy, and no edge enters after the ADD
+  through the readers. It yields to
+  [MOV+ADD foldable to LEA](#movadd-foldable-to-lea), whose LEA sets no
+  carry
+* Measured on 2026-12-08 over the 7,403-file Fedora 45 corpus: 6,436 in
+  104 files. Chromium has 5,532, its checked arithmetic (`add rax, 2 ; cmp
+  rax, 2 ; jae`); Rust's overflow checks give uv 110 and libchewing 78;
+  Mozilla's libxul has 68 and each WebKitGTK 64
+
 ## redundant CMP after SUB
 
 * `4889D0 4C29C0 4C39C2` (MOV RAX, RDX; SUB RAX, R8; CMP RDX, R8) -- the

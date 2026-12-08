@@ -2456,6 +2456,33 @@ static void check_oversized_vex_test(void)
     ASSERT_FINDINGS(vex_c4, "oversized VEX encoding", 1);
 }
 
+// VPERMILPS/PD x, y, imm with y 0-7 is VSHUFPS/PD x, y, y, imm in the
+// two-byte VEX prefix.
+static void check_vpermil_shufps_test(void)
+{
+    CHECK_BYTES_ASM(!check_vpermil_shufps, "vpermilps xmm0, xmm1, 0x1b",
+        0xc4, 0xe3, 0x79, 0x04, 0xc1, 0x1b);                            // -> c5 f0 c6 c1 1b
+    CHECK_BYTES_ASM(!check_vpermil_shufps, "vpermilpd ymm9, ymm2, 0x5",
+        0xc4, 0x63, 0x7d, 0x05, 0xca, 0x05);                            // -> c5 6d c6 ca 05
+    CHECK_BYTES_ASM(!check_vpermil_shufps, "vpermilpd xmm7, xmm7, 0x1",
+        0xc4, 0xe3, 0x79, 0x05, 0xff, 0x01);
+    // A source 8-15 sits in ModRM.rm, which needs VEX.B either way.
+    CHECK_BYTES_ASM( check_vpermil_shufps, "vpermilps xmm0, xmm9, 0x1b",
+        0xc4, 0xc3, 0x79, 0x04, 0xc1, 0x1b);
+    // VSHUFPS has no memory-source form of one operand.
+    CHECK_BYTES_ASM( check_vpermil_shufps, "vpermilps xmm0, xmmword ptr [rdi], 0x1b",
+        0xc4, 0xe3, 0x79, 0x04, 0x07, 0x1b);
+    // The variable form takes its control from a register.
+    CHECK_BYTES_ASM( check_vpermil_shufps, "vpermilps xmm0, xmm1, xmm2",
+        0xc4, 0xe2, 0x71, 0x0c, 0xc2);
+    // EVEX carries masks and zmm, which this does not look at.
+    CHECK_BYTES_ASM( check_vpermil_shufps, "vpermilps zmm0, zmm1, 0x1b",
+        0x62, 0xf3, 0x7d, 0x48, 0x04, 0xc1, 0x1b);
+    // Already VSHUFPS.
+    CHECK_BYTES_ASM( check_vpermil_shufps, "vshufps xmm0, xmm1, xmm1, 0x1b",
+        0xc5, 0xf0, 0xc6, 0xc1, 0x1b);
+}
+
 static void check_vex_operand_order_test(void)
 {
     // A commutative operation with its high source in rm: swap the sources.
@@ -12774,6 +12801,7 @@ int main(int argc, char *argv[])
     check_oversized_evex_test();
     check_oversized_vex_test();
     check_vex_operand_order_test();
+    check_vpermil_shufps_test();
     check_flag_liveness_test();
     check_flag_liveness_corners_test();
     check_reg_liveness_test();

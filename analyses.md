@@ -1778,6 +1778,43 @@ stays in the default scan.*
   and WasmIon they are `vmovd` to or from a GPR, which has no second
   spelling, or copies with both registers high.
 
+## suboptimal VPERMILPS
+
+* `C4E37D05C005` instead of `C5FDC6C005` (VPERMILPD YMM0, YMM0, 5 ->
+  VSHUFPD YMM0, YMM0, YMM0, 5). The immediate form of VPERMILPS/PD
+  shuffles one register within its 128-bit lanes. VSHUFPS/PD does the same
+  given that register as both sources, reading the same immediate fields.
+  VPERMILPS is in map 0F3A, which needs the three-byte VEX prefix. VSHUFPS
+  is in map 0F, so the two-byte prefix fits and saves a byte. GCC
+  [PR124769](https://gcc.gnu.org/PR124769); LLVM's X86FixupInstTuning
+  already makes this rewrite.
+* No slower anywhere. uops.info shows VSHUFPS/PD with the same uops as
+  VPERMILPS/PD on every core it measures, from Sandy Bridge to Arrow Lake
+  and Zen+ to Zen 5, E-cores included. On Ice Lake and later P-cores it
+  issues on two ports (p15) where VPERMILPS has one (p5).
+* Sound by construction. VPERMILPS fills element i of each lane from
+  element imm[2i+1:2i] of the source. VSHUFPS takes elements 0-1 from its
+  first source and 2-3 from its second by the same fields, so one register
+  as both sources gives the same result. The PD forms read one bit per
+  element in both, and the 128-bit forms ignore the same high bits.
+  Neither writes flags or raises an exception. The source must be 0-7,
+  because it sits in ModRM.rm and the two-byte prefix has no VEX.B. A
+  memory source has no one-operand VSHUFPS form, and EVEX forms are not
+  examined. The rewrite is assembled and decoded, and the finding stands
+  only if XED reads back VSHUFPS/PD with the destination, the source twice
+  and the immediate, in five bytes.
+* Measured on 2026-12-08 over the 7,403-file Fedora 45 corpus: 25,026
+  sites in 29 files, none clang-built.
+
+  | binary | sites | source |
+  | --- | --- | --- |
+  | libfftw3 | 9,071 | `_mm256_permute_pd` swapping real and imaginary halves |
+  | libfftw3f | 8,973 | the same, single precision |
+  | OpenBLAS | 4,672 | its per-core kernels, Sandy Bridge to Sapphire Rapids and Zen |
+  | zimg | 1,693 | |
+  | libgfortran | 187 | |
+  | OpenEXRCore | 181 | |
+
 ## suboptimal XOR immediate
 
 * `83F0 FF` instead of `F7D0` (XOR EAX, -1 -> NOT EAX, when flags are unused)

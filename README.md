@@ -116,6 +116,7 @@ with the corpus populations that argue for or against each, live in
 | [suboptimal SSE zero idiom](analyses.md#suboptimal-sse-zero-idiom) | `XORPS` |
 | [suboptimal SUB reg, reg](analyses.md#suboptimal-sub-reg-reg) | `XOR reg, reg`, which every core recognizes as independent |
 | [suboptimal VEX operand order](analyses.md#suboptimal-vex-operand-order) | swap the sources, or the other-direction move, for the two-byte VEX prefix |
+| [suboptimal VPERMILPS](analyses.md#suboptimal-vpermilps) | `VSHUFPS`/`VSHUFPD` with the source twice, for the two-byte VEX prefix |
 | [suboptimal XOR immediate](analyses.md#suboptimal-xor-immediate) | `NOT`, while the flags are dead |
 | [undefined flag read](analyses.md#undefined-flag-read) | review item: a branch, `SETcc`, `CMOVcc`, `ADC` or `SBB` reads a flag its last writer left undefined |
 | [unneeded explicit immediate](analyses.md#unneeded-explicit-immediate) | the implied-operand form |

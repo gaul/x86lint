@@ -2097,6 +2097,74 @@ bool check_vex_operand_order(const xed_decoded_inst_t *xedd)
     return false;
 }
 
+// VPERMILPS/VPERMILPD with an immediate and a register source shuffle one
+// register within its 128-bit lanes, and so does VSHUFPS/VSHUFPD given that
+// register as both sources:
+//   vpermilpd ymm0, ymm0, 5   c4 e3 7d 05 c0 05   ->   vshufpd ymm0, ymm0, ymm0, 5   c5 fd c6 c0 05
+// VPERMILPS lives in map 0F3A, which only the three-byte VEX prefix reaches;
+// VSHUFPS is in map 0F and takes the two-byte one, a byte shorter. GCC #124769
+// (LLVM's X86FixupInstTuning makes this rewrite). Per uops.info both are one
+// uop on every measured core, and VSHUFPS issues on two ports where
+// VPERMILPS has one on Ice Lake and later P-cores, so it is never slower.
+//
+// Soundness. The immediate means the same in both: VPERMILPS imm selects
+// element imm[2i+1:2i] of the source for element i of each lane, and VSHUFPS
+// takes elements 0-1 from its first source and 2-3 from its second by the same
+// fields, so with one register as both sources the results agree; VPERMILPD
+// and VSHUFPD likewise read one bit per element, and both ignore the bits a
+// 128-bit form does not use. Neither touches flags or memory, nor faults.
+// The source must be 0-7: the two-byte prefix has no VEX.B, and the source
+// sits in ModRM.rm (it also rides in vvvv, which numbers all sixteen). A
+// memory source has no VSHUFPS form at all. Rather than trust the arithmetic,
+// the rewrite is assembled and decoded, and stands only if XED reads back
+// VSHUFPS/PD with the destination, the source twice and the immediate.
+bool check_vpermil_shufps(const xed_decoded_inst_t *xedd)
+{
+    xed_iclass_enum_t iclass = xed_decoded_inst_get_iclass(xedd);
+    if ((iclass != XED_ICLASS_VPERMILPS && iclass != XED_ICLASS_VPERMILPD) ||
+        xed3_operand_get_vexvalid(xedd) != 1 ||
+        !xed_operand_values_has_immediate(xed_decoded_inst_operands_const(xedd)) ||
+        xed_decoded_inst_number_of_memory_operands(xedd) != 0 ||
+        xed3_operand_get_mod(xedd) != 3 ||
+        xed3_operand_get_rexb(xedd) != 0 ||
+        xed3_operand_get_vl(xedd) > 1) {
+        return true;
+    }
+    unsigned reg = (xed3_operand_get_rexr(xedd) << 3) | xed3_operand_get_reg(xedd);
+    unsigned src = xed3_operand_get_rm(xedd);
+    unsigned not_r = xed3_operand_get_rexr(xedd) ? 0 : 0x80;
+    unsigned l = xed3_operand_get_vl(xedd);
+    unsigned pp = iclass == XED_ICLASS_VPERMILPD ? 1 : 0;
+    uint8_t imm = (uint8_t) xed_decoded_inst_get_unsigned_immediate(xedd);
+    uint8_t out[5] = {
+        0xc5,
+        (uint8_t) (not_r | ((~src & 0xf) << 3) | (l << 2) | pp),
+        0xc6,
+        (uint8_t) (0xc0 | ((reg & 7) << 3) | src),
+        imm,
+    };
+    unsigned p = xed3_operand_get_nprefixes(xedd);
+    if (xed_decoded_inst_get_length(xedd) != p + 6) {
+        return true;
+    }
+
+    xed_decoded_inst_t reenc;
+    decode_init(&reenc);
+    if (xed_decode(&reenc, out, sizeof(out)) != XED_ERROR_NONE ||
+        xed_decoded_inst_get_length(&reenc) != sizeof(out) ||
+        xed_decoded_inst_get_iclass(&reenc) !=
+            (iclass == XED_ICLASS_VPERMILPD ? XED_ICLASS_VSHUFPD
+                                            : XED_ICLASS_VSHUFPS) ||
+        xed_decoded_inst_get_unsigned_immediate(&reenc) != imm) {
+        return true;
+    }
+    xed_reg_enum_t dst = xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0);
+    xed_reg_enum_t from = xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG1);
+    return !(xed_decoded_inst_get_reg(&reenc, XED_OPERAND_REG0) == dst &&
+             xed_decoded_inst_get_reg(&reenc, XED_OPERAND_REG1) == from &&
+             xed_decoded_inst_get_reg(&reenc, XED_OPERAND_REG2) == from);
+}
+
 // sub reg, reg zeros the register at the same size as xor reg, reg, but
 // xor is the portable dependency-breaking idiom. Mainstream cores (Intel
 // Sandy Bridge onward, AMD) recognize both xor reg, reg and sub reg, reg
@@ -8060,6 +8128,7 @@ static const struct check_entry checks[] = {
     {check_oversized_evex,             "oversized EVEX encoding",         0},
     {check_oversized_vex,              "oversized VEX encoding",          0},
     {check_vex_operand_order,          "suboptimal VEX operand order",    0},
+    {check_vpermil_shufps,             "suboptimal VPERMILPS",            0},
 };
 
 // Multi-instruction peephole (the first analysis to span two instructions,

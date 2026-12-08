@@ -1891,7 +1891,21 @@ static void plant_encode(struct gen *g)
     int r = low_reg(g), s = low_reg(g);
     int x = (int) rnd(&g->rng, 8), y = (int) rnd(&g->rng, 8),
         z = (int) rnd(&g->rng, 8);
-    switch (rnd(&g->rng, 16)) {
+    switch (rnd(&g->rng, 17)) {
+    case 16: { // VPERMILPS/PD imm: VSHUFPS with a low register source
+        const char *op = chance(&g->rng, 50) ? "vpermilps" : "vpermilpd";
+        const char *v = chance(&g->rng, 50) ? "xmm" : "ymm";
+        int dst = (int) rnd(&g->rng, 16);
+        int src = chance(&g->rng, 70) ? x : x + 8;
+        int imm = (int) rnd(&g->rng, 256);
+        if (chance(&g->rng, 10)) {   // a memory source: no VSHUFPS form
+            ADD("%s %s%d, %sword ptr [r14+%d], %d", op, v, dst,
+                v[0] == 'x' ? "xmm" : "ymm", (int) rnd(&g->rng, 8) * 32, imm);
+        } else {
+            ADD("%s %s%d, %s%d, %d", op, v, dst, v, src, imm);
+        }
+        break;
+    }
     case 15: { // VEX with a disp32 that EVEX's disp8*N would carry
         if (!host_avx512) {
             break;
@@ -3935,6 +3949,27 @@ static bool rw_vex_to_evex(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// VPERMILPS/PD x, y, imm -> VSHUFPS/PD x, y, y, imm: the claim -- the same
+// shuffle, a byte shorter in the two-byte VEX -- is checked on the result
+// (expect_len).
+static bool rw_vpermil_shufps(const struct view *v, int i, struct prog *out,
+                              char *why, size_t whylen)
+{
+    struct ins a;
+    struct enc e;
+    ins_parse(itext(v, i), &a);
+    bool ps = strcmp(a.mn, "vpermilps") == 0;
+    if ((!ps && strcmp(a.mn, "vpermilpd") != 0) || a.nop != 3 ||
+        !enc_of(v, i, &e)) {
+        FAIL("not VPERMILPS/PD x, y, imm");
+    }
+    item_set(&out->it[i], "%s %s, %s, %s, %s", ps ? "vshufps" : "vshufpd",
+             a.op[0], a.op[1], a.op[1], a.op[2]);
+    out->expect_item = i;
+    out->expect_len = e.len - 1;
+    return true;
+}
+
 // The rel8 form: the assembler picks it when it reaches, so the claim is
 // checked on the result (expect_len).
 static bool rw_branch_rel8(const struct view *v, int i, struct prog *out,
@@ -5390,6 +5425,7 @@ static const struct kind KINDS[] = {
     {"oversized EVEX encoding", rw_evex_to_vex, MODE_ENCODE},
     {"oversized VEX displacement", rw_vex_to_evex, MODE_ENCODE},
     {"suboptimal VEX operand order", rw_vex_order, MODE_ENCODE},
+    {"suboptimal VPERMILPS", rw_vpermil_shufps, MODE_ENCODE},
     {"CAS loop foldable into LOCK op", rw_cas_loop, MODE_FOLD},
     {"shift pair foldable into extend", rw_shift_pair, MODE_FLAGS},
     {"NEG foldable into ADD/SUB", rw_neg_fold, MODE_FLAGS},

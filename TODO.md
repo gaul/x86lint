@@ -2888,7 +2888,10 @@ in the remainder.
   - *Gates:* the rewrite needs no liveness and no target gate. The only
     condition is the register index, which decides whether the two-byte
     VEX applies.
-  - **Worth a check**, and rwfuzz can run it.
+  - **Shipped** as "suboptimal VPERMILPS" (2026-12-08): 25,026 sites in
+    29 files. That is more than the 21,780 above, because shapescan's
+    walk reached only 1,428 of OpenBLAS's 4,672 sites; an objdump count of
+    the C4 E3 encodings confirms the 4,672.
 * **SUB then CMP of the same operands is PR92592 exactly, and mostly
   GCC's.** For example libgmp's `mov rax, rdx ; sub rax, r8 ; cmp rdx, r8
   ; cmovg`. The SUB sets exactly the CMP's flags, so there is no flag gate;

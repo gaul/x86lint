@@ -283,6 +283,12 @@ bool check_oversized_vex_displacement(const xed_decoded_inst_t *xedd,
 // byte; the rewrite is re-decoded to confirm it
 bool check_vex_operand_order(const xed_decoded_inst_t *xedd);
 
+// return false if `xedd` is a VEX VPERMILPS/VPERMILPD with an immediate and a
+// register source 0-7: VSHUFPS/VSHUFPD with that register as both sources
+// shuffles the same way, in map 0F, which takes the two-byte VEX prefix a
+// byte shorter; the rewrite is re-decoded to confirm it
+bool check_vpermil_shufps(const xed_decoded_inst_t *xedd);
+
 // return false if the bytes at `offset` do not begin with an ENDBR64
 // instruction. For a caller with outside evidence that an indirect branch can
 // land at `offset` -- an ELF relocation, an init_array slot, an exported

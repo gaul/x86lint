@@ -8311,6 +8311,38 @@ static void check_sub_cmp_test(void)
     };
     ASSERT_FINDINGS_AMONG(dead, "redundant CMP after SUB", 0, 1);
     ASSERT_FINDINGS(dead, "dead compare", 1);
+
+    // A CMP the SUB answers takes no other rewrite: not the BE/A swap,
+    static const uint8_t be_a[] = {
+        0x48, 0x89, 0xD0,                    // 0: mov rax, rdx
+        0x4C, 0x29, 0xC0,                    // 3: sub rax, r8
+        0x4C, 0x39, 0xC2,                    // 6: cmp rdx, r8
+        0x48, 0x0F, 0x47, 0xC1,              // 9: cmova rax, rcx
+        0xC3,
+    };
+    ASSERT_FINDINGS(be_a, "redundant CMP after SUB", 1);
+    // nor TEST for CMP 1,
+    static const uint8_t one[] = {
+        0x89, 0xC1,                          // 0: mov ecx, eax
+        0x83, 0xE9, 0x01,                    // 2: sub ecx, 1
+        0x0F, 0x92, 0xC2,                    // 5: setb dl
+        0x83, 0xF8, 0x01,                    // 8: cmp eax, 1
+        0x72, 0x01,                          // 11: jb 14
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(one, "redundant CMP after SUB", 1);
+    // nor CMP 127 for CMP 128.
+    static const uint8_t c128[] = {
+        0x89, 0xC1,                          // 0: mov ecx, eax
+        0x81, 0xE9, 0x80, 0x00, 0x00, 0x00,  // 2: sub ecx, 128
+        0x0F, 0x92, 0xC2,                    // 8: setb dl
+        0x3D, 0x80, 0x00, 0x00, 0x00,        // 11: cmp eax, 128
+        0x72, 0x01,                          // 16: jb 19
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(c128, "redundant CMP after SUB", 1);
 }
 
 // Multi-instruction peephole: cmp r, X ; jcc ; ... ; sub r, X subtracts twice,

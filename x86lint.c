@@ -16411,6 +16411,12 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
     // advice already accounts for.
     size_t bzhi_not_offset = SIZE_MAX;
 
+    // The offset of a CMP that an earlier window already reported deleting
+    // ("redundant CMP after SUB"), whose own rewrites -- a shorter
+    // encoding, swapped operands, a TEST -- are then moot. The window is
+    // dispatched at its first instruction, so it always runs before the
+    // loop reaches the CMP.
+    size_t deleted_cmp = SIZE_MAX;
     for (size_t offset = 0; offset < len;) {
         xed_decoded_inst_t xedd;
         decode_init(&xedd);
@@ -16468,7 +16474,9 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         */
 
         size_t next = offset + xed_decoded_inst_get_length(&xedd);
-        for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i) {
+        for (size_t i = 0;
+             offset != deleted_cmp && i < sizeof(checks) / sizeof(checks[0]);
+             ++i) {
             uint32_t klass = checks[i].klass != 0 ? checks[i].klass
                                                   : X86LINT_CLASS_REWRITE;
             if ((klass & classes) == 0) {
@@ -16626,7 +16634,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // Multi-instruction peephole: a CMP or TEST kept from fusing with its
         // Jcc by one instruction that could as well run first. Reported at
         // the compare, the instruction that moves. See compare_branch_split.
-        if (compare_branch_split(inst, len, branch_targets, next, &xedd)) {
+        if (offset != deleted_cmp &&
+            compare_branch_split(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "split compare/branch pair", offset, &xedd,
                 inst + offset);
             ++errors;
@@ -16908,7 +16917,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // "unsigned < 1", which is "== 0" -- test reg, reg ; jz/jnz answers it
         // a byte shorter. Reported against the cmp (at `offset`). See
         // cmp_one_branch_foldable.
-        if (cmp_one_branch_foldable(inst, len, branch_targets, next, &xedd)) {
+        if (offset != deleted_cmp &&
+            cmp_one_branch_foldable(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "suboptimal CMP one", offset, &xedd,
                 inst + offset);
             ++errors;
@@ -16917,7 +16927,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // Multi-instruction peephole: cmp x, 128 ; jb needs an imm32 where
         // cmp x, 127 ; jbe fits an imm8 (and -129 ; jbe -> -128 ; jb).
         // Reported against the cmp (at `offset`). See cmp_128_branch_foldable.
-        if (cmp_128_branch_foldable(inst, len, branch_targets, next, &xedd)) {
+        if (offset != deleted_cmp &&
+            cmp_128_branch_foldable(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "oversized CMP 128", offset, &xedd,
                 inst + offset);
             ++errors;
@@ -16926,7 +16937,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // Multi-instruction peephole: cmp r, X ; jcc ; ... ; sub r, X
         // subtracts twice; the SUB can take the CMP's place. Reported against
         // the cmp (at `offset`). See cmp_sub_foldable.
-        if (cmp_sub_foldable(inst, len, branch_targets, next, &xedd)) {
+        if (offset != deleted_cmp &&
+            cmp_sub_foldable(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "CMP foldable into SUB", offset, &xedd,
                 inst + offset);
             ++errors;
@@ -16946,13 +16958,15 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             emit_finding(&sink, "redundant CMP after SUB", sub_cmp_offset,
                 &sub_cmp, inst + sub_cmp_offset);
             ++errors;
+            deleted_cmp = sub_cmp_offset;
         }
 
         // Multi-instruction peephole: a compare read by CMOVBE/CMOVA or
         // SETBE/SETA, two uops on many cores, can be swapped (or take C+1)
         // so its readers ask B/AE instead. Reported against the cmp (at `offset`). See
         // cmov_be_compare_rewritable.
-        if (cmov_be_compare_rewritable(inst, len, branch_targets, next,
+        if (offset != deleted_cmp &&
+            cmov_be_compare_rewritable(inst, len, branch_targets, next,
                                        &xedd)) {
             emit_finding(&sink, "suboptimal BE/A compare", offset,
                 &xedd, inst + offset);

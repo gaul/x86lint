@@ -1523,6 +1523,38 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
 
 * `83E0 00` (AND EAX, 0) -- use XOR EAX, EAX (same flags, fewer bytes)
 
+## suboptimal BE/A compare
+
+* `4C39EB 490F47DD` (CMP RBX, R13; CMOVA RBX, R13) instead of `4939DD
+  490F42DD` (CMP R13, RBX; CMOVB RBX, R13) -- the BE and A conditions read
+  CF and ZF together and cost an extra uop. CMOVBE/CMOVA are two uops (three
+  before Broadwell) on Intel's P-cores and on Zen+, Zen 2 and Zen 5, where
+  CMOVB/CMOVAE are one; SETBE/SETA are two on Sandy Bridge through Skylake
+  and on Alder Lake-P (uops.info). On this Zen 5, a run of independent CMOVBEs
+  measures 0.43 cycles each against CMOVB's 0.19. No core runs the B/AE forms
+  slower, so the check needs no `-t` target. Swapping a register or memory
+  compare turns B, AE, BE, A, L, GE, LE, G into A, BE, AE, B, G, LE, GE, L;
+  an immediate compare against C+1 turns BE, A, LE, G into B, AE, L, GE. The
+  compare keeps its length
+* Every reader up to the next full flag write, or up to and including the
+  first `Jcc`, must be a `CMOVcc`, `SETcc` or `Jcc` whose condition
+  translates (`E`/`NE` survive the swap but not C+1); any other reader, or an
+  instruction that writes only some flags (`INC`), refuses, since a later
+  reader would mix the two compares. No edge may enter among the readers,
+  the flags must be dead wherever the walk ends without a full write (on
+  both sides of a `Jcc`), and C+1 is refused where it wraps (the signed or
+  unsigned maximum) or needs a wider immediate (127 in an imm8, 0x7FFFFFFF
+  sign-extended to 64 bits). It fires only when the readers end up with fewer
+  BE/A forms
+* LLVM #113965. Across the 7,403-file Fedora corpus, 382,003 in 3,343 files:
+  Chromium 89,292, Intel's libmfx-gen enctools 16,498, Fedora's libxul
+  14,324, Mozilla's libxul 10,928, libgallium 7,139, uv 4,406. The CMOV
+  sites are mostly `min`/`max` (`cmp r14, rbx ; cmova rcx, r15`); the
+  others are `SETBE`/`SETA` feeding a boolean, about a third of the sites
+  sampled in libc and libxul and three quarters of Chromium's (`cmp rax,
+  rcx ; setbe al ; or al, dl`). Every compiler leaves it: libc 106, libstdc++ 315,
+  libLLVM 3,131, rg 588, Go's compiler 300
+
 ## suboptimal CMP zero
 
 * `83F8 00` instead of `85C0` (CMP EAX, 0 -> TEST EAX, EAX)

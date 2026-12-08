@@ -1757,6 +1757,7 @@ bool check_oversized_vex(const xed_decoded_inst_t *xedd)
             xed3_operand_get_nprefixes(xedd)) != 3;
 }
 
+
 // The register-to-register VEX operations of map 0F whose two sources commute
 // exactly: integer arithmetic, compares for equality, min/max, averages and
 // the bitwise logic of both domains. FP addition and multiplication are left
@@ -11729,6 +11730,194 @@ static bool cmp_sub_foldable(const uint8_t *inst, size_t len,
     return false;
 }
 
+// The condition (the low nibble of the Jcc opcode) a CMOVcc, SETcc or Jcc
+// tests, or -1 for anything else. *kind is 'c', 's' or 'j'.
+static int condition_reader(xed_iclass_enum_t ic, char *kind)
+{
+    static const xed_iclass_enum_t CMOV[16] = {
+        XED_ICLASS_CMOVO, XED_ICLASS_CMOVNO, XED_ICLASS_CMOVB,
+        XED_ICLASS_CMOVNB, XED_ICLASS_CMOVZ, XED_ICLASS_CMOVNZ,
+        XED_ICLASS_CMOVBE, XED_ICLASS_CMOVNBE, XED_ICLASS_CMOVS,
+        XED_ICLASS_CMOVNS, XED_ICLASS_CMOVP, XED_ICLASS_CMOVNP,
+        XED_ICLASS_CMOVL, XED_ICLASS_CMOVNL, XED_ICLASS_CMOVLE,
+        XED_ICLASS_CMOVNLE,
+    };
+    static const xed_iclass_enum_t SET[16] = {
+        XED_ICLASS_SETO, XED_ICLASS_SETNO, XED_ICLASS_SETB, XED_ICLASS_SETNB,
+        XED_ICLASS_SETZ, XED_ICLASS_SETNZ, XED_ICLASS_SETBE,
+        XED_ICLASS_SETNBE, XED_ICLASS_SETS, XED_ICLASS_SETNS, XED_ICLASS_SETP,
+        XED_ICLASS_SETNP, XED_ICLASS_SETL, XED_ICLASS_SETNL, XED_ICLASS_SETLE,
+        XED_ICLASS_SETNLE,
+    };
+    static const xed_iclass_enum_t JCC[16] = {
+        XED_ICLASS_JO, XED_ICLASS_JNO, XED_ICLASS_JB, XED_ICLASS_JNB,
+        XED_ICLASS_JZ, XED_ICLASS_JNZ, XED_ICLASS_JBE, XED_ICLASS_JNBE,
+        XED_ICLASS_JS, XED_ICLASS_JNS, XED_ICLASS_JP, XED_ICLASS_JNP,
+        XED_ICLASS_JL, XED_ICLASS_JNL, XED_ICLASS_JLE, XED_ICLASS_JNLE,
+    };
+    for (int c = 0; c < 16; ++c) {
+        if (ic == CMOV[c] || ic == SET[c] || ic == JCC[c]) {
+            *kind = ic == CMOV[c] ? 'c' : ic == SET[c] ? 's' : 'j';
+            return c;
+        }
+    }
+    return -1;
+}
+
+// Multi-instruction peephole. The BE and A conditions read CF and ZF
+// together, and cost an extra uop where the other conditions do not
+// (uops.info, register forms):
+//
+//                     SNB-HSW  BDW-SKL  ICL-TGL  ADL-P  Zen+/2  Zen3/4  Zen5
+//   CMOVBE/CMOVA         3        2        2       2      2       1      2
+//   CMOVB/CMOVAE         2        1        1       1      1       1      1
+//   SETBE/SETA           2        2        1       2      1       1      1
+//   SETB/SETAE           1        1        1       1      1       1      1
+//
+// Measured here on Zen 5: CMOVBE retires 2 ops and runs at 0.43 cycles a
+// copy across independent chains, CMOVB 1 and 0.19. No core runs B/AE slower
+// than BE/A, so the rewrite needs no target. A compare can be rearranged so
+// its readers ask the other question:
+//
+//   cmp rbx, r13 ; cmova rbx, r13   ->   cmp r13, rbx ; cmovb rbx, r13
+//   cmp eax, 9 ; cmovbe eax, ecx    ->   cmp eax, 10 ; cmovb eax, ecx
+//
+// Swapping the operands of a register or memory compare turns B, AE, BE, A,
+// L, GE, LE, G into A, BE, AE, B, G, LE, GE, L (E and NE stay); comparing an
+// immediate against C + 1 turns BE, A, LE, G into B, AE, L, GE. LLVM #113965.
+// `cmp` is the decoded instruction ending at `next`; the caller reports
+// against it.
+//
+// Soundness. Each translated condition is true for exactly the operand
+// values the original was: a < b iff b > a, signed or not, and x <= C iff
+// x < C + 1 when C + 1 does not wrap at the operand width (C is neither the
+// unsigned nor the signed maximum; both are refused, whichever the readers
+// are). Every other flag the new compare sets differs, so:
+//
+// * the readers are the instructions after the compare up to the first
+//   that writes every arithmetic flag unconditionally, or up to and
+//   including the first Jcc. Every reader must be a CMOVcc, SETcc or Jcc
+//   whose condition translates; any other reader (ADC, PUSHF, LAHF), and
+//   any instruction that writes some flags but not all or only
+//   conditionally (INC, a shift by CL), refuses the rewrite, since a later
+//   reader would then mix the two;
+// * no direct edge enters among the readers, which would bring flags
+//   that the translated conditions misread;
+// * where the walk ends without that full write -- at the Jcc, a call, a
+//   return or the lookahead bound -- the flags are dead on every
+//   successor (flags_live_after, conservative at a call).
+//
+// Desirability: the rewrite must leave fewer CMOVBE/CMOVA/SETBE/SETA among
+// the readers, so it never trades one for another (a Jcc costs the same
+// either way and is not counted). The swap keeps every compare form's length
+// (38-3B swap direction, CMP r, [m] for CMP [m], r). C + 1 is refused where
+// it needs a wider immediate: an imm8 of 127, or an imm32 of 0x7fffffff
+// sign-extended to 64 bits.
+static bool cmov_be_compare_rewritable(const uint8_t *inst, size_t len,
+                                       const uint8_t *branch_targets,
+                                       size_t next,
+                                       const xed_decoded_inst_t *cmp)
+{
+    if (xed_decoded_inst_get_iclass(cmp) != XED_ICLASS_CMP) {
+        return false;
+    }
+    bool imm = xed_operand_values_has_immediate(
+        xed_decoded_inst_operands_const(cmp));
+    unsigned width = xed_decoded_inst_get_operand_width(cmp);
+    if (imm) {
+        uint64_t opmask = width >= 64 ? UINT64_MAX
+                                      : (((uint64_t) 1 << width) - 1);
+        int64_t s = xed_decoded_inst_get_signed_immediate(cmp);
+        uint64_t c = (uint64_t) s & opmask;
+        unsigned iw = xed_decoded_inst_get_immediate_width_bits(cmp);
+        if (c == opmask || c == (opmask >> 1) ||
+            (iw == 8 && s == INT8_MAX) || (iw == 32 && s == INT32_MAX)) {
+            return false;
+        }
+    } else if (xed_decoded_inst_get_reg(cmp, XED_OPERAND_REG1) ==
+                   XED_REG_INVALID &&
+               xed_decoded_inst_number_of_memory_operands(cmp) == 0) {
+        return false;
+    }
+    static const int SWAP[16] = {-1, -1, 7, 6, 4, 5, 3, 2,
+                                 -1, -1, -1, -1, 15, 14, 13, 12};
+    static const int PLUS1[16] = {-1, -1, -1, -1, -1, -1, 2, 3,
+                                  -1, -1, -1, -1, -1, -1, 12, 13};
+    const int *map = imm ? PLUS1 : SWAP;
+
+    const int MAX_LOOKAHEAD = 16;
+    int before = 0, after = 0;
+    bool killed = false;
+    int64_t jcc_target = -1;
+    size_t offset = next;
+    for (int step = 0; step < MAX_LOOKAHEAD && offset < len; ++step) {
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, inst + offset, len - offset) != XED_ERROR_NONE) {
+            return false;
+        }
+        size_t following = offset + xed_decoded_inst_get_length(&xedd);
+        xed_category_enum_t category = xed_decoded_inst_get_category(&xedd);
+        const xed_simple_flag_t *fi = xed_decoded_inst_get_rflags_info(&xedd);
+        uint32_t reads = fi == NULL ? 0 :
+            flag_set_to_mask(xed_simple_flag_get_read_flag_set(fi));
+        uint32_t writes = fi == NULL ? 0 :
+            flag_set_to_mask(xed_simple_flag_get_written_flag_set(fi)) |
+            flag_set_to_mask(xed_simple_flag_get_undefined_flag_set(fi));
+        if (reads != 0) {
+            char kind;
+            int c = condition_reader(xed_decoded_inst_get_iclass(&xedd), &kind);
+            if (c < 0 || map[c] < 0) {
+                return false;
+            }
+            before += kind != 'j' && (c == 6 || c == 7);
+            after += kind != 'j' && (map[c] == 6 || map[c] == 7);
+            if (kind == 'j') {
+                if (xed_decoded_inst_get_branch_displacement_width(&xedd) ==
+                        0) {
+                    return false;
+                }
+                jcc_target = (int64_t) following +
+                    xed_decoded_inst_get_branch_displacement(&xedd);
+                if (jcc_target < 0 || (uint64_t) jcc_target >= len) {
+                    return false;
+                }
+                offset = following;
+                break;
+            }
+        }
+        if (category == XED_CATEGORY_CALL ||
+            category == XED_CATEGORY_RET ||
+            category == XED_CATEGORY_UNCOND_BR ||
+            category == XED_CATEGORY_COND_BR ||
+            category == XED_CATEGORY_SYSCALL ||
+            category == XED_CATEGORY_SYSRET ||
+            category == XED_CATEGORY_INTERRUPT) {
+            break;
+        }
+        if (writes != 0) {
+            if (xed_simple_flag_get_may_write(fi) ||
+                (writes & FLAG_ARITH) != FLAG_ARITH) {
+                return false;
+            }
+            killed = true;
+            break;
+        }
+        offset = following;
+    }
+    if (after >= before || branch_target_in(branch_targets, next, offset)) {
+        return false;
+    }
+    if (killed) {
+        return true;
+    }
+    if (flags_live_after(inst, len, offset, FLAG_ARITH)) {
+        return false;
+    }
+    return jcc_target < 0 ||
+           !flags_live_after(inst, len, (size_t) jcc_target, FLAG_ARITH);
+}
+
 // Multi-instruction peephole (three instructions). setcc X ; test X, X ; je/jne
 // materializes a condition into a byte register and then branches on that
 // register -- but SETcc writes no flags, so the flags the branch needs are the
@@ -16350,6 +16539,17 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         if (cmp_sub_foldable(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "CMP foldable into SUB", offset, &xedd,
                 inst + offset);
+            ++errors;
+        }
+
+        // Multi-instruction peephole: a compare read by CMOVBE/CMOVA or
+        // SETBE/SETA, two uops on many cores, can be swapped (or take C+1)
+        // so its readers ask B/AE instead. Reported against the cmp (at `offset`). See
+        // cmov_be_compare_rewritable.
+        if (cmov_be_compare_rewritable(inst, len, branch_targets, next,
+                                       &xedd)) {
+            emit_finding(&sink, "suboptimal BE/A compare", offset,
+                &xedd, inst + offset);
             ++errors;
         }
 

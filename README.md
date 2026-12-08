@@ -100,6 +100,7 @@ with the corpus populations that argue for or against each, live in
 | [rematerialized constant](analyses.md#rematerialized-constant) | `MOV rD, rS`; needs `-t skylake` or `-t zen` |
 | [suboptimal AND immediate](analyses.md#suboptimal-and-immediate) | `MOVZX` |
 | [suboptimal AND zero](analyses.md#suboptimal-and-zero) | `XOR reg, reg` |
+| [suboptimal BE/A compare](analyses.md#suboptimal-bea-compare) | swap the `CMP`'s operands, or compare against C+1, so `CMOVBE`/`CMOVA` and `SETBE`/`SETA` become their one-uop B/AE forms |
 | [suboptimal CMP zero](analyses.md#suboptimal-cmp-zero) | `TEST reg, reg` |
 | [suboptimal CMP one](analyses.md#suboptimal-cmp-one) | `TEST reg, reg` with the equality branch |
 | [suboptimal IMUL constant](analyses.md#suboptimal-imul-constant) | `LEA`, `SHL`, `MOV`, `NEG` or `XOR`, by the multiplier |

@@ -1166,7 +1166,63 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 21)) {
+    switch (rnd(&g->rng, 22)) {
+    case 21: { // a compare read by CMOVBE/CMOVA and other condition readers
+        static const char *const CCS[] = {"be", "a", "be", "a", "b", "ae",
+                                          "e", "ne", "le", "g", "l", "ge",
+                                          "s"};
+        static const int64_t IMMS[] = {9, 127, -1, -2, 100, 0, 0x7fffffff,
+                                       0x7ffffffe, -129, 4096};
+        int cw = rand_width(g);
+        unsigned form = rnd(&g->rng, 10);
+        if (form < 4) {
+            ADD("cmp %s, %s", gpr(r, cw), gpr(s, cw));
+        } else if (form < 6) {
+            any_mem(g, cw, a, sizeof(a));
+            if (chance(&g->rng, 50)) {
+                ADD("cmp %s, %s", gpr(r, cw), a);
+            } else {
+                ADD("cmp %s, %s", a, gpr(r, cw));
+            }
+        } else {
+            int64_t x = IMMS[rnd(&g->rng, cw == 8 ? 6 : cw == 16 ? 6 : 10)];
+            ADD("cmp %s, %" PRId64, gpr(r, cw), x);
+        }
+        int mw = chance(&g->rng, 50) ? 64 : 32;
+        for (int k = 1 + (int) rnd(&g->rng, 3); k > 0; --k) {
+            const char *cc = CCS[rnd(&g->rng, 13)];
+            switch (rnd(&g->rng, 10)) {
+            case 0: case 1:
+                ADD("set%s %s", cc, gpr(body_reg(g), 8));
+                break;
+            case 2:
+                ADD("mov %s, %d", gpr(body_reg(g), 32),
+                    (int) rnd(&g->rng, 300));
+                break;
+            case 3:
+                if (chance(&g->rng, 30)) { // a partial flag write
+                    ADD("inc %s", gpr(body_reg(g), 32));
+                    break;
+                }
+                /* fall through */
+            default:
+                ADD("cmov%s %s, %s", cc, gpr(body_reg(g), mw),
+                    gpr(body_reg(g), mw));
+                break;
+            }
+        }
+        switch (rnd(&g->rng, 4)) {
+        case 0: case 1:
+            gen_flag_definer(g);
+            break;
+        case 2:
+            gen_branch_cc(g, CCS[rnd(&g->rng, 13)]);
+            break;
+        default:
+            break;
+        }
+        return;
+    }
     case 20: { // CMP r, X ; Jcc ; ... ; SUB r, X (or ADD r, -X)
         static const int64_t XS[] = {1, 8, 16, 100, 127, -128, -1, 128,
                                      4096};
@@ -5057,6 +5113,66 @@ static bool rw_cmp_128(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// A compare read by CMOVBE/CMOVA: swap its operands, or compare an immediate
+// against C+1, and re-spell the condition readers that follow, up to the
+// first flag write or Jcc.
+static bool rw_cmov_be(const struct view *v, int i, struct prog *out,
+                       char *why, size_t whylen)
+{
+    static const int SWAP[16] = {-1, -1, 7, 6, 4, 5, 3, 2,
+                                 -1, -1, -1, -1, 15, 14, 13, 12};
+    static const int PLUS1[16] = {-1, -1, -1, -1, -1, -1, 2, 3,
+                                  -1, -1, -1, -1, -1, -1, 12, 13};
+    struct ins a;
+    ins_parse(itext(v, i), &a);
+    if (strcmp(a.mn, "cmp") != 0 || a.nop != 2) {
+        FAIL("not CMP x, y");
+    }
+    int64_t x;
+    bool imm = imm_parse(a.op[1], &x);
+    const int *map = imm ? PLUS1 : SWAP;
+    for (int j = next_insn(v, i); j >= 0; j = next_insn(v, j)) {
+        const xed_decoded_inst_t *d = &v->dec[j];
+        const xed_simple_flag_t *fi = xed_decoded_inst_get_rflags_info(d);
+        xed_category_enum_t cat = xed_decoded_inst_get_category(d);
+        if (fi != NULL && xed_simple_flag_get_read_flag_set(fi)->flat != 0) {
+            struct ins c;
+            ins_parse(itext(v, j), &c);
+            const char *pre = strncmp(c.mn, "cmov", 4) == 0 ? "cmov"
+                            : strncmp(c.mn, "set", 3) == 0  ? "set"
+                            : c.mn[0] == 'j'                ? "j"
+                                                            : NULL;
+            int code = pre != NULL ? cc_code(c.mn + strlen(pre)) : -1;
+            if (code < 0 || map[code] < 0) {
+                FAIL("`%s` reads flags the new compare cannot answer", c.mn);
+            }
+            // In place, keeping any pseudo-prefix ({disp32}) before it.
+            const char *t = itext(v, j), *at = strstr(t, c.mn);
+            if (at == NULL) {
+                FAIL("`%s` not found in its own text", c.mn);
+            }
+            item_set(&out->it[j], "%.*s%s%s%s", (int) (at - t), t, pre,
+                     CC[map[code]], at + strlen(c.mn));
+            if (cat == XED_CATEGORY_COND_BR) {
+                break;
+            }
+            continue;
+        }
+        if (cat == XED_CATEGORY_CALL || cat == XED_CATEGORY_RET ||
+            cat == XED_CATEGORY_UNCOND_BR || cat == XED_CATEGORY_COND_BR ||
+            (fi != NULL &&
+             xed_simple_flag_get_written_flag_set(fi)->flat != 0)) {
+            break;
+        }
+    }
+    if (imm) {
+        item_set(&out->it[i], "cmp %s, %" PRId64, a.op[0], x + 1);
+    } else {
+        item_set(&out->it[i], "cmp %s, %s", a.op[1], a.op[0]);
+    }
+    return true;
+}
+
 // cmp r, X ; jcc ; ... ; sub r, X (or add r, -X): the CMP becomes the SUB
 // and the later SUB/ADD goes.
 static bool rw_cmp_sub(const struct view *v, int i, struct prog *out,
@@ -5182,6 +5298,7 @@ static const struct kind KINDS[] = {
     {"suboptimal CMP one", rw_cmp_one, MODE_FLAGS},
     {"oversized CMP 128", rw_cmp_128, MODE_FLAGS},
     {"CMP foldable into SUB", rw_cmp_sub, MODE_FLAGS},
+    {"suboptimal BE/A compare", rw_cmov_be, MODE_FLAGS},
     {"redundant TEST after SETcc", rw_setcc_test, MODE_FLAGS},
     {"suboptimal SETcc inversion", rw_setcc_xor, MODE_FLAGS},
     {"missing ANDN", rw_andn, MODE_FOLD},

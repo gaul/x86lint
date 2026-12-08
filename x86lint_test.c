@@ -7814,6 +7814,167 @@ static void check_cmp_128_branch_test(void)
     ASSERT_FINDINGS_AMONG(edge_on_branch, "oversized CMP 128", 0, 1);
 }
 
+// Multi-instruction peephole: a compare read by CMOVBE/CMOVA or SETBE/SETA
+// can swap its operands (or take C+1) so its readers ask B/AE. Every reader
+// must translate, nothing may mix the flags, and they must be dead afterward.
+static void check_cmov_be_compare_test(void)
+{
+    const char *name = "suboptimal BE/A compare";
+
+    // cmp rbx, r13 ; cmova rbx, r13 (min): swap. Fires.
+    static const uint8_t min[] = {
+        0x4C, 0x39, 0xEB,                    // cmp rbx, r13
+        0x49, 0x0F, 0x47, 0xDD,              // cmova rbx, r13
+        0xC3,
+    };
+    ASSERT_FINDINGS(min, name, 1);
+    // A memory operand swaps too.
+    static const uint8_t mem[] = {
+        0x3B, 0x07,                          // cmp eax, [rdi]
+        0x0F, 0x47, 0xC1,                    // cmova eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(mem, name, 1);
+    // SETA alone, two uops on Skylake and Alder Lake-P: swap. Fires.
+    static const uint8_t seta[] = {
+        0x39, 0xC8,                          // cmp eax, ecx
+        0x0F, 0x97, 0xC0,                    // seta al
+        0xC3,
+    };
+    ASSERT_FINDINGS(seta, name, 1);
+
+    // cmp eax, 9 ; cmovbe: compare with 10 and CMOVB. Fires.
+    static const uint8_t plus1[] = {
+        0x83, 0xF8, 0x09,                    // cmp eax, 9
+        0x0F, 0x46, 0xC1,                    // cmovbe eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(plus1, name, 1);
+    // C+1 out of reach: 127 needs an imm32; 0x7fffffff at 64 bits has no
+    // imm32; the signed and unsigned maxima wrap.
+    static const uint8_t imm8_127[] = {
+        0x83, 0xF8, 0x7F,                    // cmp eax, 127
+        0x0F, 0x46, 0xC1,                    // cmovbe eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(imm8_127, name, 0);
+    static const uint8_t imm32_max64[] = {
+        0x48, 0x3D, 0xFF, 0xFF, 0xFF, 0x7F,  // cmp rax, 0x7fffffff
+        0x48, 0x0F, 0x46, 0xC1,              // cmovbe rax, rcx
+        0xC3,
+    };
+    ASSERT_FINDINGS(imm32_max64, name, 0);
+    static const uint8_t signed_max[] = {
+        0x3D, 0xFF, 0xFF, 0xFF, 0x7F,        // cmp eax, 0x7fffffff
+        0x0F, 0x4E, 0xC1,                    // cmovle eax, ecx
+        0x0F, 0x46, 0xD1,                    // cmovbe edx, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(signed_max, name, 0);
+    static const uint8_t unsigned_max[] = {
+        0x83, 0xF8, 0xFF,                    // cmp eax, -1
+        0x0F, 0x46, 0xC1,                    // cmovbe eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(unsigned_max, name, 0);
+
+    // CMOVE survives the swap but not C+1.
+    static const uint8_t swap_e[] = {
+        0x39, 0xC8,                          // cmp eax, ecx
+        0x0F, 0x46, 0xD3,                    // cmovbe edx, ebx
+        0x0F, 0x44, 0xF3,                    // cmove esi, ebx
+        0xC3,
+    };
+    ASSERT_FINDINGS(swap_e, name, 1);
+    static const uint8_t plus1_e[] = {
+        0x83, 0xF8, 0x09,                    // cmp eax, 9
+        0x0F, 0x46, 0xD1,                    // cmovbe edx, ecx
+        0x0F, 0x44, 0xF1,                    // cmove esi, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(plus1_e, name, 0);
+
+    // No gain: no CMOVBE/CMOVA, or one traded for another.
+    static const uint8_t only_b[] = {
+        0x39, 0xC8,                          // cmp eax, ecx
+        0x0F, 0x42, 0xD3,                    // cmovb edx, ebx
+        0xC3,
+    };
+    ASSERT_FINDINGS(only_b, name, 0);
+    static const uint8_t traded[] = {
+        0x39, 0xC8,                          // cmp eax, ecx
+        0x0F, 0x46, 0xD3,                    // cmovbe edx, ebx
+        0x0F, 0x92, 0xC0,                    // setb al
+        0xC3,
+    };
+    ASSERT_FINDINGS(traded, name, 0);
+
+    // INC rewrites ZF but not CF, so the CMOVA after it mixes: suppress.
+    static const uint8_t partial[] = {
+        0x39, 0xC8,                          // cmp eax, ecx
+        0x0F, 0x46, 0xD3,                    // cmovbe edx, ebx
+        0xFF, 0xC6,                          // inc esi
+        0x0F, 0x47, 0xFB,                    // cmova edi, ebx
+        0xC3,
+    };
+    ASSERT_FINDINGS(partial, name, 0);
+    // A full flag write ends the readers: fires.
+    static const uint8_t killed[] = {
+        0x39, 0xC8,                          // cmp eax, ecx
+        0x0F, 0x46, 0xD3,                    // cmovbe edx, ebx
+        0x01, 0xF6,                          // add esi, esi
+        0x0F, 0x47, 0xFB,                    // cmova edi, ebx
+        0xC3,
+    };
+    ASSERT_FINDINGS(killed, name, 1);
+    // ADC reads CF directly: suppress.
+    static const uint8_t adc[] = {
+        0x39, 0xC8,                          // cmp eax, ecx
+        0x0F, 0x46, 0xD3,                    // cmovbe edx, ebx
+        0x11, 0xD8,                          // adc eax, ebx
+        0xC3,
+    };
+    ASSERT_FINDINGS(adc, name, 0);
+
+    // A Jcc reader with the flags dead on both sides: fires.
+    static const uint8_t jcc_dead[] = {
+        0x39, 0xC8,                          // 0: cmp eax, ecx
+        0x0F, 0x46, 0xD3,                    // 2: cmovbe edx, ebx
+        0x76, 0x01,                          // 5: jbe 8
+        0xC3,                                // 7: ret
+        0xC3,                                // 8: ret
+    };
+    ASSERT_FINDINGS(jcc_dead, name, 1);
+    // ... and with them read where it goes: suppress.
+    static const uint8_t jcc_live[] = {
+        0x39, 0xC8,                          // 0: cmp eax, ecx
+        0x0F, 0x46, 0xD3,                    // 2: cmovbe edx, ebx
+        0x76, 0x01,                          // 5: jbe 8
+        0xC3,                                // 7: ret
+        0x0F, 0x92, 0xC0,                    // 8: setb al
+        0xC3,
+    };
+    ASSERT_FINDINGS(jcc_live, name, 0);
+    // A call next leaves the flags unknown: suppress.
+    static const uint8_t call[] = {
+        0x39, 0xC8,                          // cmp eax, ecx
+        0x0F, 0x46, 0xD3,                    // cmovbe edx, ebx
+        0xE8, 0x00, 0x00, 0x00, 0x00,        // call +0
+        0xC3,
+    };
+    ASSERT_FINDINGS(call, name, 0);
+
+    // An edge onto the second reader brings other flags: suppress.
+    static const uint8_t edge[] = {
+        0x39, 0xC8,                          // 0: cmp eax, ecx
+        0x0F, 0x46, 0xD3,                    // 2: cmovbe edx, ebx
+        0x0F, 0x47, 0xFB,                    // 5: cmova edi, ebx  <- edge
+        0xC3,                                // 8: ret
+        0xEB, 0xFA,                          // 9: jmp 5
+    };
+    ASSERT_FINDINGS(edge, name, 0);
+}
+
 // Multi-instruction peephole: cmp r, X ; jcc ; ... ; sub r, X subtracts twice,
 // and the SUB can take the CMP's place. The register must be dead where the
 // branch goes, since it now arrives subtracted; fixtures kill it there with a
@@ -12552,6 +12713,7 @@ int main(int argc, char *argv[])
     check_cmp_one_branch_test();
     check_cmp_128_branch_test();
     check_cmp_sub_test();
+    check_cmov_be_compare_test();
     check_setcc_branch_test();
     check_setcc_movzx_test();
     check_setcc_invert_test();

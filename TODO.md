@@ -2903,6 +2903,8 @@ in the remainder.
 * **The three large clang rows are LLVM gaps filed against GCC.**
   - *CMOV then MOV:* 10,159 of 12,091 are in the clang packages, such as
     `cmove eax, ebx ; mov ebx, eax` in libclang-cpp, with eax dead.
+    **Shipped** as "CMOV+MOV foldable" (2026-12-08): 8,673 in 393 files,
+    7,515 of them clang-built, with a RET keeping the registers live.
   - *ADD then CMP:* 9,048 of 9,801 are Chromium's checked arithmetic
     (`add rax, 2 ; cmp rax, 2 ; jae`).
   - *MOV and AND:* 3,803 of 4,158 are clang's alignment tests (`mov edx,

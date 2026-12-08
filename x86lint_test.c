@@ -8103,6 +8103,94 @@ static void check_cmov_be_compare_test(void)
     ASSERT_FINDINGS(edge, name, 0);
 }
 
+// Multi-instruction peephole: cmovcc b, a ; mov a, b with b dead is
+// cmovncc a, b. The fixtures kill b with a MOV; a RET keeps it live.
+static void check_cmov_mov_test(void)
+{
+    // cmove eax, ebx ; mov ebx, eax ; mov eax, 5: fires.
+    static const uint8_t r32[] = {
+        0x0F, 0x44, 0xC3,                    // 0: cmove eax, ebx
+        0x89, 0xC3,                          // 3: mov ebx, eax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 5: mov eax, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(r32, "CMOV+MOV foldable", 1);
+
+    // 64-bit, with a store of a after: fires.
+    static const uint8_t r64[] = {
+        0x48, 0x0F, 0x4C, 0xCA,              // 0: cmovl rcx, rdx
+        0x48, 0x89, 0xCA,                    // 4: mov rdx, rcx
+        0xB9, 0x05, 0x00, 0x00, 0x00,        // 7: mov ecx, 5
+        0x48, 0x89, 0x17,                    // 12: mov [rdi], rdx
+        0xC3,
+    };
+    ASSERT_FINDINGS(r64, "CMOV+MOV foldable", 1);
+
+    // 16-bit: both merge into a's upper bits alike. Fires.
+    static const uint8_t r16[] = {
+        0x66, 0x0F, 0x44, 0xC3,              // 0: cmove ax, bx
+        0x66, 0x89, 0xC3,                    // 4: mov bx, ax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 7: mov eax, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(r16, "CMOV+MOV foldable", 1);
+
+    // b escapes at the RET: no finding.
+    static const uint8_t ret_live[] = {
+        0x0F, 0x44, 0xC3,                    // 0: cmove eax, ebx
+        0x89, 0xC3,                          // 3: mov ebx, eax
+        0xC3,
+    };
+    ASSERT_FINDINGS(ret_live, "CMOV+MOV foldable", 0);
+
+    // b is stored afterward: no finding.
+    static const uint8_t read_after[] = {
+        0x0F, 0x44, 0xC3,                    // 0: cmove eax, ebx
+        0x89, 0xC3,                          // 3: mov ebx, eax
+        0x89, 0x07,                          // 5: mov [rdi], eax
+        0xC3,
+    };
+    ASSERT_FINDINGS(read_after, "CMOV+MOV foldable", 0);
+
+    // The copy is wider than the CMOV: no finding.
+    static const uint8_t wider[] = {
+        0x0F, 0x44, 0xC3,                    // 0: cmove eax, ebx
+        0x48, 0x89, 0xC3,                    // 3: mov rbx, rax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 6: mov eax, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(wider, "CMOV+MOV foldable", 0);
+
+    // The copy goes elsewhere: no finding.
+    static const uint8_t elsewhere[] = {
+        0x0F, 0x44, 0xC3,                    // 0: cmove eax, ebx
+        0x89, 0xC1,                          // 3: mov ecx, eax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 5: mov eax, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(elsewhere, "CMOV+MOV foldable", 0);
+
+    // A loop's back edge enters at the MOV: no finding.
+    static const uint8_t edge[] = {
+        0x0F, 0x44, 0xC3,                    // 0: cmove eax, ebx
+        0x89, 0xC3,                          // 3: mov ebx, eax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 5: mov eax, 5
+        0xFF, 0xCE,                          // 10: dec esi
+        0x75, 0xF5,                          // 12: jne 3
+        0xC3,
+    };
+    ASSERT_FINDINGS(edge, "CMOV+MOV foldable", 0);
+
+    // A memory source: no finding.
+    static const uint8_t mem[] = {
+        0x0F, 0x44, 0x07,                    // 0: cmove eax, [rdi]
+        0x89, 0x07,                          // 3: mov [rdi], eax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 5: mov eax, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS(mem, "CMOV+MOV foldable", 0);
+}
+
 // Multi-instruction peephole: mov a, c ; sub a, X ; ... ; cmp c, X compares
 // what the SUB already compared, so the CMP goes.
 static void check_sub_cmp_test(void)
@@ -12965,6 +13053,7 @@ int main(int argc, char *argv[])
     check_cmp_128_branch_test();
     check_cmp_sub_test();
     check_sub_cmp_test();
+    check_cmov_mov_test();
     check_cmov_be_compare_test();
     check_oversized_vex_displacement_test();
     check_setcc_branch_test();

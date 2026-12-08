@@ -194,6 +194,28 @@ argue for or against each, live in [TODO.md](TODO.md).
   anywhere in the corpus**, since `LOCK XADD` is the one value-returning
   locked form and LLVM reaches for it directly
 
+## CMOV+MOV foldable
+
+* `0F44C3 89C3` (CMOVE EAX, EBX; MOV EBX, EAX) instead of `0F45D8`
+  (CMOVNE EBX, EAX), while EAX is dead. The pair leaves both registers
+  holding the selected value; the inverse condition moves into the other
+  register and leaves the first alone, which nothing reads. GCC
+  [PR40072](https://gcc.gnu.org/PR40072)
+* The MOV copies the CMOV's destination into its source, the same two
+  registers at the same width, so the result agrees at every width: at 32
+  bits both zero-extend (CMOV does even when the condition is false), and
+  at 16 both merge. The destination must be dead after the MOV, which a
+  RET or call keeps live, and no edge may enter at the MOV. Register
+  sources only: a memory CMOV has no form that loads into the other side.
+  CMOV and MOV write no flags, and CMOVNcc reads the same ones
+* Measured on 2026-12-08 over the 7,403-file Fedora 45 corpus: 8,673 in
+  393 files. 7,515 are in 31 clang-built files: about 700 in each copy of
+  libclang-cpp and libclang (`cmovne eax, r13d ; mov r13d, eax` 461 times
+  in libclang-cpp 23) and about 200 in each libLLVM. Of the rest,
+  Mozilla's libxul has 127, Fedora's 94, and each WebKitGTK about 90. The
+  census in `tools/shapescan` counts 12,091 by treating the scratch
+  registers as dead at a RET; the check keeps them live
+
 ## CMP foldable into SUB
 
 * `4883F901 7405 4883E901` (CMP RCX, 1; JE L; SUB RCX, 1) -- the compare and

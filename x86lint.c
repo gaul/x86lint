@@ -12245,6 +12245,67 @@ static bool cmov_be_compare_rewritable(const uint8_t *inst, size_t len,
            !flags_live_after(inst, len, (size_t) jcc_target, FLAG_ARITH);
 }
 
+// Multi-instruction peephole: a conditional move whose result is copied
+// back into its own source, the destination then dead, is one conditional
+// move the other way round:
+//
+//   cmove eax, ebx ; mov ebx, eax   ->   cmovne ebx, eax   (eax dead)
+//
+// GCC #40072. `cmov` is the decoded instruction ending at `mov_offset`; the
+// caller reports against it, the instruction that changes, and the MOV is
+// the one that goes.
+//
+// Soundness. With b the CMOV's destination and a its source, the pair
+// leaves a = b = (cc ? a : b), and CMOVNcc a, b leaves a = (cc ? a : b) and
+// b untouched. So:
+//
+// * the MOV copies b into a exactly -- the same two registers at the same
+//   width, distinct 64-bit registers -- so a's result agrees: at 32 bits
+//   both zero-extend (CMOV does even on a false condition), and at 16 bits
+//   both merge into a's upper bits;
+// * b is dead after the MOV (reg_live_after on the 64-bit register, LIVE at
+//   any control transfer), since it now keeps its old value;
+// * no direct edge enters at the MOV, which the rewrite deletes.
+//
+// CMOV and MOV write no flags, and CMOVNcc reads the flags CMOVcc reads.
+// A memory source is not matched: CMOVNcc would have to load into b's place.
+static bool cmov_mov_foldable(const uint8_t *inst, size_t len,
+                              const uint8_t *branch_targets, size_t mov_offset,
+                              const xed_decoded_inst_t *cmov)
+{
+    char kind;
+    if (condition_reader(xed_decoded_inst_get_iclass(cmov), &kind) < 0 ||
+        kind != 'c' ||
+        xed_decoded_inst_number_of_memory_operands(cmov) != 0 ||
+        mov_offset >= len) {
+        return false;
+    }
+    xed_reg_enum_t b = xed_decoded_inst_get_reg(cmov, XED_OPERAND_REG0);
+    xed_reg_enum_t a = xed_decoded_inst_get_reg(cmov, XED_OPERAND_REG1);
+    if (xed_reg_class(a) != XED_REG_CLASS_GPR ||
+        xed_reg_class(b) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    xed_reg_enum_t b64 = xed_get_largest_enclosing_register(b);
+    if (xed_get_largest_enclosing_register(a) == b64) {
+        return false;
+    }
+    xed_decoded_inst_t mov;
+    decode_init(&mov);
+    if (xed_decode(&mov, inst + mov_offset, len - mov_offset) !=
+            XED_ERROR_NONE ||
+        xed_decoded_inst_get_iclass(&mov) != XED_ICLASS_MOV ||
+        xed_decoded_inst_number_of_memory_operands(&mov) != 0 ||
+        xed_operand_values_has_immediate(xed_decoded_inst_operands_const(&mov)) ||
+        xed_decoded_inst_get_reg(&mov, XED_OPERAND_REG0) != a ||
+        xed_decoded_inst_get_reg(&mov, XED_OPERAND_REG1) != b) {
+        return false;
+    }
+    size_t after = mov_offset + xed_decoded_inst_get_length(&mov);
+    return !branch_target_in(branch_targets, mov_offset, mov_offset + 1) &&
+           !reg_live_after(inst, len, after, b64);
+}
+
 // Multi-instruction peephole (three instructions). setcc X ; test X, X ; je/jne
 // materializes a condition into a byte register and then branches on that
 // register -- but SETcc writes no flags, so the flags the branch needs are the
@@ -16895,6 +16956,15 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                                        &xedd)) {
             emit_finding(&sink, "suboptimal BE/A compare", offset,
                 &xedd, inst + offset);
+            ++errors;
+        }
+
+        // Multi-instruction peephole: cmovcc b, a ; mov a, b with b dead is
+        // cmovncc a, b. Reported against the cmov (at `offset`), which
+        // changes; the mov goes. See cmov_mov_foldable.
+        if (cmov_mov_foldable(inst, len, branch_targets, next, &xedd)) {
+            emit_finding(&sink, "CMOV+MOV foldable", offset, &xedd,
+                inst + offset);
             ++errors;
         }
 

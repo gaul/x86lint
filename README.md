@@ -77,6 +77,7 @@ with the corpus populations that argue for or against each, live in
 | [oversized LEA width](analyses.md#oversized-lea-width) | drop the REX.W, while bits 63:32 are dead |
 | [oversized MOV encoding](analyses.md#oversized-mov-encoding) | the `B8+r` immediate-to-register form |
 | [oversized TEST immediate](analyses.md#oversized-test-immediate) | `TEST AL, imm8`, or `TEST AH, imm8` for a mask within bits 15:8 |
+| [oversized VEX displacement (only with `-m avx512`)](analyses.md#oversized-vex-displacement-only-with--m-avx512) | the EVEX encoding, whose disp8\*N carries the displacement in one byte |
 | [oversized VEX encoding](analyses.md#oversized-vex-encoding) | the two-byte VEX prefix |
 | [oversized XCHG encoding](analyses.md#oversized-xchg-encoding) | the one-byte `90+r` accumulator form |
 | [redundant ADD/SUB zero](analyses.md#redundant-addsub-zero) | `TEST`, or remove |
@@ -247,7 +248,7 @@ with `=` (`--function=main`).
 | `-s`, `--thunks` | a speculation-thunk audit |
 | `-p`, `--properties` | a build-property audit |
 | `--json` | the findings and verdicts as JSON on stdout |
-| `-m EXT`, `--assume EXT` | the target has EXT: `bmi1`, `bmi2`, `movbe` or `apx`; `v8` asserts V8's register conventions |
+| `-m EXT`, `--assume EXT` | the target has EXT: `bmi1`, `bmi2`, `movbe`, `apx` or `avx512`; `v8` asserts V8's register conventions |
 | `-t TARGET`, `--tune TARGET` | `generic`, `sandybridge`, `skylake`, `icelake`, `zen` or `silvermont` |
 | `-a KIND`, `--enable KIND` | also report the `advisory`, `security` or `all` finding classes |
 | `-h`, `--help` | print this table |
@@ -318,12 +319,14 @@ versioned export like glibc's two `memcpy`s has several sites), and the
 count line reflects only their instructions. `-f` combines with `-i`
 for a per-function census; see [ISA census](modes.md#isa-census--i---isa).
 
-Pass `-m bmi1`, `-m bmi2`, `-m movbe`, and/or `-m apx` (`--assume`) to declare
-that the binary's target supports those instruction-set extensions, enabling
-the checks that suggest replacing a baseline sequence with an instruction from
-that set (missing ANDN, missing BLSI, missing BLSMSK, missing BLSR, missing
-BZHI, missing SHLX/SHRX/SARX, missing MOVBE, missing APX NDD, missing APX
-SETZU). These are
+Pass `-m bmi1`, `-m bmi2`, `-m movbe`, `-m apx` and/or `-m avx512`
+(`--assume`) to declare that the binary's target supports those
+instruction-set extensions, enabling the checks that suggest replacing a
+baseline sequence with an instruction from that set (missing ANDN, missing
+BLSI, missing BLSMSK, missing BLSR, missing BZHI, missing SHLX/SHRX/SARX,
+missing MOVBE, missing APX NDD, missing APX SETZU, oversized VEX
+displacement). `-m avx512` means the AVX-512 subsets of x86-64-v4 (F, CD,
+BW, DQ and VL). These are
 opt-in because the finding is only actionable when the target guarantees the
 extension: a distro binary built for x86-64-v2 could not have used ANDN however
 clear the opportunity, and inferring availability from the surrounding bytes is

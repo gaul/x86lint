@@ -270,6 +270,11 @@ bool check_oversized_evex(const xed_decoded_inst_t *xedd);
 // r8-r15 base/index/rm operand -- which wastes one byte
 bool check_oversized_vex(const xed_decoded_inst_t *xedd);
 
+// return false if, with -m avx512, a VEX instruction's disp32 fits the EVEX
+// form's disp8*N and the EVEX encoding is shorter
+bool check_oversized_vex_displacement(const xed_decoded_inst_t *xedd,
+                                      const uint8_t *bytes);
+
 // return false if a register-to-register VEX instruction needs the three-byte
 // prefix only because a register 8-15 sits in ModRM.rm, and the operation lets
 // it move: a commutative integer or bitwise operation whose other source is
@@ -903,6 +908,9 @@ enum x86lint_extensions {
     // without it. The armlint twin is -m v8 (ARMLINT_FEATURE_V8, whose cage
     // half is ARMLINT_FEATURE_V8CAGE).
     X86LINT_EXT_V8 = 1u << 4,
+    // The AVX-512 subsets of x86-64-v4 (F, CD, BW, DQ, VL): an EVEX encoding
+    // of a 128- or 256-bit VEX operation.
+    X86LINT_EXT_AVX512 = 1u << 5,
 };
 
 // The microarchitecture the scanned code is tuned for. This is a different

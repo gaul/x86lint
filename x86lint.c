@@ -1757,6 +1757,151 @@ bool check_oversized_vex(const xed_decoded_inst_t *xedd)
             xed3_operand_get_nprefixes(xedd)) != 3;
 }
 
+// A VEX instruction whose memory operand needs a disp32 can be shorter as
+// EVEX: the prefix grows by one or two bytes (four against VEX's two or
+// three), but EVEX scales a disp8 by the operand's tuple size N, so a
+// displacement that is a multiple of N within 127*N drops from four bytes
+// to one -- one byte saved under the two-byte VEX, two under the three-byte:
+//   vmovups xmm6, [rax+0x80]   c5 f8 10 b0 80 00 00 00   (8 bytes)
+//                              62 f1 7c 08 10 70 08      (7 bytes)
+// LLVM #206963: its EVEX-to-VEX compression runs without weighing this.
+//
+// Only with -m avx512, the x86-64-v4 subsets (AVX512F, CD, BW, DQ, VL): the
+// EVEX form of a 128- or 256-bit operation needs AVX512VL and faults on a
+// core without it, and most VEX code is an AVX2 path that cannot assume it.
+//
+// Rather than tabulate which instructions have a twin and each one's tuple,
+// build the EVEX encoding from the VEX fields and let the decoder answer.
+// R, X, B, the map, vvvv, L and pp carry over (both prefixes hold R, X, B
+// and vvvv inverted); R' and V' say "below 16"; no opmask, broadcast or
+// zeroing. VEX ignores W where EVEX fixes it by element size, so both W
+// values are tried. The candidate must decode as the same iclass, at a
+// length that leaves room for it, under XED's Skylake-SP chip, which holds
+// the rewrite to exactly the -m avx512 subsets (an AVX-VNNI instruction's
+// EVEX twin is AVX512_VNNI, which it refuses). N is the displacement XED
+// reports for a disp8 of 1. Last, the rewrite must disassemble exactly as
+// the original -- the same mnemonic, operands, widths and effective
+// displacement -- which is what makes the choice of W and every other
+// field safe: an unmasked, unbroadcast EVEX operation of the same length
+// and operands is the VEX one, upper bits zeroed to the maximum length
+// alike. Iclasses AVX-512 renamed (VPAND as VPANDD) fail the iclass test;
+// the compares (VPCMPEQ*, VPCMPGT*, VCMPPS and kin) keep theirs but write
+// an opmask under EVEX, and fail the comparison.
+//
+// RIP-relative and base-less addressing has no disp8 form and is skipped.
+bool check_oversized_vex_displacement(const xed_decoded_inst_t *xedd,
+                                      const uint8_t *bytes)
+{
+    if (xed3_operand_get_vexvalid(xedd) != 1 ||
+        xed_decoded_inst_number_of_memory_operands(xedd) == 0 ||
+        xed_decoded_inst_get_memory_displacement_width_bits(xedd, 0) != 32) {
+        return true;
+    }
+    xed_reg_enum_t base = xed_decoded_inst_get_base_reg(xedd, 0);
+    if (base == XED_REG_INVALID || base == XED_REG_RIP ||
+        base == XED_REG_EIP) {
+        return true;
+    }
+    unsigned n = xed_decoded_inst_get_length(xedd);
+    const uint8_t *p = bytes;
+    unsigned v = xed3_operand_get_nprefixes(xedd);
+    if (v + 3 >= n || (p[v] != 0xC4 && p[v] != 0xC5)) {
+        return true;
+    }
+    unsigned R, X, B, W, map, vvvv, L, pp, op;
+    if (p[v] == 0xC5) {
+        R = (p[v + 1] >> 7) & 1;
+        X = 1;
+        B = 1;
+        map = 1;
+        W = 0;
+        vvvv = (p[v + 1] >> 3) & 15;
+        L = (p[v + 1] >> 2) & 1;
+        pp = p[v + 1] & 3;
+        op = v + 2;
+    } else {
+        R = (p[v + 1] >> 7) & 1;
+        X = (p[v + 1] >> 6) & 1;
+        B = (p[v + 1] >> 5) & 1;
+        map = p[v + 1] & 31;
+        W = (p[v + 2] >> 7) & 1;
+        vvvv = (p[v + 2] >> 3) & 15;
+        L = (p[v + 2] >> 2) & 1;
+        pp = p[v + 2] & 3;
+        op = v + 3;
+    }
+    if (map < 1 || map > 3 || op + 1 >= n ||
+        op != xed3_operand_get_pos_nominal_opcode(xedd)) {
+        return true;
+    }
+    uint8_t modrm = p[op + 1];
+    if ((modrm >> 6) != 2) {
+        return true;
+    }
+    unsigned dpos = op + 2 + ((modrm & 7) == 4 ? 1 : 0);
+    if (dpos + 4 > n) {
+        return true;
+    }
+
+    // Legacy prefixes (a segment override), 62 P0 P1 P2, the opcode, ModRM
+    // with mod 01, any SIB, the disp8, and whatever followed the disp32.
+    uint8_t e[XED_MAX_INSTRUCTION_BYTES + 4];
+    unsigned k = 0;
+    memcpy(e, p, v);
+    k = v;
+    e[k++] = 0x62;
+    e[k++] = (uint8_t) ((R << 7) | (X << 6) | (B << 5) | (1u << 4) | map);
+    unsigned p1 = k++;
+    e[k++] = (uint8_t) ((L << 5) | (1u << 3));
+    e[k++] = p[op];
+    e[k++] = (uint8_t) ((modrm & 0x3F) | 0x40);
+    if ((modrm & 7) == 4) {
+        e[k++] = p[op + 2];
+    }
+    unsigned d8 = k++;
+    memcpy(e + k, p + dpos + 4, n - (dpos + 4));
+    k += n - (dpos + 4);
+    if (k >= n) {
+        return true;
+    }
+
+    xed_decoded_inst_t x;
+    bool found = false;
+    e[d8] = 1;
+    for (unsigned t = 0; t < 2 && !found; ++t) {
+        e[p1] = (uint8_t) (((W ^ t) << 7) | (vvvv << 3) | (1u << 2) | pp);
+        xed_decoded_inst_zero(&x);
+        xed_decoded_inst_set_mode(&x, XED_MACHINE_MODE_LONG_64,
+                                  XED_ADDRESS_WIDTH_64b);
+        xed_decoded_inst_set_input_chip(&x, XED_CHIP_SKYLAKE_SERVER);
+        found = xed_decode(&x, e, k) == XED_ERROR_NONE &&
+            xed_decoded_inst_get_length(&x) == k &&
+            xed_decoded_inst_get_iclass(&x) ==
+                xed_decoded_inst_get_iclass(xedd);
+    }
+    if (!found) {
+        return true;
+    }
+    int64_t N = xed_decoded_inst_get_memory_displacement(&x, 0);
+    int64_t disp = xed_decoded_inst_get_memory_displacement(xedd, 0);
+    if (N <= 0 || disp % N != 0 || disp / N < INT8_MIN ||
+        disp / N > INT8_MAX) {
+        return true;
+    }
+    e[d8] = (uint8_t) (int8_t) (disp / N);
+    xed_decoded_inst_zero(&x);
+    xed_decoded_inst_set_mode(&x, XED_MACHINE_MODE_LONG_64,
+                              XED_ADDRESS_WIDTH_64b);
+    xed_decoded_inst_set_input_chip(&x, XED_CHIP_SKYLAKE_SERVER);
+    char a[256], b[256];
+    return !(xed_decode(&x, e, k) == XED_ERROR_NONE &&
+             xed_decoded_inst_get_length(&x) == k &&
+             xed_format_context(XED_SYNTAX_INTEL, xedd, a, sizeof(a), 0,
+                                NULL, NULL) &&
+             xed_format_context(XED_SYNTAX_INTEL, &x, b, sizeof(b), 0,
+                                NULL, NULL) &&
+             strcmp(a, b) == 0);
+}
 
 // The register-to-register VEX operations of map 0F whose two sources commute
 // exactly: integer arithmetic, compares for equality, min/max, averages and
@@ -16700,6 +16845,16 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             mov_bswap_foldable_to_movbe(inst, len, branch_targets, next,
                                         &xedd)) {
             emit_finding(&sink, "missing MOVBE", offset, &xedd, inst + offset);
+            ++errors;
+        }
+
+        // Single instruction, only when the caller enabled AVX-512: a VEX
+        // disp32 the EVEX form's disp8*N carries in one byte. See
+        // check_oversized_vex_displacement.
+        if ((extensions & X86LINT_EXT_AVX512) != 0 &&
+            !check_oversized_vex_displacement(&xedd, inst + offset)) {
+            emit_finding(&sink, "oversized VEX displacement", offset, &xedd,
+                inst + offset);
             ++errors;
         }
 

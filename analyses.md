@@ -1164,6 +1164,36 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   upper half proven zero for the 32-bit forms, and a per-core answer on the
   merge cost
 
+## oversized VEX displacement (only with `-m avx512`)
+
+* `C5F810B080000000` (VMOVUPS XMM6, [RAX+0x80]) instead of `62F17C08107008`
+  -- EVEX's prefix is one or two bytes longer than VEX's, but EVEX scales a
+  disp8 by the memory operand's tuple size N, so a displacement that is a
+  multiple of N within -128\*N..127\*N takes one byte where VEX needs four:
+  one byte saved under the two-byte VEX prefix, two under the three-byte.
+  LLVM's EVEX-to-VEX compression does not weigh this (LLVM #206963). Opt-in
+  because the EVEX form of a 128- or 256-bit operation needs AVX512VL, and
+  most VEX code is an AVX2 path that cannot assume it
+* Rather than tabulate twins and tuple types, the check builds the EVEX
+  encoding from the VEX fields (no opmask, broadcast or zeroing; both W
+  values, since VEX often ignores W where EVEX fixes it) and lets XED
+  decide: the candidate must decode under its Skylake-SP chip, which holds
+  it to the `-m avx512` subsets (AVX-VNNI's EVEX twin, AVX512\_VNNI, is
+  refused), as the same iclass at a shorter length, and must disassemble
+  exactly as the original. That last comparison is what refuses the
+  compares (VPCMPEQ\*, VPCMPGT\*, VCMPPS and kin), whose EVEX forms keep
+  the iclass but write an opmask; VPAND and its kin fail earlier, being
+  VPANDD/VPANDQ under EVEX. RIP-relative and base-less addressing have no
+  disp8 form and are skipped
+* Across the 7,403-file Fedora corpus, 182,688 sites in 144 files would save
+  223,989 bytes: OpenBLAS 29,560, Chromium 16,306, libjxl 11,214, FFTW
+  10,384 (and 9,887 single-precision), libxul 8,235. Nothing there is built
+  for x86-64-v4, so these count what the assertion would allow, mostly in
+  AVX2 dispatch paths; restricted to functions that already contain EVEX
+  code, shapescan counts 19,919 in 36 files (see TODO.md). Every one of the
+  57,557 distinct encodings reported was reassembled by GNU as with
+  `{evex}` and came out 1 or 2 bytes shorter with the same disassembly
+
 ## oversized VEX encoding
 
 * `C4E17D6FCA` instead of `C5FD6FCA` (VMOVDQA YMM1, YMM2; the three-byte VEX

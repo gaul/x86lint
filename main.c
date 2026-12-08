@@ -3408,7 +3408,7 @@ static const struct option_spec options[] = {
     // "assume" rather than "extension" because not every value is one: v8
     // asserts V8's register conventions (see X86LINT_EXT_V8).
     {OPT_ASSUME, "-m", "--assume", "EXT",
-     "the target has EXT: bmi1, bmi2, movbe, apx or v8"},
+     "the target has EXT: bmi1, bmi2, movbe, apx, avx512 or v8"},
     {OPT_TUNE, "-t", "--tune", "TARGET",
      "generic, sandybridge, skylake, icelake, zen or silvermont"},
     {OPT_ENABLE, "-a", "--enable", "KIND",
@@ -6057,6 +6057,8 @@ int main(int argc, char **argv)
                 extensions |= X86LINT_EXT_MOVBE;
             } else if (strcmp(value, "apx") == 0) {
                 extensions |= X86LINT_EXT_APX;
+            } else if (strcmp(value, "avx512") == 0) {
+                extensions |= X86LINT_EXT_AVX512;
             } else if (strcmp(value, "v8") == 0) {
                 // Not an ISA extension: asserts that R14 holds V8's
                 // 4 GB-aligned pointer-compression cage base (see
@@ -6064,7 +6066,7 @@ int main(int argc, char **argv)
                 extensions |= X86LINT_EXT_V8;
             } else {
                 fprintf(stderr, "%s: unknown --assume extension '%s' "
-                    "(known: bmi1, bmi2, movbe, apx, v8)\n", argv[0], value);
+                    "(known: bmi1, bmi2, movbe, apx, avx512, v8)\n", argv[0], value);
                 return 2;
             }
             break;

@@ -7814,6 +7814,107 @@ static void check_cmp_128_branch_test(void)
     ASSERT_FINDINGS_AMONG(edge_on_branch, "oversized CMP 128", 0, 1);
 }
 
+// With -m avx512, a VEX disp32 that the EVEX form's disp8*N carries in one
+// byte. Decided by building the EVEX encoding and decoding it, so the
+// fixtures cover the tuple sizes, both VEX prefixes, a trailing immediate, and
+// every way the EVEX twin can be missing or different.
+static void check_oversized_vex_displacement_test(void)
+{
+    const char *name = "oversized VEX displacement";
+    const unsigned avx512 = X86LINT_EXT_AVX512;
+
+    // vmovups xmm6, [rax+0x80]: N=16, disp8 8. Fires only with -m avx512.
+    static const uint8_t movups[] = {
+        0xC5, 0xF8, 0x10, 0xB0, 0x80, 0x00, 0x00, 0x00,
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(movups, name, 1, avx512);
+    ASSERT_FINDINGS(movups, name, 0);
+    // The three-byte VEX prefix: vaddps xmm1, xmm2, [r14+0x100].
+    static const uint8_t vex3[] = {
+        0xC4, 0xC1, 0x68, 0x58, 0x8E, 0x00, 0x01, 0x00, 0x00,
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(vex3, name, 1, avx512);
+    // ymm: vmovups ymm1, [rax+0x400], N=32.
+    static const uint8_t ymm[] = {
+        0xC5, 0xFC, 0x10, 0x88, 0x00, 0x04, 0x00, 0x00,
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(ymm, name, 1, avx512);
+    // A scalar whose EVEX form fixes W1: vmovsd xmm0, [rax+0x200], N=8.
+    static const uint8_t movsd[] = {
+        0xC5, 0xFB, 0x10, 0x80, 0x00, 0x02, 0x00, 0x00,
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(movsd, name, 1, avx512);
+    // An immediate after the displacement: vpshufd xmm0, [rax+0x100], 0x1b.
+    static const uint8_t pshufd[] = {
+        0xC5, 0xF9, 0x70, 0x80, 0x00, 0x01, 0x00, 0x00, 0x1B,
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(pshufd, name, 1, avx512);
+
+    // Not a multiple of N, and beyond 127*N: suppress.
+    static const uint8_t unaligned[] = {
+        0xC5, 0xE8, 0x58, 0x88, 0x04, 0x01, 0x00, 0x00,  // [rax+0x104]
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(unaligned, name, 0, avx512);
+    static const uint8_t far[] = {
+        0xC5, 0xE8, 0x58, 0x88, 0x00, 0x10, 0x00, 0x00,  // [rax+0x1000]
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(far, name, 0, avx512);
+    // RIP-relative has no disp8 form.
+    static const uint8_t rip[] = {
+        0xC5, 0xF8, 0x10, 0x05, 0x00, 0x01, 0x00, 0x00,  // [rip+0x100]
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(rip, name, 0, avx512);
+
+    // VPAND's EVEX twin is VPANDD/VPANDQ, another iclass: suppress.
+    static const uint8_t pand[] = {
+        0xC5, 0xF1, 0xDB, 0x80, 0x00, 0x01, 0x00, 0x00,
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(pand, name, 0, avx512);
+    // The four-operand VBLENDVPS has no EVEX form.
+    static const uint8_t blendv[] = {
+        0xC4, 0xE3, 0x71, 0x4A, 0x80, 0x00, 0x01, 0x00, 0x00, 0x20,
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(blendv, name, 0, avx512);
+    // AVX-VNNI's EVEX twin is AVX512_VNNI, outside x86-64-v4: suppress.
+    static const uint8_t vnni[] = {
+        0xC4, 0xE2, 0x71, 0x50, 0x80, 0x00, 0x01, 0x00, 0x00,
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(vnni, name, 0, avx512);
+    // A gather's EVEX twin is the same iclass with an opmask in place of the
+    // vector mask, so only the disassembly tells them apart: suppress.
+    static const uint8_t gather[] = {
+        0xC4, 0xE2, 0x69, 0x92, 0x8C, 0x98, 0x00, 0x01, 0x00, 0x00,
+        // vgatherdps xmm1, [rax+xmm3*4+0x100], xmm2
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(gather, name, 0, avx512);
+    // The compares keep their iclass under EVEX but write an opmask instead
+    // of a vector; only the disassembly shows it: suppress.
+    static const uint8_t pcmpeqb[] = {
+        0xC5, 0xF9, 0x74, 0x88, 0x00, 0x01, 0x00, 0x00,
+        // vpcmpeqb xmm1, xmm0, [rax+0x100]
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(pcmpeqb, name, 0, avx512);
+    static const uint8_t cmpps[] = {
+        0xC5, 0xF8, 0xC2, 0x88, 0x00, 0x01, 0x00, 0x00, 0x01,
+        // vcmpltps xmm1, xmm0, [rax+0x100]
+        0xC3,
+    };
+    ASSERT_FINDINGS_EXT(cmpps, name, 0, avx512);
+}
+
 // Multi-instruction peephole: a compare read by CMOVBE/CMOVA or SETBE/SETA
 // can swap its operands (or take C+1) so its readers ask B/AE. Every reader
 // must translate, nothing may mix the flags, and they must be dead afterward.
@@ -12714,6 +12815,7 @@ int main(int argc, char *argv[])
     check_cmp_128_branch_test();
     check_cmp_sub_test();
     check_cmov_be_compare_test();
+    check_oversized_vex_displacement_test();
     check_setcc_branch_test();
     check_setcc_movzx_test();
     check_setcc_invert_test();

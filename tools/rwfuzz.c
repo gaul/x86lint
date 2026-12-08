@@ -634,6 +634,9 @@ static const char *const MODE_NAMES[NMODES] = {"all", "flags", "frame",
 
 // Whether the host runs AVX-512VL, which the EVEX plants need.
 static bool host_avx512vl;
+// And the rest of x86-64-v4's AVX-512 (F, CD, BW, DQ), which -m avx512
+// asserts.
+static bool host_avx512;
 
 struct gen {
     uint64_t rng;
@@ -1888,7 +1891,50 @@ static void plant_encode(struct gen *g)
     int r = low_reg(g), s = low_reg(g);
     int x = (int) rnd(&g->rng, 8), y = (int) rnd(&g->rng, 8),
         z = (int) rnd(&g->rng, 8);
-    switch (rnd(&g->rng, 15)) {
+    switch (rnd(&g->rng, 16)) {
+    case 15: { // VEX with a disp32 that EVEX's disp8*N would carry
+        if (!host_avx512) {
+            break;
+        }
+        // Each with the access size its displacements step by; the
+        // compares and VPAND have no same-meaning EVEX form.
+        static const struct {
+            const char *fmt;
+            int step;
+        } OPS[] = {
+            {"vaddps xmm%d, xmm%d, xmmword ptr [r14+%d]", 16},
+            {"vmulpd xmm%d, xmm%d, xmmword ptr [r14+%d]", 16},
+            {"vpaddd xmm%d, xmm%d, xmmword ptr [r14+%d]", 16},
+            {"vpshufb xmm%d, xmm%d, xmmword ptr [r14+%d]", 16},
+            {"vaddss xmm%d, xmm%d, dword ptr [r14+%d]", 4},
+            {"vmaxsd xmm%d, xmm%d, qword ptr [r14+%d]", 8},
+            {"vpand xmm%d, xmm%d, xmmword ptr [r14+%d]", 16},
+            {"vpcmpeqb xmm%d, xmm%d, xmmword ptr [r14+%d]", 16},
+            {"vpcmpgtd ymm%d, ymm%d, ymmword ptr [r14+%d]", 32},
+            {"vpsubw ymm%d, ymm%d, ymmword ptr [r14+%d]", 32},
+        };
+        int k = (int) rnd(&g->rng, 13);
+        int hi = chance(&g->rng, 30) ? 8 : 0;
+        if (k < 10) {
+            int step = OPS[k].step;
+            int d = 128 + (int) rnd(&g->rng, (unsigned) ((480 - 128) / step))
+                    * step;
+            if (chance(&g->rng, 15)) {
+                d += step == 4 ? 2 : 4;   // not a multiple of N
+            }
+            ADD(OPS[k].fmt, x + hi, y, d);
+        } else if (k == 10) {
+            ADD("vmovups xmm%d, xmmword ptr [r14+%d]", x + hi,
+                128 + (int) rnd(&g->rng, 22) * 16);
+        } else if (k == 11) {
+            ADD("vpshufd xmm%d, xmmword ptr [r14+%d], %d", x, 
+                128 + (int) rnd(&g->rng, 22) * 16, (int) rnd(&g->rng, 256));
+        } else {
+            ADD("vbroadcastss ymm%d, dword ptr [r14+%d]", x,
+                128 + (int) rnd(&g->rng, 90) * 4);
+        }
+        break;
+    }
     case 0: { // a REX the operation does not need, and some it does
         static const uint8_t OPS[] = {0x89, 0x01, 0x31, 0x21, 0x09, 0x29,
                                       0x39, 0x85};
@@ -3866,6 +3912,29 @@ static bool rw_disp8(const struct view *v, int i, struct prog *out, char *why,
     return true;
 }
 
+// The EVEX form of a VEX instruction with a disp32: the assembler's {evex}
+// compresses the displacement to disp8*N itself, so the claim -- the EVEX
+// form exists, means the same and is shorter by one byte (C5) or two (C4)
+// -- is checked on the result (expect_len).
+static bool rw_vex_to_evex(const struct view *v, int i, struct prog *out,
+                           char *why, size_t whylen)
+{
+    struct enc e;
+    const char *t = itext(v, i);
+    if (!enc_of(v, i, &e) || xed3_operand_get_vexvalid(&v->dec[i]) != 1 ||
+        t[0] == '.' || t[0] == '{') {
+        FAIL("not a VEX instruction spelled as text");
+    }
+    unsigned at = xed3_operand_get_nprefixes(&v->dec[i]);
+    if (e.b[at] != 0xC4 && e.b[at] != 0xC5) {
+        FAIL("no VEX prefix");
+    }
+    item_set(&out->it[i], "{evex} %s", t);
+    out->expect_item = i;
+    out->expect_len = e.len - (e.b[at] == 0xC5 ? 1 : 2);
+    return true;
+}
+
 // The rel8 form: the assembler picks it when it reaches, so the claim is
 // checked on the result (expect_len).
 static bool rw_branch_rel8(const struct view *v, int i, struct prog *out,
@@ -5319,6 +5388,7 @@ static const struct kind KINDS[] = {
     {"unneeded REP prefix on RET", rw_drop_rep, MODE_ENCODE},
     {"oversized VEX encoding", rw_vex2, MODE_ENCODE},
     {"oversized EVEX encoding", rw_evex_to_vex, MODE_ENCODE},
+    {"oversized VEX displacement", rw_vex_to_evex, MODE_ENCODE},
     {"suboptimal VEX operand order", rw_vex_order, MODE_ENCODE},
     {"CAS loop foldable into LOCK op", rw_cas_loop, MODE_FOLD},
     {"shift pair foldable into extend", rw_shift_pair, MODE_FLAGS},
@@ -6237,6 +6307,13 @@ int main(int argc, char **argv)
         extensions |= X86LINT_EXT_BMI2;
     }
     host_avx512vl = __builtin_cpu_supports("avx512vl");
+    host_avx512 = host_avx512vl && __builtin_cpu_supports("avx512f") &&
+                  __builtin_cpu_supports("avx512cd") &&
+                  __builtin_cpu_supports("avx512bw") &&
+                  __builtin_cpu_supports("avx512dq");
+    if (host_avx512) {
+        extensions |= X86LINT_EXT_AVX512;
+    }
     {
         // MOVBE: CPUID.1:ECX bit 22.
         unsigned eax = 1, ebx, ecx = 0, edx;

@@ -302,6 +302,86 @@ bool check_oversized_add_sub_128(const xed_decoded_inst_t *xedd)
     return true;
 }
 
+// The narrower register an AND, OR or XOR with an imm16/imm32 could be spelled
+// at: 8 or 16, or 0 for none. Only the bits the operation can change matter
+// -- the immediate's zero bits for AND, its one bits for OR and XOR -- so when
+// those all lie in the low byte, the byte-register form carries the same
+// operation in an imm8 (LLVM #134474):
+//
+//   or  rsi, 0xc8      48 81 ce c8000000   ->  or  sil, 0xc8   40 80 ce c8
+//   and rsi, -200      48 81 e6 38ffffff   ->  and sil, 0x38   40 80 e6 38
+//   xor eax, 0x80      35 80000000         ->  xor al, 0x80    34 80
+//
+// and when they lie in the low word and the word's immediate fits a
+// sign-extended imm8, the 16-bit form does (LLVM #43814):
+//
+//   and rax, -0x10000  48 25 0000ffff      ->  and ax, 0       66 83 e0 00
+//   or  ecx, 0xfff0    81 c9 f0ff0000      ->  or  cx, -16     66 83 c9 f0
+//
+// A 16-bit form with an imm16 is not offered: it saves a byte but pays the
+// length-changing prefix stall. An immediate that already fits a
+// sign-extended imm8 at the full width is "oversized immediate"'s finding
+// and an all-ones AND or zero OR/XOR is the redundant rows', so neither is
+// matched here.
+//
+// Soundness. Every bit above the narrow width is left as it was by the wide
+// operation (AND with ones, OR or XOR with zeros) and by the narrow one, which
+// does not write it; the bits below are computed identically. Two things
+// differ. A 32-bit operation zeroes bits 63:32 where the narrow one preserves
+// them, so the row carries reg0_upper32_concern. And the flags: CF and OF are
+// cleared and PF is taken from the low byte at every width, but ZF and SF are
+// taken from the narrow result, so the row gates on FLAG_ZF | FLAG_SF. Memory
+// operands are not matched: narrowing changes the access width (cf.
+// check_oversized_test_immediate).
+//
+// The narrow write merges into the full register. Haswell onward and AMD
+// rename the register whole and pay nothing; Sandy Bridge and Ivy Bridge add
+// a merging uop when the full register is next read, and the P6 line
+// stalled. The operation reads the register either way, so no dependency is
+// added.
+static unsigned logic_immediate_narrow_width(const xed_decoded_inst_t *xedd)
+{
+    xed_iclass_enum_t iclass = xed_decoded_inst_get_iclass(xedd);
+    if (iclass != XED_ICLASS_AND && iclass != XED_ICLASS_OR &&
+        iclass != XED_ICLASS_XOR) {
+        return 0;
+    }
+    if (!xed_operand_values_has_immediate(xed_decoded_inst_operands_const(xedd)) ||
+        xed_decoded_inst_get_immediate_width_bits(xedd) < 16 ||
+        xed_decoded_inst_number_of_memory_operands(xedd) > 0) {
+        return 0;
+    }
+    if (xed_reg_class(xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0)) !=
+            XED_REG_CLASS_GPR) {
+        return 0;
+    }
+
+    unsigned width = xed_decoded_inst_get_operand_width(xedd);
+    uint64_t opmask = (width >= 64) ? UINT64_MAX : (((uint64_t) 1 << width) - 1);
+    uint64_t eff = (uint64_t) xed_decoded_inst_get_signed_immediate(xedd) & opmask;
+    // Sign-extended from the operand width: fits an imm8 already?
+    int64_t sext = width >= 64 ? (int64_t) eff
+                               : (int64_t) (eff << (64 - width)) >> (64 - width);
+    if (sext >= -128 && sext <= 127) {
+        return 0;
+    }
+    uint64_t acting = iclass == XED_ICLASS_AND ? ~eff & opmask : eff;
+    if ((acting & ~(uint64_t) 0xff) == 0) {
+        return 8;
+    }
+    int16_t low16 = (int16_t) (uint16_t) eff;
+    if (width > 16 && (acting & ~(uint64_t) 0xffff) == 0 &&
+        low16 >= -128 && low16 <= 127) {
+        return 16;
+    }
+    return 0;
+}
+
+bool check_oversized_logic_immediate(const xed_decoded_inst_t *xedd)
+{
+    return logic_immediate_narrow_width(xedd) == 0;
+}
+
 // A 66 operand-size prefix on an instruction whose immediate it narrows to
 // 16 bits changes the instruction's length relative to the same opcode
 // without the prefix -- a "length-changing prefix". Intel's pre-decoder
@@ -7782,6 +7862,8 @@ static const struct check_entry checks[] = {
     {check_oversized_test_immediate,   "oversized TEST immediate",        0},
     {check_test_minus_one,             "redundant TEST immediate",        0},
     {check_oversized_add_sub_128,      "oversized ADD/SUB 128",           FLAG_CF},
+    {check_oversized_logic_immediate,  "oversized AND/OR/XOR immediate",  FLAG_ZF | FLAG_SF,
+                                       reg0_upper32_concern},
     {check_lcp_imm16,                  "length-changing prefix stall",    0,
                                        NULL, false, 0, 0,
                                        X86LINT_CLASS_ADVISORY},

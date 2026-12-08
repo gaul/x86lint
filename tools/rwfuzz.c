@@ -1166,7 +1166,31 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 19)) {
+    switch (rnd(&g->rng, 20)) {
+    case 19: { // AND/OR/XOR whose immediate acts on the low byte or word
+        static const char *const OPS[] = {"and", "or", "xor"};
+        const char *op = OPS[rnd(&g->rng, 3)];
+        int lw = w == 8 ? 32 : w;
+        bool and = strcmp(op, "and") == 0;
+        int64_t k = (int64_t) rnd(&g->rng, 128);
+        int64_t imm;
+        switch (rnd(&g->rng, lw > 16 ? 3 : 2)) {
+        case 0:  // the low byte
+            imm = and ? -129 - k : 0x80 + k;
+            break;
+        case 1:  // beyond the low word, or a word imm16
+            imm = and ? -131072 + k : 0x100 + (int64_t) rnd(&g->rng, 0x10000);
+            if (lw == 16) {
+                imm = and ? -32768 + k : 0x100 + k;
+            }
+            break;
+        default: // the low word, with a word imm8
+            imm = and ? -65536 + k : 0xff80 + k;
+            break;
+        }
+        ADD("%s %s, %" PRId64, op, gpr(r, lw), imm);
+        break;
+    }
     case 18: { // compare against 128 or -129, Jcc
         static const char *const NEAR[] = {"b", "ae", "l", "ge", "be", "a",
                                            "le", "g"};
@@ -2959,6 +2983,36 @@ static bool rw_and_imm_movzx(const struct view *v, int i, struct prog *out,
     item_set(&out->it[i], "movzx %s, %s", gpr(num, 32),
              gpr(num, imm == 0xff ? 8 : 16));
     return true;
+}
+
+// and/or/xor reg, imm at the byte register when the bits the operation can
+// change (AND's zeros, OR's and XOR's ones) are in the low byte, else at the
+// word register when they are in the low word.
+static bool rw_logic_narrow(const struct view *v, int i, struct prog *out,
+                            char *why, size_t whylen)
+{
+    struct ins in;
+    ins_parse(itext(v, i), &in);
+    int num, bits;
+    uint64_t imm;
+    const char *mn = in.mn;
+    bool and = strcmp(mn, "and") == 0;
+    if ((!and && strcmp(mn, "or") != 0 && strcmp(mn, "xor") != 0) ||
+        !reg_imm(v, i, mn, &num, &bits, &imm)) {
+        FAIL("not AND/OR/XOR reg, imm");
+    }
+    uint64_t acting = and ? ~imm & width_mask(bits) : imm;
+    if (acting != 0 && (acting & ~0xffull) == 0) {
+        item_set(&out->it[i], "%s %s, %" PRIu64, mn, gpr(num, 8),
+                 imm & 0xff);
+        return true;
+    }
+    if (bits > 16 && (acting & ~0xffffull) == 0) {
+        item_set(&out->it[i], "%s %s, %" PRId64, mn, gpr(num, 16),
+                 sign_extend(imm, 16));
+        return true;
+    }
+    FAIL("the operation reaches above the low word");
 }
 
 static bool rw_to_test_self(const struct view *v, int i, struct prog *out,
@@ -4988,6 +5042,7 @@ static const struct kind KINDS[] = {
     {"redundant OR/XOR zero", rw_or_xor_zero, MODE_FLAGS},
     {"oversized ADD/SUB one", rw_inc_dec, MODE_FLAGS},
     {"oversized ADD/SUB 128", rw_add_sub_128, MODE_FLAGS},
+    {"oversized AND/OR/XOR immediate", rw_logic_narrow, MODE_FLAGS},
     {"suboptimal CMP zero", rw_cmp_zero, MODE_FLAGS},
     {"redundant TEST immediate", rw_test_minus_one, MODE_FLAGS},
     {"suboptimal OR/AND reg, reg", rw_or_and_self, MODE_FLAGS},

@@ -66,6 +66,7 @@ with the corpus populations that argue for or against each, live in
 | [OR foldable into memory (only with `-m v8`)](analyses.md#or-foldable-into-memory-only-with--m-v8) | fold V8's decompressed pointer into the consumer's addressing mode |
 | [oversized ADD/SUB 128](analyses.md#oversized-addsub-128) | the imm8 form of the opposite operation |
 | [oversized ADD/SUB one](analyses.md#oversized-addsub-one) | `INC`/`DEC`, while CF is dead |
+| [oversized AND/OR/XOR immediate](analyses.md#oversized-andorxor-immediate) | the byte register, or the word register with an imm8 |
 | [oversized branch displacement](analyses.md#oversized-branch-displacement) | the rel8 form |
 | [oversized CMP 128](analyses.md#oversized-cmp-128) | `CMP x, 127` with the non-strict branch (or -128 with the strict one) |
 | [oversized CMP after SHR](analyses.md#oversized-cmp-after-shr) | `SAR`, so the constants the shifted value is compared with fit an imm8 |

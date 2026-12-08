@@ -987,6 +987,36 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   before its next write, so no reader spans the two halves and no merge is
   inserted. The gate that makes the rewrite correct is what makes it free
 
+## oversized AND/OR/XOR immediate
+
+* `48 81CE C8000000` (OR RSI, 0xC8) instead of `40 80CE C8` (OR SIL, 0xC8)
+  -- the bits an operation can change are the immediate's ones for `OR` and
+  `XOR` and its zeros for `AND`, and when they all lie in the low byte the
+  byte register carries the same operation in an imm8. `AND RSI, -200`
+  becomes `AND SIL, 0x38`; `XOR EAX, 0x80` becomes `XOR AL, 0x80`, five
+  bytes to two
+* When they lie in the low word and the word's immediate fits a
+  sign-extended imm8, the 16-bit form does: `48 25 0000FFFF` (AND RAX,
+  -0x10000) becomes `66 83E0 00` (AND AX, 0). A 16-bit form that would need
+  an imm16 is not offered, as it pays the length-changing prefix stall. An
+  immediate that already fits an imm8 at full width is "oversized
+  immediate"'s finding
+* ZF and SF come from the narrow result, so both must be dead. CF and OF are
+  cleared and PF is taken from the low byte at every width. A 32-bit
+  operation zeroes bits 63:32 where the narrow one keeps them, so they must
+  be dead too. Memory operands are not matched, as narrowing changes the
+  access width
+* The narrow write merges into the full register. The operation reads it
+  anyway, so no dependency is added, and Haswell onward and AMD pay nothing.
+  Sandy Bridge and Ivy Bridge add a merging uop at the next full-width read
+* LLVM #134474 (the byte form) and #43814 (the word form). Across the Fedora
+  corpus, 25,356 in 284 files: libclang-cpp 20 1,785, Chromium 1,464,
+  Mozilla's libxul 1,456, Fedora's libxul 775, libLLVM 23 425. The common
+  shapes are `OR r64, 0x80`, `XOR r32, 0xC0` after `BSR` (clang's
+  count-leading-zeros), and `AND r64, -256` or `-65536`. GCC emits the
+  narrow form itself: bash and libstdc++ none, libc 11, all in hand-written
+  string functions
+
 ## oversized branch displacement
 
 * `E9 00000000` instead of `EB 03` (JMP rel32 that fits in rel8)

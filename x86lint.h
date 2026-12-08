@@ -40,6 +40,12 @@ bool check_test_minus_one(const xed_decoded_inst_t *xedd);
 // instead of the negated SUB REG, -128 / ADD REG, -128 (3 bytes)
 bool check_oversized_add_sub_128(const xed_decoded_inst_t *xedd);
 
+// return false if and/or/xor reg, imm16/imm32 changes only bits the byte
+// register (or ones the word register, with an imm8) could carry: or rsi,
+// 0xc8 -> or sil, 0xc8. The dispatcher gates it on ZF, SF and, for a 32-bit
+// operation, the upper half the narrow form no longer zeroes
+bool check_oversized_logic_immediate(const xed_decoded_inst_t *xedd);
+
 // return false if a 66 operand-size prefix narrows the instruction's
 // immediate to 16 bits (add cx, 0x1234) -- a length-changing prefix, which
 // stalls Intel's pre-decoder ~3 cycles per visit through the Skylake era.

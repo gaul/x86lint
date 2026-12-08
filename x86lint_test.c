@@ -475,6 +475,76 @@ static void check_oversized_add_sub_128_test(void)
     CHECK_BYTES( check_oversized_add_sub_128, 0x81, 0xE0, 0x80, 0x00, 0x00, 0x00);  // and eax, 128
 }
 
+// AND/OR/XOR whose acting bits -- AND's zeros, OR's and XOR's ones -- lie in
+// the low byte (or the low word, with a word imm8) need only the narrower
+// register: or rsi, 0xc8 -> or sil, 0xc8.
+static void check_oversized_logic_immediate_test(void)
+{
+    // Byte form, LLVM #134474's three.
+    CHECK_BYTES(!check_oversized_logic_immediate, 0x48, 0x81, 0xCE, 0xC8, 0x00, 0x00, 0x00);  // or rsi, 0xc8
+    CHECK_BYTES(!check_oversized_logic_immediate, 0x48, 0x81, 0xE6, 0x38, 0xFF, 0xFF, 0xFF);  // and rsi, -200
+    CHECK_BYTES(!check_oversized_logic_immediate, 0x48, 0x81, 0xF6, 0xC8, 0x00, 0x00, 0x00);  // xor rsi, 0xc8
+    // 32-bit, accumulator and modrm; 16-bit with an imm16; a REX register.
+    CHECK_BYTES(!check_oversized_logic_immediate, 0x35, 0x80, 0x00, 0x00, 0x00);              // xor eax, 0x80
+    CHECK_BYTES(!check_oversized_logic_immediate, 0x81, 0xE1, 0x00, 0xFF, 0xFF, 0xFF);        // and ecx, 0xffffff00
+    CHECK_BYTES(!check_oversized_logic_immediate, 0x66, 0x81, 0xC9, 0xFF, 0x00);              // or cx, 0xff
+    CHECK_BYTES(!check_oversized_logic_immediate, 0x41, 0x81, 0xC8, 0x80, 0x00, 0x00, 0x00);  // or r8d, 0x80
+    // Word form with a word imm8, LLVM #43814's AND and an OR.
+    CHECK_BYTES(!check_oversized_logic_immediate, 0x48, 0x25, 0x00, 0x00, 0xFF, 0xFF);        // and rax, -0x10000
+    CHECK_BYTES(!check_oversized_logic_immediate, 0x81, 0xE1, 0x7F, 0x00, 0xFF, 0xFF);        // and ecx, 0xffff007f
+    CHECK_BYTES(!check_oversized_logic_immediate, 0x81, 0xC9, 0xF0, 0xFF, 0x00, 0x00);        // or ecx, 0xfff0
+    // The word immediate would need an imm16 (an LCP stall): not offered.
+    CHECK_BYTES( check_oversized_logic_immediate, 0x81, 0xC9, 0x00, 0x01, 0x00, 0x00);        // or ecx, 0x100
+    CHECK_BYTES( check_oversized_logic_immediate, 0x81, 0xE1, 0xFF, 0x00, 0xFF, 0xFF);        // and ecx, 0xffff00ff
+    // Acting bits above the low word: no narrower form.
+    CHECK_BYTES( check_oversized_logic_immediate, 0x81, 0xC9, 0x00, 0x00, 0x01, 0x00);        // or ecx, 0x10000
+    CHECK_BYTES( check_oversized_logic_immediate, 0x25, 0xFF, 0x00, 0x00, 0x00);              // and eax, 0xff (MOVZX's)
+    CHECK_BYTES( check_oversized_logic_immediate, 0x48, 0x81, 0xCE, 0x00, 0x00, 0x00, 0x80);  // or rsi, imm32 sign bit
+    // A 16-bit operation narrows to the byte form, never to 16 bits again.
+    CHECK_BYTES(!check_oversized_logic_immediate, 0x66, 0x81, 0xE1, 0x7F, 0xFF);              // and cx, 0xff7f -> and cl, 0x7f
+    CHECK_BYTES( check_oversized_logic_immediate, 0x66, 0x81, 0xC9, 0x00, 0x01);              // or cx, 0x100
+    // Already an imm8, or a value that fits one ("oversized immediate"'s).
+    CHECK_BYTES( check_oversized_logic_immediate, 0x83, 0xE1, 0xF0);                          // and ecx, -16
+    CHECK_BYTES( check_oversized_logic_immediate, 0x81, 0xE1, 0xF0, 0xFF, 0xFF, 0xFF);        // and ecx, -16 (imm32)
+    CHECK_BYTES( check_oversized_logic_immediate, 0x80, 0xC9, 0xC8);                          // or cl, 0xc8
+    // Memory: narrowing changes the access width.
+    CHECK_BYTES( check_oversized_logic_immediate, 0x81, 0x09, 0xC8, 0x00, 0x00, 0x00);        // or dword [rcx], 0xc8
+    // Not AND/OR/XOR.
+    CHECK_BYTES( check_oversized_logic_immediate, 0x81, 0xC1, 0xC8, 0x00, 0x00, 0x00);        // add ecx, 0xc8
+    CHECK_BYTES( check_oversized_logic_immediate, 0xF7, 0xC1, 0xC8, 0x00, 0x00, 0x00);        // test ecx, 0xc8
+
+    // Dispatcher: a 64-bit OR whose flags nothing reads fires.
+    static const uint8_t or64_ret[] = {
+        0x48, 0x81, 0xCE, 0xC8, 0x00, 0x00, 0x00,  // or rsi, 0xc8
+        0xC3,                                      // ret
+    };
+    ASSERT_FINDINGS(or64_ret, "oversized AND/OR/XOR immediate", 1);
+    // ZF read by the branch: suppressed.
+    static const uint8_t or64_jz[] = {
+        0x48, 0x81, 0xF6, 0xC8, 0x00, 0x00, 0x00,  // xor rsi, 0xc8
+        0x74, 0x01,                                // jz +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(or64_jz, "oversized AND/OR/XOR immediate", 0);
+    // A 32-bit operation whose zeroed upper half is read: suppressed.
+    static const uint8_t and32_upper[] = {
+        0x81, 0xE6, 0x38, 0xFF, 0xFF, 0xFF,        // and esi, -200
+        0x48, 0x89, 0xF0,                          // mov rax, rsi
+        0xC3,
+    };
+    ASSERT_FINDINGS(and32_upper, "oversized AND/OR/XOR immediate", 0);
+    // The same with only the low half read before RSI is redefined (a RET
+    // counts as reading it): fires.
+    static const uint8_t and32_low[] = {
+        0x81, 0xE6, 0x38, 0xFF, 0xFF, 0xFF,        // and esi, -200
+        0x89, 0xF0,                                // mov eax, esi
+        0x31, 0xF6,                                // xor esi, esi
+        0xC3,
+    };
+    ASSERT_FINDINGS(and32_low, "oversized AND/OR/XOR immediate", 1);
+}
+
 // Advisory: a 66 prefix that narrows the immediate to 16 bits is a
 // length-changing prefix, stalling Intel's pre-decoder. Matched only for the
 // whitelisted iclasses whose imm16 exists solely under the prefix.
@@ -12224,6 +12294,7 @@ int main(int argc, char *argv[])
     check_oversized_test_immediate_test();
     check_test_minus_one_test();
     check_oversized_add_sub_128_test();
+    check_oversized_logic_immediate_test();
     check_lcp_imm16_test();
     check_unneeded_rex_test();
     check_cmp_zero_test();

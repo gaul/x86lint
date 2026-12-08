@@ -1166,7 +1166,22 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 18)) {
+    switch (rnd(&g->rng, 19)) {
+    case 18: { // compare against 128 or -129, Jcc
+        static const char *const NEAR[] = {"b", "ae", "l", "ge", "be", "a",
+                                           "le", "g"};
+        int cw = w == 8 ? 32 : w;
+        const char *c = chance(&g->rng, 50) ? "128" : "-129";
+        if (chance(&g->rng, 30)) {
+            any_mem(g, cw, a, sizeof(a));
+            ADD("cmp %s, %s", a, c);
+        } else {
+            ADD("cmp %s, %s", gpr(r, cw), c);
+        }
+        gen_branch_cc(g, chance(&g->rng, 85) ? NEAR[rnd(&g->rng, 8)]
+                                             : rand_cc(g));
+        return;
+    }
     case 17: { // SHR, compares with constants at the top of the field
         static const int COUNTS64[] = {47, 49, 40, 56, 33};
         static const int COUNTS32[] = {24, 16, 20, 8, 31};
@@ -4871,6 +4886,57 @@ static bool rw_cmp_one(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// cmp x, 128 ; jb/jae/jl/jge becomes cmp x, 127 with the non-strict branch,
+// and cmp x, -129 ; jbe/ja/jle/jg becomes cmp x, -128 with the strict one.
+static bool rw_cmp_128(const struct view *v, int i, struct prog *out,
+                       char *why, size_t whylen)
+{
+    struct ins a, b;
+    ins_parse(itext(v, i), &a);
+    int r, bits;
+    struct mem m;
+    int64_t x;
+    if (strcmp(a.mn, "cmp") != 0 || a.nop != 2 ||
+        !imm_parse(a.op[1], &x)) {
+        FAIL("not CMP x, imm");
+    }
+    if (!reg_op(a.op[0], &r, &bits)) {
+        if (!mem_parse(a.op[0], &m)) {
+            FAIL("not CMP reg/mem, imm");
+        }
+        bits = m.bits;
+    }
+    uint64_t e = (uint64_t) x & width_mask(bits);
+    bool plus = e == 128;
+    bool minus = e == ((uint64_t) -129 & width_mask(bits));
+    if (!plus && !minus) {
+        FAIL("the constant is neither 128 nor -129");
+    }
+    int j = next_insn(v, i);
+    if (j < 0) {
+        FAIL("no branch");
+    }
+    ins_parse(itext(v, j), &b);
+    int code = b.mn[0] == 'j' ? cc_code(b.mn + 1) : -1;
+    // b/ae/l/ge (2, 3, 12, 13) against 128; be/a/le/g (6, 7, 14, 15)
+    // against -129. Each pair is the other with ZF folded in.
+    int to;
+    if (plus && (code == 2 || code == 3)) {
+        to = code + 4;
+    } else if (plus && (code == 12 || code == 13)) {
+        to = code + 2;
+    } else if (minus && (code == 6 || code == 7)) {
+        to = code - 4;
+    } else if (minus && (code == 14 || code == 15)) {
+        to = code - 2;
+    } else {
+        FAIL("`%s` has no neighbour against the next constant", b.mn);
+    }
+    item_set(&out->it[i], "cmp %s, %d", a.op[0], plus ? 127 : -128);
+    item_set(&out->it[j], "j%s %s", CC[to], b.op[0]);
+    return true;
+}
+
 static bool rw_neg_fold(const struct view *v, int i, struct prog *out,
                         char *why, size_t whylen)
 {
@@ -4946,6 +5012,7 @@ static const struct kind KINDS[] = {
     {"constant condition after zeroing", rw_const_condition, MODE_FLAGS},
     {"constant condition after immediate", rw_const_condition, MODE_FLAGS},
     {"suboptimal CMP one", rw_cmp_one, MODE_FLAGS},
+    {"oversized CMP 128", rw_cmp_128, MODE_FLAGS},
     {"redundant TEST after SETcc", rw_setcc_test, MODE_FLAGS},
     {"suboptimal SETcc inversion", rw_setcc_xor, MODE_FLAGS},
     {"missing ANDN", rw_andn, MODE_FOLD},

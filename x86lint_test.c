@@ -7595,6 +7595,155 @@ static void check_cmp_one_branch_test(void)
     ASSERT_FINDINGS_AMONG(mem_cmp, "suboptimal CMP one", 0, 1);
 }
 
+// Multi-instruction peephole: cmp x, 128 ; jb needs an imm32 where
+// cmp x, 127 ; jbe fits an imm8, and cmp x, -129 ; jbe is cmp x, -128 ; jb.
+// Like "suboptimal CMP one" only the branch decision survives, so both
+// successors must have the flags dead and no edge may enter at the branch.
+static void check_cmp_128_branch_test(void)
+{
+    // cmp eax, 128 (accumulator imm32) ; jb ; ret: fires.
+    static const uint8_t jb_eax[] = {
+        0x3D, 0x80, 0x00, 0x00, 0x00,        // cmp eax, 128
+        0x72, 0x01,                          // jb +1
+        0xC3,                                // ret
+        0xC3,
+    };
+    ASSERT_FINDINGS(jb_eax, "oversized CMP 128", 1);
+
+    // The other strict conditions against 128, at 32 and 64 bits.
+    static const uint8_t jae_ebx[] = {
+        0x81, 0xFB, 0x80, 0x00, 0x00, 0x00,  // cmp ebx, 128
+        0x73, 0x01,                          // jae +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(jae_ebx, "oversized CMP 128", 1);
+    static const uint8_t jl_rcx[] = {
+        0x48, 0x81, 0xF9, 0x80, 0x00, 0x00, 0x00,  // cmp rcx, 128
+        0x7C, 0x01,                                // jl +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(jl_rcx, "oversized CMP 128", 1);
+    static const uint8_t jge_rel32[] = {
+        0x81, 0xFB, 0x80, 0x00, 0x00, 0x00,  // cmp ebx, 128
+        0x0F, 0x8D, 0x00, 0x00, 0x00, 0x00,  // jge +0 (rel32)
+        0xC3,
+    };
+    ASSERT_FINDINGS_AMONG(jge_rel32, "oversized CMP 128", 1, 2);
+
+    // -129 with the non-strict conditions, at 32 and 64 bits.
+    static const uint8_t jbe_minus[] = {
+        0x81, 0xFB, 0x7F, 0xFF, 0xFF, 0xFF,  // cmp ebx, -129
+        0x76, 0x01,                          // jbe +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(jbe_minus, "oversized CMP 128", 1);
+    static const uint8_t jg_minus64[] = {
+        0x48, 0x81, 0xFB, 0x7F, 0xFF, 0xFF, 0xFF,  // cmp rbx, -129
+        0x7F, 0x01,                                // jg +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(jg_minus64, "oversized CMP 128", 1);
+
+    // A 16-bit compare through the modrm form saves a byte (and the LCP).
+    static const uint8_t jb_cx[] = {
+        0x66, 0x81, 0xF9, 0x80, 0x00,        // cmp cx, 128
+        0x72, 0x01,                          // jb +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(jb_cx, "oversized CMP 128", 1);
+    // cmp ax, 128 through 66 3D is four bytes, as is cmp ax, 127: suppress.
+    static const uint8_t jb_ax[] = {
+        0x66, 0x3D, 0x80, 0x00,              // cmp ax, 128
+        0x72, 0x01,                          // jb +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(jb_ax, "oversized CMP 128", 0);
+
+    // A memory operand keeps its access; only the immediate changes: fires.
+    static const uint8_t jb_mem[] = {
+        0x81, 0x3B, 0x80, 0x00, 0x00, 0x00,  // cmp dword [rbx], 128
+        0x72, 0x01,                          // jb +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(jb_mem, "oversized CMP 128", 1);
+
+    // The conditions with no neighbour: 128 non-strict, -129 strict, and
+    // equality.
+    static const uint8_t jbe_plus[] = {
+        0x81, 0xFB, 0x80, 0x00, 0x00, 0x00,  // cmp ebx, 128
+        0x76, 0x01,                          // jbe +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(jbe_plus, "oversized CMP 128", 0);
+    static const uint8_t jb_minus[] = {
+        0x81, 0xFB, 0x7F, 0xFF, 0xFF, 0xFF,  // cmp ebx, -129
+        0x72, 0x01,                          // jb +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(jb_minus, "oversized CMP 128", 0);
+    static const uint8_t je_plus[] = {
+        0x81, 0xFB, 0x80, 0x00, 0x00, 0x00,  // cmp ebx, 128
+        0x74, 0x01,                          // je +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(je_plus, "oversized CMP 128", 0);
+
+    // 129 has no imm8 neighbour either way: suppress.
+    static const uint8_t jb_129[] = {
+        0x81, 0xFB, 0x81, 0x00, 0x00, 0x00,  // cmp ebx, 129
+        0x72, 0x01,                          // jb +1
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(jb_129, "oversized CMP 128", 0);
+
+    // A SETcc consumer is outside the window: suppress.
+    static const uint8_t setb_plus[] = {
+        0x81, 0xFB, 0x80, 0x00, 0x00, 0x00,  // cmp ebx, 128
+        0x0F, 0x92, 0xC0,                    // setb al
+        0xC3,
+    };
+    ASSERT_FINDINGS(setb_plus, "oversized CMP 128", 0);
+
+    // The adc at the shared successor reads CF: suppress.
+    static const uint8_t flags_live[] = {
+        0x81, 0xFB, 0x80, 0x00, 0x00, 0x00,  // cmp ebx, 128
+        0x72, 0x00,                          // jb +0
+        0x11, 0xD8,                          // adc eax, ebx
+        0xC3,
+    };
+    ASSERT_FINDINGS_AMONG(flags_live, "oversized CMP 128", 0, 1);
+
+    // Dead on the fall-through, read on the taken side: suppress.
+    static const uint8_t flags_live_target[] = {
+        0x81, 0xFB, 0x80, 0x00, 0x00, 0x00,  // 0: cmp ebx, 128
+        0x72, 0x01,                          // 6: jb +1 (target 9)
+        0xC3,                                // 8: ret
+        0x9F,                                // 9: lahf
+        0xC3,
+    };
+    ASSERT_FINDINGS(flags_live_target, "oversized CMP 128", 0);
+
+    // An edge onto the branch reads other flags: suppress.
+    static const uint8_t edge_on_branch[] = {
+        0x81, 0xFB, 0x80, 0x00, 0x00, 0x00,  // 0: cmp ebx, 128
+        0x72, 0x00,                          // 6: jb +0  <- branch target
+        0xC3,                                // 8: ret
+        0xEB, 0xFB,                          // 9: jmp 6
+    };
+    ASSERT_FINDINGS_AMONG(edge_on_branch, "oversized CMP 128", 0, 1);
+}
+
 // Multi-instruction peephole: setcc X ; test X, X ; je/jne branches on a
 // condition the preceding compare's flags already hold (setcc preserves them),
 // so the test is redundant. check_instructions reports it against the setcc. The
@@ -12155,6 +12304,7 @@ int main(int argc, char *argv[])
     check_mov_copy_foldable_test();
     check_shift_pair_extend_test();
     check_cmp_one_branch_test();
+    check_cmp_128_branch_test();
     check_setcc_branch_test();
     check_setcc_movzx_test();
     check_setcc_invert_test();

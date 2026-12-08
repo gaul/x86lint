@@ -11388,6 +11388,115 @@ static bool cmp_one_branch_foldable(const uint8_t *inst, size_t len,
     return !flags_live_after(inst, len, (size_t) target, FLAG_ARITH);
 }
 
+// Multi-instruction peephole. A compare against 128 needs an imm32 (or imm16):
+// 128 is one past the +127 ceiling of the sign-extended imm8. A strict
+// comparison against it is the non-strict one against 127, which fits:
+//
+//   cmp eax, 128 ; jb L    ->   cmp eax, 127 ; jbe L     (5 -> 3 bytes)
+//   cmp rcx, 128 ; jge L   ->   cmp rcx, 127 ; jg L      (7 -> 4 bytes)
+//
+// and -129, one below the floor, mirrors it: a non-strict comparison against
+// -129 is the strict one against -128.
+//
+//   cmp eax, -129 ; jbe L  ->   cmp eax, -128 ; jb L
+//   cmp eax, -129 ; jle L  ->   cmp eax, -128 ; jl L
+//
+// LLVM files the pair under #10156 and #122383. `cmp` is the already-decoded
+// instruction ending at `jcc_offset`; on a match the function returns true
+// and the caller reports against the cmp, the instruction that shrinks.
+//
+// Soundness. With c the effective constant at the operand width w: unsigned
+// x < 128 iff x <= 127, and signed likewise, since 127 and 128 are both
+// representable at every width that carries an imm16/imm32 (16, 32, 64).
+// For -129 masked to w, M = 2^w - 129, and x <= M iff x < M + 1 = 2^w - 128,
+// which is -128 masked to w; signed x <= -129 iff x < -128. So the branch
+// decision is identical for every x. The residual flags past the branch are
+// not: CMP against a different constant leaves a different ZF, CF, SF, OF,
+// PF and AF. So, exactly as in cmp_one_branch_foldable, every arithmetic
+// flag must be dead on BOTH successors, and an incoming direct edge onto the
+// branch -- which would execute the re-spelled condition against flags from
+// somewhere else -- rejects the fold. JE/JNE and the conditions that do not
+// fold an equality in or out (JS, JO, JP and their negations) have no
+// equivalent against the neighbouring constant and are not matched; nor are
+// SETcc and CMOVcc consumers, which the branch-only window keeps out.
+//
+// A memory operand is allowed: the rewrite changes the immediate and the
+// condition, not the access. The 16-bit accumulator form is excluded: cmp ax,
+// 128 (66 3D 80 00) is four bytes, tying cmp ax, 127 (66 83 F8 7F). 8-bit
+// compares carry an imm8 already and cannot match.
+static bool cmp_128_branch_foldable(const uint8_t *inst, size_t len,
+                                    const uint8_t *branch_targets,
+                                    size_t jcc_offset,
+                                    const xed_decoded_inst_t *cmp)
+{
+    if (xed_decoded_inst_get_iclass(cmp) != XED_ICLASS_CMP ||
+        !xed_operand_values_has_immediate(
+            xed_decoded_inst_operands_const(cmp)) ||
+        xed_decoded_inst_get_immediate_width_bits(cmp) < 16) {
+        return false;
+    }
+
+    unsigned width = xed_decoded_inst_get_operand_width(cmp);
+    if (width == 16 &&
+        xed_decoded_inst_get_iform_enum(cmp) == XED_IFORM_CMP_OrAX_IMMz) {
+        return false;
+    }
+    uint64_t opmask = (width >= 64) ? UINT64_MAX : (((uint64_t) 1 << width) - 1);
+    uint64_t eff = (uint64_t) (int64_t)
+        xed_decoded_inst_get_signed_immediate(cmp) & opmask;
+    bool plus = eff == 128;
+    bool minus = eff == ((uint64_t) -129 & opmask);
+    if (!plus && !minus) {
+        return false;
+    }
+
+    if (jcc_offset >= len) {
+        return false;
+    }
+    xed_decoded_inst_t jcc;
+    decode_init(&jcc);
+    if (xed_decode(&jcc, inst + jcc_offset, len - jcc_offset) !=
+            XED_ERROR_NONE) {
+        return false;
+    }
+    // Strict against 128 or non-strict against -129; the rewrite moves the
+    // equality across.
+    switch (xed_decoded_inst_get_iclass(&jcc)) {
+    case XED_ICLASS_JB:
+    case XED_ICLASS_JNB:
+    case XED_ICLASS_JL:
+    case XED_ICLASS_JNL:
+        if (!plus) {
+            return false;
+        }
+        break;
+    case XED_ICLASS_JBE:
+    case XED_ICLASS_JNBE:
+    case XED_ICLASS_JLE:
+    case XED_ICLASS_JNLE:
+        if (!minus) {
+            return false;
+        }
+        break;
+    default:
+        return false;
+    }
+
+    size_t fall = jcc_offset + xed_decoded_inst_get_length(&jcc);
+    if (branch_target_in(branch_targets, jcc_offset, fall)) {
+        return false;
+    }
+    if (flags_live_after(inst, len, fall, FLAG_ARITH)) {
+        return false;
+    }
+    int64_t target = (int64_t) fall +
+        xed_decoded_inst_get_branch_displacement(&jcc);
+    if (target < 0 || (uint64_t) target >= (uint64_t) len) {
+        return false;
+    }
+    return !flags_live_after(inst, len, (size_t) target, FLAG_ARITH);
+}
+
 // Multi-instruction peephole (three instructions). setcc X ; test X, X ; je/jne
 // materializes a condition into a byte register and then branches on that
 // register -- but SETcc writes no flags, so the flags the branch needs are the
@@ -15990,6 +16099,15 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // cmp_one_branch_foldable.
         if (cmp_one_branch_foldable(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "suboptimal CMP one", offset, &xedd,
+                inst + offset);
+            ++errors;
+        }
+
+        // Multi-instruction peephole: cmp x, 128 ; jb needs an imm32 where
+        // cmp x, 127 ; jbe fits an imm8 (and -129 ; jbe -> -128 ; jb).
+        // Reported against the cmp (at `offset`). See cmp_128_branch_foldable.
+        if (cmp_128_branch_foldable(inst, len, branch_targets, next, &xedd)) {
+            emit_finding(&sink, "oversized CMP 128", offset, &xedd,
                 inst + offset);
             ++errors;
         }

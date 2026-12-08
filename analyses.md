@@ -991,6 +991,29 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
 
 * `E9 00000000` instead of `EB 03` (JMP rel32 that fits in rel8)
 
+## oversized CMP 128
+
+* `3D 80000000 72xx` (CMP EAX, 128; JB) instead of `83F8 7F 76xx` (CMP EAX,
+  127; JBE) -- 128 is one past the sign-extended imm8's ceiling, and "below
+  128" is "at most 127". `JAE` becomes `JA`, and the signed `JL`/`JGE` become
+  `JLE`/`JG`. -129 is the mirror: `CMP x, -129; JBE` is `CMP x, -128; JB`,
+  and `JA`, `JLE`, `JG` likewise. Two or three bytes; one for a 16-bit compare,
+  which also loses its length-changing prefix, and none for `CMP AX, 128`,
+  whose accumulator form ties
+* The branch decides the same for every value, but the flags it leaves do
+  not, so every arithmetic flag must be dead on both successors, and no edge
+  may enter at the branch (as for "suboptimal CMP one"). Only a `Jcc`
+  directly after the compare is matched, not `SETcc` or `CMOVcc`. A memory
+  operand keeps its access and is matched
+* LLVM #10156 and #122383. Across the 7,403-file Fedora corpus, 17,538 in
+  917 files, nearly all `CMP r, 0x80`: Chromium 3,411, uv 833, Mozilla's
+  libxul 623, libLLVM 20 364, Fedora's libxul 343, OpenSSL's FIPS module 324.
+  It is an LLVM and Go habit: Rust's `char::len_utf8` (`CMP ESI, 0x80; JB`,
+  then 0x800 and 0x10000) is in every Rust binary, and Go's compiler emits
+  the same for `x < 128`. GCC folds it itself: libc 3 (`__spawni_child`'s
+  loop exit), bash and libstdc++ none. OpenSSL's hand-written assembly
+  carries its own (libcrypto 29, `poly1305_blocks_avx`'s `CMP RDX, 128`)
+
 ## oversized CMP after SHR
 
 * `48C1EB2F 81FBFCFF0100` (SHR RBX, 47; CMP EBX, 0x1FFFC) -- a logical shift

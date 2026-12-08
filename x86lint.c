@@ -11944,6 +11944,119 @@ static bool cmp_sub_foldable(const uint8_t *inst, size_t len,
     return false;
 }
 
+// Multi-instruction peephole, the mirror of cmp_sub_foldable: a copy that
+// is then reduced by X has already compared the original against X,
+//
+//   mov rax, rdx ; sub rax, r8 ; cmp rdx, r8 ; cmovg ...   ->   delete the CMP
+//   mov ecx, eax ; sub ecx, 16 ; ... ; cmp eax, 16 ; jb L  ->   delete the CMP
+//
+// GCC #92592. `mov` is the decoded instruction ending at `sub_offset`; on a
+// match the CMP is decoded into *cmp_out at *cmp_offset, which the caller
+// reports, since the CMP is the instruction that goes.
+//
+// Soundness. CMP c, X sets OF, SF, ZF, AF, PF and CF from c - X exactly as
+// SUB does, so the flags the CMP leaves are the flags the SUB left provided:
+//
+// * the MOV copies c into a at the SUB's width, a and c distinct registers,
+//   and the SUB writes a and nothing else of c (a and c in different
+//   64-bit registers): at the SUB, a holds c's value at that width;
+// * the SUB and the CMP subtract the same X: the same register, which is
+//   neither a nor c, or immediates equal at the operand width. The SUB names
+//   a and the CMP names c exactly, so all three share the MOV's width (a
+//   wider or narrower alias would set other flags);
+// * between the SUB and the CMP nothing writes a flag, c or X, and nothing
+//   transfers control (flags_gap_transparent, once for c and once for X);
+// * no direct edge enters at the SUB or anywhere through the CMP, which
+//   would arrive without the SUB's flags.
+//
+// The CMP's readers then see what they saw, and nothing else changes.
+// Memory operands are not matched.
+static bool sub_cmp_redundant(const uint8_t *inst, size_t len,
+                              const uint8_t *branch_targets, size_t sub_offset,
+                              const xed_decoded_inst_t *mov,
+                              xed_decoded_inst_t *cmp_out, size_t *cmp_offset)
+{
+    if (xed_decoded_inst_get_iclass(mov) != XED_ICLASS_MOV ||
+        xed_decoded_inst_number_of_memory_operands(mov) != 0 ||
+        xed_operand_values_has_immediate(xed_decoded_inst_operands_const(mov)) ||
+        sub_offset >= len) {
+        return false;
+    }
+    xed_reg_enum_t a = xed_decoded_inst_get_reg(mov, XED_OPERAND_REG0);
+    xed_reg_enum_t c = xed_decoded_inst_get_reg(mov, XED_OPERAND_REG1);
+    if (xed_reg_class(a) != XED_REG_CLASS_GPR ||
+        xed_reg_class(c) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    xed_reg_enum_t a64 = xed_get_largest_enclosing_register(a);
+    xed_reg_enum_t c64 = xed_get_largest_enclosing_register(c);
+    if (a64 == c64) {
+        return false;
+    }
+    unsigned width = xed_decoded_inst_get_operand_width(mov);
+
+    xed_decoded_inst_t sub;
+    decode_init(&sub);
+    if (xed_decode(&sub, inst + sub_offset, len - sub_offset) != XED_ERROR_NONE ||
+        xed_decoded_inst_get_iclass(&sub) != XED_ICLASS_SUB ||
+        xed_decoded_inst_number_of_memory_operands(&sub) != 0 ||
+        xed_decoded_inst_get_reg(&sub, XED_OPERAND_REG0) != a) {
+        return false;
+    }
+    bool imm = xed_operand_values_has_immediate(
+        xed_decoded_inst_operands_const(&sub));
+    xed_reg_enum_t x = XED_REG_INVALID, x64 = XED_REG_INVALID;
+    uint64_t opmask = width >= 64 ? UINT64_MAX : (((uint64_t) 1 << width) - 1);
+    uint64_t k = 0;
+    if (imm) {
+        k = (uint64_t) xed_decoded_inst_get_signed_immediate(&sub) & opmask;
+    } else {
+        x = xed_decoded_inst_get_reg(&sub, XED_OPERAND_REG1);
+        if (xed_reg_class(x) != XED_REG_CLASS_GPR) {
+            return false;
+        }
+        x64 = xed_get_largest_enclosing_register(x);
+        if (x64 == a64 || x64 == c64) {
+            return false;
+        }
+    }
+
+    const int MAX_BETWEEN = 8;
+    size_t offset = sub_offset + xed_decoded_inst_get_length(&sub);
+    for (int step = 0; step <= MAX_BETWEEN && offset < len; ++step) {
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, inst + offset, len - offset) != XED_ERROR_NONE) {
+            return false;
+        }
+        size_t after = offset + xed_decoded_inst_get_length(&xedd);
+        if (xed_decoded_inst_get_iclass(&xedd) == XED_ICLASS_CMP &&
+            xed_decoded_inst_number_of_memory_operands(&xedd) == 0 &&
+            xed_decoded_inst_get_reg(&xedd, XED_OPERAND_REG0) == c) {
+            bool has_imm = xed_operand_values_has_immediate(
+                xed_decoded_inst_operands_const(&xedd));
+            bool same = imm
+                ? has_imm &&
+                  ((uint64_t) xed_decoded_inst_get_signed_immediate(&xedd) &
+                   opmask) == k
+                : !has_imm &&
+                  xed_decoded_inst_get_reg(&xedd, XED_OPERAND_REG1) == x;
+            if (!same || branch_target_in(branch_targets, sub_offset, after)) {
+                return false;
+            }
+            *cmp_out = xedd;
+            *cmp_offset = offset;
+            return true;
+        }
+        if (step == MAX_BETWEEN || !flags_gap_transparent(&xedd, c64) ||
+            (!imm && !flags_gap_transparent(&xedd, x64))) {
+            return false;
+        }
+        offset = after;
+    }
+    return false;
+}
+
 // The condition (the low nibble of the Jcc opcode) a CMOVcc, SETcc or Jcc
 // tests, or -1 for anything else. *kind is 'c', 's' or 'j'.
 static int condition_reader(xed_iclass_enum_t ic, char *kind)
@@ -16701,7 +16814,9 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // dest -- add dest, srcB, add/sub dest, imm, or inc/dec dest -- is
         // the three-operand lea dest, [srcA + addend], saving the mov.
         // Reported against the mov (at `offset`). See mov_add_foldable_to_lea.
-        if (mov_add_foldable_to_lea(inst, len, branch_targets, next, &xedd)) {
+        bool mov_add_lea = mov_add_foldable_to_lea(inst, len, branch_targets,
+                                                   next, &xedd);
+        if (mov_add_lea) {
             emit_finding(&sink, "MOV+ADD foldable to LEA", offset, &xedd,
                 inst + offset);
             ++errors;
@@ -16753,6 +16868,22 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         if (cmp_sub_foldable(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "CMP foldable into SUB", offset, &xedd,
                 inst + offset);
+            ++errors;
+        }
+
+        // Multi-instruction peephole: mov a, c ; sub a, X ; ... ; cmp c, X
+        // compares what the SUB already compared. Reported against the cmp,
+        // the instruction that goes. See sub_cmp_redundant. It yields to
+        // "MOV+ADD foldable to LEA" on the same MOV: the LEA sets no flags,
+        // so the two rewrites exclude each other, and that one came first.
+        xed_decoded_inst_t sub_cmp;
+        size_t sub_cmp_offset;
+        if (!mov_add_lea &&
+            sub_cmp_redundant(inst, len, branch_targets, next, &xedd,
+                              &sub_cmp, &sub_cmp_offset) &&
+            !dead_compare_reported(inst, len, &sub_cmp, sub_cmp_offset)) {
+            emit_finding(&sink, "redundant CMP after SUB", sub_cmp_offset,
+                &sub_cmp, inst + sub_cmp_offset);
             ++errors;
         }
 

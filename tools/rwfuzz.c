@@ -1169,7 +1169,68 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 22)) {
+    switch (rnd(&g->rng, 23)) {
+    case 22: { // MOV a, c ; SUB a, X ; ... ; CMP c, X ; reader
+        int c = body_reg_other(g, r);
+        if (s == r || s == c) {
+            s = body_reg_other(g, r);
+            while (s == c) {
+                s = body_reg_other(g, r);
+            }
+        }
+        int t = body_reg_other(g, r);
+        while (t == c || t == s) {
+            t = body_reg_other(g, r);
+        }
+        bool reg = chance(&g->rng, 50);
+        char xs[24];
+        if (reg) {
+            snprintf(xs, sizeof(xs), "%s", gpr(s, w));
+        } else {
+            imm_text(g, w, xs, sizeof(xs));
+        }
+        int start = g->p->n;
+        ADD("mov %s, %s", gpr(r, w), gpr(c, w));
+        ADD("sub %s, %s", gpr(r, w), xs);
+        for (int k = (int) rnd(&g->rng, 3); k > 0; --k) {
+            switch (rnd(&g->rng, 12)) {
+            case 0: // writes c: refused
+                ADD("mov %s, %d", gpr(c, 32), (int) rnd(&g->rng, 300));
+                break;
+            case 1: // writes the source: refused when it is one
+                ADD("mov %s, %d", gpr(s, 32), (int) rnd(&g->rng, 300));
+                break;
+            case 2: // writes flags: refused
+                ADD("add %s, %s", gpr(t, 64), gpr(s, 64));
+                break;
+            case 3: // reads the SUB's flags
+                ADD("set%s %s", rand_cc(g), gpr(t, 8));
+                break;
+            case 4: // writes a, which no longer matters
+                ADD("lea %s, [%s+3]", gpr(r, 64), gpr(t, 64));
+                break;
+            default:
+                ADD("mov %s, %d", gpr(t, 32), (int) rnd(&g->rng, 300));
+                break;
+            }
+        }
+        // A wrong width or immediate now and then, which must not match.
+        int cw = chance(&g->rng, 8) && w != 8 ? (w == 64 ? 32 : 64) : w;
+        if (!reg && chance(&g->rng, 8)) {
+            ADD("cmp %s, %d", gpr(c, cw), (int) rnd(&g->rng, 100));
+        } else {
+            ADD("cmp %s, %s", gpr(c, cw), reg ? gpr(s, cw) : xs);
+        }
+        if (chance(&g->rng, 50)) {
+            ADD("set%s %s", rand_cc(g), gpr(t, 8));
+        } else {
+            ADD("cmov%s %s, %s", rand_cc(g), gpr(t, 64), gpr(c, 64));
+        }
+        if (chance(&g->rng, 70)) {  // else a label may land inside
+            seal_last(g, g->p->n - start);
+        }
+        return;
+    }
     case 21: { // a compare read by CMOVBE/CMOVA and other condition readers
         static const char *const CCS[] = {"be", "a", "be", "a", "b", "ae",
                                           "e", "ne", "le", "g", "l", "ge",
@@ -5324,6 +5385,19 @@ static bool rw_cmp_sub(const struct view *v, int i, struct prog *out,
     FAIL("no SUB of the compared operands");
 }
 
+// mov a, c ; sub a, X ; ... ; cmp c, X: the CMP goes.
+static bool rw_sub_cmp(const struct view *v, int i, struct prog *out,
+                       char *why, size_t whylen)
+{
+    struct ins a;
+    ins_parse(itext(v, i), &a);
+    if (strcmp(a.mn, "cmp") != 0 || a.nop != 2) {
+        FAIL("not CMP");
+    }
+    delete_item(out, i);
+    return true;
+}
+
 static bool rw_neg_fold(const struct view *v, int i, struct prog *out,
                         char *why, size_t whylen)
 {
@@ -5402,6 +5476,7 @@ static const struct kind KINDS[] = {
     {"suboptimal CMP one", rw_cmp_one, MODE_FLAGS},
     {"oversized CMP 128", rw_cmp_128, MODE_FLAGS},
     {"CMP foldable into SUB", rw_cmp_sub, MODE_FLAGS},
+    {"redundant CMP after SUB", rw_sub_cmp, MODE_FLAGS},
     {"suboptimal BE/A compare", rw_cmov_be, MODE_FLAGS},
     {"redundant TEST after SETcc", rw_setcc_test, MODE_FLAGS},
     {"suboptimal SETcc inversion", rw_setcc_xor, MODE_FLAGS},

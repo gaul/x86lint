@@ -8103,6 +8103,128 @@ static void check_cmov_be_compare_test(void)
     ASSERT_FINDINGS(edge, name, 0);
 }
 
+// Multi-instruction peephole: mov a, c ; sub a, X ; ... ; cmp c, X compares
+// what the SUB already compared, so the CMP goes.
+static void check_sub_cmp_test(void)
+{
+    // GMP's shape: mov rax, rdx ; sub rax, r8 ; cmp rdx, r8 ; cmovg: fires.
+    static const uint8_t regs[] = {
+        0x48, 0x89, 0xD0,                    // 0: mov rax, rdx
+        0x4C, 0x29, 0xC0,                    // 3: sub rax, r8
+        0x4C, 0x39, 0xC2,                    // 6: cmp rdx, r8
+        0x48, 0x0F, 0x4F, 0xC1,              // 9: cmovg rax, rcx
+        0xC3,
+    };
+    ASSERT_FINDINGS(regs, "redundant CMP after SUB", 1);
+
+    // An immediate, 32-bit, with a store between, where ECX's flags-free
+    // LEA is offered instead: "MOV+ADD foldable to LEA" excludes this one.
+    static const uint8_t imm32[] = {
+        0x89, 0xC1,                          // 0: mov ecx, eax
+        0x83, 0xE9, 0x10,                    // 2: sub ecx, 16
+        0x89, 0x0F,                          // 5: mov [rdi], ecx
+        0x83, 0xF8, 0x10,                    // 7: cmp eax, 16
+        0x72, 0x01,                          // 10: jb 13
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(imm32, "MOV+ADD foldable to LEA", 1);
+
+    // The same with a SETB reading the SUB's flags, which the LEA could not
+    // produce: fires.
+    static const uint8_t imm32_read[] = {
+        0x89, 0xC1,                          // 0: mov ecx, eax
+        0x83, 0xE9, 0x10,                    // 2: sub ecx, 16
+        0x0F, 0x92, 0xC2,                    // 5: setb dl
+        0x83, 0xF8, 0x10,                    // 8: cmp eax, 16
+        0x72, 0x01,                          // 11: jb 14
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(imm32_read, "redundant CMP after SUB", 1);
+
+    // The SUB is 64-bit and the CMP 32-bit: other flags. No finding.
+    // (Each of these reads the SUB's flags with a SETB, which keeps "MOV+ADD
+    // foldable to LEA" away.)
+    static const uint8_t widths[] = {
+        0x48, 0x89, 0xC1,                    // 0: mov rcx, rax
+        0x48, 0x83, 0xE9, 0x10,              // 3: sub rcx, 16
+        0x0F, 0x92, 0xC2,                    // 7: setb dl
+        0x83, 0xF8, 0x10,                    // 10: cmp eax, 16
+        0x72, 0x01,                          // 13: jb 16
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(widths, "redundant CMP after SUB", 0);
+
+    // X is rewritten between: no finding.
+    static const uint8_t x_written[] = {
+        0x48, 0x89, 0xD0,                    // 0: mov rax, rdx
+        0x4C, 0x29, 0xC0,                    // 3: sub rax, r8
+        0x49, 0x89, 0xF0,                    // 6: mov r8, rsi
+        0x4C, 0x39, 0xC2,                    // 9: cmp rdx, r8
+        0x48, 0x0F, 0x4F, 0xC1,              // 12: cmovg rax, rcx
+        0xC3,
+    };
+    ASSERT_FINDINGS(x_written, "redundant CMP after SUB", 0);
+
+    // c is rewritten between: no finding.
+    static const uint8_t c_written[] = {
+        0x48, 0x89, 0xD0,                    // 0: mov rax, rdx
+        0x4C, 0x29, 0xC0,                    // 3: sub rax, r8
+        0x48, 0x89, 0xF2,                    // 6: mov rdx, rsi
+        0x4C, 0x39, 0xC2,                    // 9: cmp rdx, r8
+        0x48, 0x0F, 0x4F, 0xC1,              // 12: cmovg rax, rcx
+        0xC3,
+    };
+    ASSERT_FINDINGS(c_written, "redundant CMP after SUB", 0);
+
+    // The flags are rewritten between: no finding.
+    static const uint8_t flags_written[] = {
+        0x48, 0x89, 0xD0,                    // 0: mov rax, rdx
+        0x4C, 0x29, 0xC0,                    // 3: sub rax, r8
+        0x31, 0xC9,                          // 6: xor ecx, ecx
+        0x4C, 0x39, 0xC2,                    // 8: cmp rdx, r8
+        0x48, 0x0F, 0x4F, 0xC1,              // 11: cmovg rax, rcx
+        0xC3,
+    };
+    ASSERT_FINDINGS(flags_written, "redundant CMP after SUB", 0);
+
+    // A loop's back edge enters at the CMP: no finding.
+    static const uint8_t edge[] = {
+        0x48, 0x89, 0xD0,                    // 0: mov rax, rdx
+        0x4C, 0x29, 0xC0,                    // 3: sub rax, r8
+        0x4C, 0x39, 0xC2,                    // 6: cmp rdx, r8
+        0x48, 0x0F, 0x4F, 0xC1,              // 9: cmovg rax, rcx
+        0xFF, 0xCE,                          // 13: dec esi
+        0x75, 0xF5,                          // 15: jne 6
+        0xC3,
+    };
+    ASSERT_FINDINGS(edge, "redundant CMP after SUB", 0);
+
+    // Another immediate: no finding.
+    static const uint8_t other_imm[] = {
+        0x89, 0xC1,                          // 0: mov ecx, eax
+        0x83, 0xE9, 0x10,                    // 2: sub ecx, 16
+        0x0F, 0x92, 0xC2,                    // 5: setb dl
+        0x83, 0xF8, 0x11,                    // 8: cmp eax, 17
+        0x72, 0x01,                          // 11: jb 14
+        0xC3,
+        0xC3,
+    };
+    ASSERT_FINDINGS(other_imm, "redundant CMP after SUB", 0);
+
+    // Nothing reads the CMP: "dead compare" has it, and this stays quiet.
+    static const uint8_t dead[] = {
+        0x48, 0x89, 0xD0,                    // 0: mov rax, rdx
+        0x4C, 0x29, 0xC0,                    // 3: sub rax, r8
+        0x4C, 0x39, 0xC2,                    // 6: cmp rdx, r8
+        0xC3,
+    };
+    ASSERT_FINDINGS_AMONG(dead, "redundant CMP after SUB", 0, 1);
+    ASSERT_FINDINGS(dead, "dead compare", 1);
+}
+
 // Multi-instruction peephole: cmp r, X ; jcc ; ... ; sub r, X subtracts twice,
 // and the SUB can take the CMP's place. The register must be dead where the
 // branch goes, since it now arrives subtracted; fixtures kill it there with a
@@ -12842,6 +12964,7 @@ int main(int argc, char *argv[])
     check_cmp_one_branch_test();
     check_cmp_128_branch_test();
     check_cmp_sub_test();
+    check_sub_cmp_test();
     check_cmov_be_compare_test();
     check_oversized_vex_displacement_test();
     check_setcc_branch_test();

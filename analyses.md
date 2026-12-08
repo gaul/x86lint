@@ -1272,6 +1272,30 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   register, and it loads unconditionally, so it is not a no-op at all.
 * 3 sites in libxul and none elsewhere in the corpus
 
+## redundant CMP after SUB
+
+* `4889D0 4C29C0 4C39C2` (MOV RAX, RDX; SUB RAX, R8; CMP RDX, R8) -- the
+  copy minus R8 already compared RDX with R8: SUB sets every arithmetic
+  flag exactly as CMP does, so the CMP is deleted and its readers read
+  the SUB's flags. The mirror of
+  [CMP foldable into SUB](#cmp-foldable-into-sub), and GCC
+  [PR92592](https://gcc.gnu.org/PR92592). Up to eight instructions may sit
+  between the SUB and the CMP
+* The MOV copies c into a, and the SUB names a and the CMP names c
+  exactly, so all three share a width. Both subtract the same X: the same
+  register, which is neither a nor c, or immediates equal at that width.
+  Between the SUB and the CMP nothing may write a flag, c or X, or
+  transfer control, and no edge may enter at the SUB or anywhere through
+  the CMP. A compare nothing reads is left to
+  [dead compare](#dead-compare). Where
+  [MOV+ADD foldable to LEA](#movadd-foldable-to-lea) also takes the MOV and
+  SUB, the LEA would set no flags and the CMP would be needed again, so
+  this check yields to it
+* Measured on 2026-12-08 over the 7,403-file Fedora 45 corpus: 2,096 in
+  565 files, 81 of them in the clang-built files. GCC leaves most of them:
+  rapidfuzz 59 and 53, Fedora's libxul 55, Intel's media driver 45, GMP 44
+  (`__gmpf_add`, `__gmpf_mul_2exp`), LibreOffice's Calc 40, libavcodec 39
+
 ## redundant MOV constant
 
 * `B801000000 ... B801000000` (MOV EAX, 1; ...; MOV EAX, 1) -- the second

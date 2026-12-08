@@ -2896,7 +2896,10 @@ in the remainder.
   GCC's.** For example libgmp's `mov rax, rdx ; sub rax, r8 ; cmp rdx, r8
   ; cmovg`. The SUB sets exactly the CMP's flags, so there is no flag gate;
   91% of the shapes realize, in 527 files. **Worth a check**: the mirror
-  of "CMP foldable into SUB".
+  of "CMP foldable into SUB". **Shipped** as "redundant CMP after SUB"
+  (2026-12-08): 2,096 in 565 files, 81 of them clang-built. Where "MOV+ADD
+  foldable to LEA" takes the same MOV it yields, since the LEA would need
+  the CMP back.
 * **The three large clang rows are LLVM gaps filed against GCC.**
   - *CMOV then MOV:* 10,159 of 12,091 are in the clang packages, such as
     `cmove eax, ebx ; mov ebx, eax` in libclang-cpp, with eax dead.

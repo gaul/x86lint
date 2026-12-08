@@ -747,6 +747,30 @@ argue for or against each, live in [TODO.md](TODO.md).
   the AND's destination is the decremented register itself (the original
   keeps source-1 live there)
 
+## missing BTS/BTR/BTC
+
+* `B801000000 D3E0 F7D0 4121C7` (MOV EAX, 1; SHL EAX, CL; NOT EAX; AND
+  R15D, EAX) instead of `410FB3CF` (BTR R15D, ECX). A one-bit mask built by
+  shifting 1, then ORed (BTS), XORed (BTC), or inverted and ANDed or ANDNed
+  (BTR) into a register, is one bit-test instruction. SHLX builds the
+  mask the same way. GCC [PR47769](https://gcc.gnu.org/PR47769)
+* Never slower: uops.info has BTS/BTR/BTC r, r at one uop on every Intel
+  core and two on every AMD one, against at least three for the sequence
+  (a SHL by CL alone is two or three on Intel P-cores)
+* With a register operand, the bit-test instructions take the offset
+  modulo the operand width, which is how SHL and SHLX mask their count at
+  32 and 64 bits; the consumer names the mask exactly, so it runs at the
+  shift's width. The mask (and, for SHLX, the register holding the 1) must
+  be dead afterward, which a RET or call keeps live, and every arithmetic
+  flag must be dead, since BTS sets CF to the old bit, leaves ZF alone and
+  the rest undefined. No edge may enter inside the sequence. A memory
+  consumer is not matched: BTS on memory with a register offset addresses
+  a bit string beyond the operand
+* Measured on 2026-12-08 over the 7,403-file Fedora 45 corpus: 208 in 51
+  files, none clang-built. Mesa has 72, its bit-scan loops (radv 21,
+  libgallium 18: `... ; and r15d, eax ; bsf edx, r15d`); each libpython
+  about 15, `bytes_contains` among them; Intel's media SDK 6
+
 ## missing BZHI (only with `-m bmi2`)
 
 * `B9FFFFFFFF C4E269F7C9 F7D1 21F1` (MOV ECX, -1; SHLX ECX, ECX, EDX; NOT

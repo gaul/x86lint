@@ -12614,6 +12614,139 @@ static bool add_cmp_redundant(const uint8_t *inst, size_t len,
     return true;
 }
 
+// Multi-instruction peephole: a one-bit mask built by shifting 1 and then
+// ORed, XORed or ANDed-out of a register is one bit-test instruction:
+//
+//   mov eax, 1 ; shl eax, cl ; or r15d, eax           ->   bts r15d, ecx
+//   mov eax, 1 ; shl eax, cl ; not eax ; and edx, eax ->   btr edx, ecx
+//   mov eax, 1 ; shlx eax, eax, esi ; xor edx, eax    ->   btc edx, esi
+//
+// GCC #47769. `mov` is the decoded instruction ending at `shift_offset`;
+// the caller reports against it, the first of the instructions that go.
+//
+// Cost: uops.info has BTS/BTR/BTC r, r at one uop on every Intel core and
+// two on every AMD one, against at least three for the sequence (MOV, the
+// shift, the OR; a SHL by CL is itself two or three uops on Intel P-cores).
+//
+// Soundness. With a register operand, BTS/BTR/BTC take the bit offset
+// modulo the operand width, which is how SHL r, CL and SHLX mask their count
+// at 32 and 64 bits, so the bit agrees provided:
+//
+// * the MOV puts 1 in m (any width: a 32-bit MOV zero-extends, and the
+//   shift then reads m at its own width) and the shift shifts m in place
+//   (SHL m, CL) or into a mask register (SHLX k, m, n), at 32 or 64 bits;
+// * the consumer is OR x, k (BTS), XOR x, k (BTC), AND x, k after NOT k
+//   (BTR) or ANDN x, k, x (BTR), all registers, x not the mask; it names k
+//   exactly, so it runs at the shift's width;
+// * the mask, and m, are dead after the consumer (reg_live_after on the
+//   64-bit registers, LIVE at any control transfer), since BTS writes
+//   neither; the count register is not the mask, which is overwritten
+//   before the consumer would read it;
+// * every arithmetic flag is dead after the consumer: BTS sets CF to the
+//   old bit and leaves OF, SF, AF and PF undefined and ZF alone;
+// * no direct edge enters after the MOV and through the consumer.
+//
+// Memory consumers are not matched: BTS with a memory operand and a register
+// offset addresses a bit string beyond the operand.
+static bool shifted_bit_foldable(const uint8_t *inst, size_t len,
+                                 const uint8_t *branch_targets,
+                                 size_t shift_offset,
+                                 const xed_decoded_inst_t *mov)
+{
+    if (xed_decoded_inst_get_iclass(mov) != XED_ICLASS_MOV ||
+        xed_decoded_inst_number_of_memory_operands(mov) != 0 ||
+        !xed_operand_values_has_immediate(xed_decoded_inst_operands_const(mov)) ||
+        xed_decoded_inst_get_unsigned_immediate(mov) != 1 ||
+        shift_offset >= len) {
+        return false;
+    }
+    xed_reg_enum_t m = xed_decoded_inst_get_reg(mov, XED_OPERAND_REG0);
+    if (xed_reg_class(m) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    xed_reg_enum_t m64 = xed_get_largest_enclosing_register(m);
+
+    xed_decoded_inst_t sh;
+    decode_init(&sh);
+    if (xed_decode(&sh, inst + shift_offset, len - shift_offset) !=
+            XED_ERROR_NONE ||
+        xed_decoded_inst_number_of_memory_operands(&sh) != 0) {
+        return false;
+    }
+    unsigned w = xed_decoded_inst_get_operand_width(&sh);
+    xed_iclass_enum_t sic = xed_decoded_inst_get_iclass(&sh);
+    xed_reg_enum_t k = xed_decoded_inst_get_reg(&sh, XED_OPERAND_REG0);
+    xed_reg_enum_t n;
+    if (sic == XED_ICLASS_SHL &&
+        xed_get_largest_enclosing_register(k) == m64 &&
+        xed_decoded_inst_get_reg(&sh, XED_OPERAND_REG1) == XED_REG_CL) {
+        n = XED_REG_RCX;
+    } else if (sic == XED_ICLASS_SHLX &&
+               xed_get_largest_enclosing_register(
+                   xed_decoded_inst_get_reg(&sh, XED_OPERAND_REG1)) == m64) {
+        n = xed_get_largest_enclosing_register(
+            xed_decoded_inst_get_reg(&sh, XED_OPERAND_REG2));
+    } else {
+        return false;
+    }
+    xed_reg_enum_t k64 = xed_get_largest_enclosing_register(k);
+    if ((w != 32 && w != 64) || xed_reg_class(k) != XED_REG_CLASS_GPR ||
+        n == k64 || n == m64) {
+        return false;
+    }
+
+    size_t at = shift_offset + xed_decoded_inst_get_length(&sh);
+    xed_decoded_inst_t op;
+    decode_init(&op);
+    if (at >= len ||
+        xed_decode(&op, inst + at, len - at) != XED_ERROR_NONE ||
+        xed_decoded_inst_number_of_memory_operands(&op) != 0) {
+        return false;
+    }
+    bool inverted = false;
+    if (xed_decoded_inst_get_iclass(&op) == XED_ICLASS_NOT &&
+        xed_decoded_inst_get_reg(&op, XED_OPERAND_REG0) == k) {
+        inverted = true;
+        at += xed_decoded_inst_get_length(&op);
+        decode_init(&op);
+        if (at >= len ||
+            xed_decode(&op, inst + at, len - at) != XED_ERROR_NONE ||
+            xed_decoded_inst_number_of_memory_operands(&op) != 0) {
+            return false;
+        }
+    }
+    xed_iclass_enum_t oic = xed_decoded_inst_get_iclass(&op);
+    xed_reg_enum_t x = xed_decoded_inst_get_reg(&op, XED_OPERAND_REG0);
+    bool ok;
+    switch (oic) {
+    case XED_ICLASS_OR:
+    case XED_ICLASS_XOR:
+        ok = !inverted &&
+            xed_decoded_inst_get_reg(&op, XED_OPERAND_REG1) == k;
+        break;
+    case XED_ICLASS_AND:
+        ok = inverted && xed_decoded_inst_get_reg(&op, XED_OPERAND_REG1) == k;
+        break;
+    case XED_ICLASS_ANDN:
+        ok = !inverted &&
+            xed_decoded_inst_get_reg(&op, XED_OPERAND_REG1) == k &&
+            xed_decoded_inst_get_reg(&op, XED_OPERAND_REG2) == x;
+        break;
+    default:
+        ok = false;
+        break;
+    }
+    if (!ok || xed_reg_class(x) != XED_REG_CLASS_GPR ||
+        xed_get_largest_enclosing_register(x) == k64) {
+        return false;
+    }
+    size_t end = at + xed_decoded_inst_get_length(&op);
+    return !branch_target_in(branch_targets, shift_offset, end) &&
+           !reg_live_after(inst, len, end, k64) &&
+           (m64 == k64 || !reg_live_after(inst, len, end, m64)) &&
+           !flags_live_after(inst, len, end, FLAG_ARITH);
+}
+
 // Multi-instruction peephole (three instructions). setcc X ; test X, X ; je/jne
 // materializes a condition into a byte register and then branches on that
 // register -- but SETcc writes no flags, so the flags the branch needs are the
@@ -17287,6 +17420,16 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                 &add_cmp, inst + add_cmp_offset);
             ++errors;
             deleted_cmp = add_cmp_offset;
+        }
+
+        // Multi-instruction peephole: mov m, 1 ; shl m, cl ; or x, m (or
+        // xor, not+and, andn) is bts/btc/btr x, rcx. Reported against the
+        // mov (at `offset`), the first instruction that goes. See
+        // shifted_bit_foldable.
+        if (shifted_bit_foldable(inst, len, branch_targets, next, &xedd)) {
+            emit_finding(&sink, "missing BTS/BTR/BTC", offset, &xedd,
+                inst + offset);
+            ++errors;
         }
 
         // Multi-instruction peephole: mov a, b ; and a, X with a dead and

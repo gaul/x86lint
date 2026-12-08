@@ -53,6 +53,7 @@ with the corpus populations that argue for or against each, live in
 | [missing BLSI (only with `-m bmi1`)](analyses.md#missing-blsi-only-with--m-bmi1) | `BLSI` |
 | [missing BLSMSK (only with `-m bmi1`)](analyses.md#missing-blsmsk-only-with--m-bmi1) | `BLSMSK` |
 | [missing BLSR (only with `-m bmi1`)](analyses.md#missing-blsr-only-with--m-bmi1) | `BLSR` |
+| [missing BTS/BTR/BTC](analyses.md#missing-btsbtrbtc) | one bit-test instruction for a shifted 1 ORed, XORed or ANDed out |
 | [missing BZHI (only with `-m bmi2`)](analyses.md#missing-bzhi-only-with--m-bmi2) | `BZHI`, when the count is below the width; advisory |
 | [missing MOVBE (only with `-m movbe`)](analyses.md#missing-movbe-only-with--m-movbe) | `MOVBE` |
 | [missing MULX (only with `-m bmi2`)](analyses.md#missing-mulx-only-with--m-bmi2) | `MULX`, dropping the move out of the fixed register |

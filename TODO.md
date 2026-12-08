@@ -2921,7 +2921,8 @@ in the remainder.
   cl ; not eax ; and r15d, eax` in every Vulkan driver. Small but clean.
   The BT forms the PRs mostly ask about are dead (35 and 22): the mask or
   the shifted value is nearly always reused, or the flags outlive the
-  branch.
+  branch. **Shipped** as "missing BTS/BTR/BTC" (2026-12-08): 208 in 51
+  files, Mesa 72, with a RET keeping the mask live.
 * **The rest are small.**
   - *CMP r, r:* 456 sites, Go's (256) and GHC's (shellcheck, 143), not
     GCC's. Go's `init` functions test `cmp rax, rax ; jne`.

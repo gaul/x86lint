@@ -8418,6 +8418,122 @@ static void check_add_cmp_test(void)
     ASSERT_FINDINGS(edge, "redundant CMP after ADD", 0);
 }
 
+// Multi-instruction peephole: mov m, 1 ; shl m, cl ; or x, m with the mask
+// and the flags dead is bts x, rcx. The fixtures kill the mask with a MOV
+// and the flags with an XOR.
+static void check_bts_test(void)
+{
+    // mov eax, 1 ; shl eax, cl ; or r15d, eax: BTS. Fires.
+    static const uint8_t bts[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 0: mov eax, 1
+        0xD3, 0xE0,                          // 5: shl eax, cl
+        0x41, 0x09, 0xC7,                    // 7: or r15d, eax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 10: mov eax, 5
+        0x31, 0xD2,                          // 15: xor edx, edx
+        0xC3,
+    };
+    ASSERT_FINDINGS(bts, "missing BTS/BTR/BTC", 1);
+
+    // NOT then AND: BTR, Mesa's shape. Fires.
+    static const uint8_t btr[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 0: mov eax, 1
+        0xD3, 0xE0,                          // 5: shl eax, cl
+        0xF7, 0xD0,                          // 7: not eax
+        0x41, 0x21, 0xC7,                    // 9: and r15d, eax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 12: mov eax, 5
+        0x31, 0xD2,                          // 17: xor edx, edx
+        0xC3,
+    };
+    ASSERT_FINDINGS(btr, "missing BTS/BTR/BTC", 1);
+
+    // A 32-bit MOV, a 64-bit shift and XOR: BTC on 64 bits. Fires.
+    static const uint8_t btc64[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 0: mov eax, 1
+        0x48, 0xD3, 0xE0,                    // 5: shl rax, cl
+        0x48, 0x31, 0xC2,                    // 8: xor rdx, rax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 11: mov eax, 5
+        0x31, 0xC9,                          // 16: xor ecx, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(btc64, "missing BTS/BTR/BTC", 1);
+
+    // SHLX and ANDN: BTR edx, esi. Fires.
+    static const uint8_t andn[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 0: mov eax, 1
+        0xC4, 0xE2, 0x49, 0xF7, 0xC0,        // 5: shlx eax, eax, esi
+        0xC4, 0xE2, 0x78, 0xF2, 0xD2,        // 10: andn edx, eax, edx
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 15: mov eax, 5
+        0x31, 0xC9,                          // 20: xor ecx, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(andn, "missing BTS/BTR/BTC", 1);
+
+    // The mask escapes at the RET: no finding.
+    static const uint8_t ret_live[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 0: mov eax, 1
+        0xD3, 0xE0,                          // 5: shl eax, cl
+        0x41, 0x09, 0xC7,                    // 7: or r15d, eax
+        0xC3,
+    };
+    ASSERT_FINDINGS(ret_live, "missing BTS/BTR/BTC", 0);
+
+    // SETE reads the OR's ZF, which BTS leaves alone: no finding.
+    static const uint8_t zf[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 0: mov eax, 1
+        0xD3, 0xE0,                          // 5: shl eax, cl
+        0x41, 0x09, 0xC7,                    // 7: or r15d, eax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 10: mov eax, 5
+        0x0F, 0x94, 0xC2,                    // 15: sete dl
+        0xC3,
+    };
+    ASSERT_FINDINGS(zf, "missing BTS/BTR/BTC", 0);
+
+    // A 32-bit shift and a 64-bit OR: the bit is taken modulo another
+    // width. No finding.
+    static const uint8_t widths[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 0: mov eax, 1
+        0xD3, 0xE0,                          // 5: shl eax, cl
+        0x49, 0x09, 0xC7,                    // 7: or r15, rax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 10: mov eax, 5
+        0x31, 0xD2,                          // 15: xor edx, edx
+        0xC3,
+    };
+    ASSERT_FINDINGS(widths, "missing BTS/BTR/BTC", 0);
+
+    // A memory destination: BTS would address a bit string. No finding.
+    static const uint8_t mem[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 0: mov eax, 1
+        0xD3, 0xE0,                          // 5: shl eax, cl
+        0x09, 0x07,                          // 7: or [rdi], eax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 9: mov eax, 5
+        0x31, 0xD2,                          // 14: xor edx, edx
+        0xC3,
+    };
+    ASSERT_FINDINGS(mem, "missing BTS/BTR/BTC", 0);
+
+    // AND without the NOT keeps the one bit: no finding.
+    static const uint8_t and_only[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 0: mov eax, 1
+        0xD3, 0xE0,                          // 5: shl eax, cl
+        0x41, 0x21, 0xC7,                    // 7: and r15d, eax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 10: mov eax, 5
+        0x31, 0xD2,                          // 15: xor edx, edx
+        0xC3,
+    };
+    ASSERT_FINDINGS(and_only, "missing BTS/BTR/BTC", 0);
+
+    // Two shifted is not one bit: no finding.
+    static const uint8_t two[] = {
+        0xB8, 0x02, 0x00, 0x00, 0x00,        // 0: mov eax, 2
+        0xD3, 0xE0,                          // 5: shl eax, cl
+        0x41, 0x09, 0xC7,                    // 7: or r15d, eax
+        0xB8, 0x05, 0x00, 0x00, 0x00,        // 10: mov eax, 5
+        0x31, 0xD2,                          // 15: xor edx, edx
+        0xC3,
+    };
+    ASSERT_FINDINGS(two, "missing BTS/BTR/BTC", 0);
+}
+
 // Multi-instruction peephole: mov a, c ; sub a, X ; ... ; cmp c, X compares
 // what the SUB already compared, so the CMP goes.
 static void check_sub_cmp_test(void)
@@ -13312,6 +13428,7 @@ int main(int argc, char *argv[])
     check_cmp_128_branch_test();
     check_cmp_sub_test();
     check_sub_cmp_test();
+    check_bts_test();
     check_add_cmp_test();
     check_mov_and_test_test();
     check_cmov_mov_test();

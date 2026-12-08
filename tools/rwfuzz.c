@@ -1169,7 +1169,73 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 26)) {
+    switch (rnd(&g->rng, 27)) {
+    case 26: { // MOV m, 1 ; SHL m, CL (or SHLX) ; OR/XOR/NOT+AND/ANDN x
+        int w2 = w < 32 ? 32 : w;
+        bool shlx = chance(&g->rng, 30) && __builtin_cpu_supports("bmi2");
+        int m = r == 1 ? body_reg_other(g, 1) : r;
+        int x = body_reg_other(g, m);
+        int k = shlx && chance(&g->rng, 40) ? body_reg_other(g, m) : m;
+        while (k != m && k == x) {
+            k = body_reg_other(g, m);
+        }
+        int n = shlx ? body_reg_other(g, k) : 1;
+        int t = body_reg_other(g, m);
+        while (t == x || t == k || t == n) {
+            t = body_reg_other(g, m);
+        }
+        int start = g->p->n;
+        ADD("mov %s, %d", gpr(m, 32), chance(&g->rng, 5) ? 2 : 1);
+        if (shlx) {
+            ADD("shlx %s, %s, %s", gpr(k, w2), gpr(m, w2), gpr(n, w2));
+        } else {
+            ADD("shl %s, cl", gpr(m, w2));
+        }
+        // Now and then the consumer at another width, which must not match.
+        int xw = chance(&g->rng, 8) ? (w2 == 64 ? 32 : 64) : w2;
+        switch (rnd(&g->rng, 6)) {
+        case 0:
+            ADD("or %s, %s", gpr(x, xw), gpr(k, xw));
+            break;
+        case 1:
+            ADD("xor %s, %s", gpr(x, xw), gpr(k, xw));
+            break;
+        case 2:
+            ADD("not %s", gpr(k, w2));
+            ADD("and %s, %s", gpr(x, xw), gpr(k, xw));
+            break;
+        case 3:
+            if (__builtin_cpu_supports("bmi")) {
+                // Now and then from another source: not BTR.
+                ADD("andn %s, %s, %s", gpr(x, xw), gpr(k, xw),
+                    gpr(chance(&g->rng, 20) ? t : x, xw));
+                break;
+            }
+            ADD("or %s, %s", gpr(x, xw), gpr(k, xw));
+            break;
+        case 4: // AND without the NOT keeps one bit: refused
+            ADD("and %s, %s", gpr(x, xw), gpr(k, xw));
+            break;
+        default:
+            ADD("or %s, %s", gpr(x, xw), gpr(k, xw));
+            break;
+        }
+        // The mask, and the 1, mostly dead; the flags mostly dead.
+        if (chance(&g->rng, 85)) {
+            ADD("mov %s, %d", gpr(k, 32), (int) rnd(&g->rng, 300));
+        }
+        if (k != m && chance(&g->rng, 85)) {
+            ADD("mov %s, %d", gpr(m, 32), (int) rnd(&g->rng, 300));
+        }
+        if (chance(&g->rng, 20)) {
+            ADD("set%s %s", rand_cc(g), gpr(t, 8));
+        }
+        ADD("add %s, %s", gpr(t, 64), gpr(x, 64));
+        if (chance(&g->rng, 70)) {  // else a label may land inside
+            seal_last(g, g->p->n - start);
+        }
+        return;
+    }
     case 25: { // [MOV c, a ;] ADD a, X ; ... ; CMP a, X (or X, a) ; readers
         static const char *const RD[] = {"b", "ae", "a", "be", "b", "ae", "a",
                                          "be", "e", "ne", "l", "s"};
@@ -5663,6 +5729,59 @@ static bool rw_add_cmp(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// mov m, 1 ; shl m, cl (or shlx k, m, n) ; [not k ;] or/xor/and/andn x, k
+// -> bts/btc/btr x, rcx (or n).
+static bool rw_bts(const struct view *v, int i, struct prog *out,
+                   char *why, size_t whylen)
+{
+    struct ins m, s, o;
+    ins_parse(itext(v, i), &m);
+    int j = next_insn(v, i);
+    if (strcmp(m.mn, "mov") != 0 || j < 0) {
+        FAIL("not MOV then an instruction");
+    }
+    ins_parse(itext(v, j), &s);
+    int c = next_insn(v, j);
+    if (c < 0) {
+        FAIL("no consumer");
+    }
+    ins_parse(itext(v, c), &o);
+    int not_at = -1;
+    if (strcmp(o.mn, "not") == 0) {
+        not_at = c;
+        c = next_insn(v, c);
+        if (c < 0) {
+            FAIL("no consumer after the NOT");
+        }
+        ins_parse(itext(v, c), &o);
+    }
+    int xn, bits;
+    if (o.nop < 2 || !reg_op(o.op[0], &xn, &bits)) {
+        FAIL("`%s` is not a register consumer", itext(v, c));
+    }
+    const char *bt = strcmp(o.mn, "or") == 0 ? "bts"
+                   : strcmp(o.mn, "xor") == 0 ? "btc"
+                   : strcmp(o.mn, "and") == 0 && not_at >= 0 ? "btr"
+                   : strcmp(o.mn, "andn") == 0 ? "btr"
+                                               : NULL;
+    if (bt == NULL) {
+        FAIL("`%s` is not OR, XOR, NOT+AND or ANDN", itext(v, c));
+    }
+    int nn, nbits;
+    if (strcmp(s.mn, "shl") == 0) {
+        nn = 1;
+    } else if (strcmp(s.mn, "shlx") != 0 || !reg_op(s.op[2], &nn, &nbits)) {
+        FAIL("`%s` is not SHL by CL or SHLX", itext(v, j));
+    }
+    item_set(&out->it[c], "%s %s, %s", bt, o.op[0], gpr(nn, bits));
+    delete_item(out, i);
+    delete_item(out, j);
+    if (not_at >= 0) {
+        delete_item(out, not_at);
+    }
+    return true;
+}
+
 // mov a, c ; sub a, X ; ... ; cmp c, X: the CMP goes.
 static bool rw_sub_cmp(const struct view *v, int i, struct prog *out,
                        char *why, size_t whylen)
@@ -5755,6 +5874,7 @@ static const struct kind KINDS[] = {
     {"oversized CMP 128", rw_cmp_128, MODE_FLAGS},
     {"CMP foldable into SUB", rw_cmp_sub, MODE_FLAGS},
     {"redundant CMP after SUB", rw_sub_cmp, MODE_FLAGS},
+    {"missing BTS/BTR/BTC", rw_bts, MODE_FLAGS},
     {"redundant CMP after ADD", rw_add_cmp, MODE_FLAGS},
     {"MOV+AND foldable to TEST", rw_mov_and_test, MODE_FLAGS},
     {"CMOV+MOV foldable", rw_cmov_mov, MODE_FLAGS},

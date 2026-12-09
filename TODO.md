@@ -3015,6 +3015,33 @@ swept over the same 7,403 files (1.14 billion instructions, six minutes).
   2,040 and Mesa 1,599.
 * **POPCNT narrowing and float bit operations are absent** (16 and 45).
 
+## LLVM fixes census (2026-12-09)
+
+The GCC 17 census's twin for the clang-built quarter of the corpus. Fedora
+45 builds LLVM, Chromium and the rest with its clang 23.1.6, and LLVM 23
+branched on 2026-07-14. Since then 56 GitHub issues labelled
+`backend:X86` and `missed-optimization` were closed as completed (190 in
+all). Most are vector, AVX-512, APX, f16/bf16 or vectorizer work no scalar
+window sees; NEG into ADD/SUB (#37287) already ships, and the XMM/GPR
+round trip (#6509) is GCC PR98962's shape, measured absent above. Four
+shapes were sized with a streaming objdump scan of the 68 clang-built
+files against libxul, libgallium and glibc:
+
+| issue | shape | clang-built | GCC (3 files) |
+| --- | --- | --- | --- |
+| [#120389](https://github.com/llvm/llvm-project/issues/120389) | `AND r8, imm ; MOVZX r32, r8` | 2,621 | 151 |
+| [#228060](https://github.com/llvm/llvm-project/issues/228060) | `XOR z, z ; CMP x, q ; CMOVAE z, q ; SUB x, z` | 240 | 230 |
+| [#244943](https://github.com/llvm/llvm-project/issues/244943) | `PCMPEQD a, a ; PXOR a, x ; PAND a, y` | 2 | 0 |
+| [#245559](https://github.com/llvm/llvm-project/issues/245559) | `ADD r, s ; ADD r, imm` (a split LEA) | 94,529 | 4,995 |
+
+* **AND+MOVZX** shipped as "AND+MOVZX foldable" (2026-12-09): 6,749 in
+  107 files through the gates, nearly all LLVM-compiled.
+* **The conditional subtract** is as common in GCC's code and saves an
+  instruction at best.
+* **The split LEA** costs only when the register operand arrives late,
+  which no window can establish; at most an advisory, and 94,529 is the
+  shape, not the cost.
+
 ## Candidate lenses (2026-11-05)
 
 The whole-binary analyses proposed on 2026-11-05 in the spirit of `-r`,

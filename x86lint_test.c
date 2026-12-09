@@ -8421,6 +8421,99 @@ static void check_add_cmp_test(void)
     ASSERT_FINDINGS(edge, "redundant CMP after ADD", 0);
 }
 
+// A byte AND zero-extended at once is one AND of the whole register. See
+// and_movzx_foldable.
+static void check_and_movzx_test(void)
+{
+    const char *name = "AND+MOVZX foldable";
+    // movemask & 1: one finding.
+    static const uint8_t al1[] = {
+        0x24, 0x01,                          // and al, 1
+        0x0F, 0xB6, 0xC0,                    // movzx eax, al
+        0xC3,
+    };
+    ASSERT_FINDINGS(al1, name, 1);
+
+    // Another register, a 64-bit extension: one finding.
+    static const uint8_t r9b[] = {
+        0x41, 0x80, 0xE1, 0x3C,              // and r9b, 0x3c
+        0x4D, 0x0F, 0xB6, 0xC9,              // movzx r9, r9b
+        0x4C, 0x89, 0x0F,                    // mov [rdi], r9
+        0xC3,
+    };
+    ASSERT_FINDINGS(r9b, name, 1);
+
+    // A mask from 0x80 with SF dead: one finding.
+    static const uint8_t high_dead[] = {
+        0x80, 0xE1, 0x90,                    // and cl, 0x90
+        0x0F, 0xB6, 0xC9,                    // movzx ecx, cl
+        0x89, 0x0F,                          // mov [rdi], ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(high_dead, name, 1);
+
+    // ...and with SF read: no finding.
+    static const uint8_t high_sf[] = {
+        0x80, 0xE1, 0x90,                    // and cl, 0x90
+        0x0F, 0xB6, 0xC9,                    // movzx ecx, cl
+        0x0F, 0x98, 0xC0,                    // sets al
+        0xC3,
+    };
+    ASSERT_FINDINGS(high_sf, name, 0);
+
+    // Below 0x80 the flags agree, read or not: one finding.
+    static const uint8_t low_sf[] = {
+        0x80, 0xE1, 0x10,                    // and cl, 0x10
+        0x0F, 0xB6, 0xC9,                    // movzx ecx, cl
+        0x0F, 0x98, 0xC0,                    // sets al
+        0xC3,
+    };
+    ASSERT_FINDINGS(low_sf, name, 1);
+
+    // Into another register: no finding.
+    static const uint8_t other[] = {
+        0x24, 0x01,                          // and al, 1
+        0x0F, 0xB6, 0xC8,                    // movzx ecx, al
+        0xC3,
+    };
+    ASSERT_FINDINGS(other, name, 0);
+
+    // A 16-bit extension merges: no finding.
+    static const uint8_t word[] = {
+        0x24, 0x01,                          // and al, 1
+        0x66, 0x0F, 0xB6, 0xC0,              // movzx ax, al
+        0x66, 0x89, 0x07,                    // mov [rdi], ax
+        0xC3,
+    };
+    ASSERT_FINDINGS(word, name, 0);
+
+    // A high byte: no finding.
+    static const uint8_t high_byte[] = {
+        0x80, 0xE4, 0x01,                    // and ah, 1
+        0x0F, 0xB6, 0xC4,                    // movzx eax, ah
+        0xC3,
+    };
+    ASSERT_FINDINGS(high_byte, name, 0);
+
+    // An edge enters at the MOVZX: no finding.
+    static const uint8_t edge[] = {
+        0x85, 0xF6,                          // 0: test esi, esi
+        0x74, 0x02,                          // 2: je 6
+        0x24, 0x01,                          // 4: and al, 1
+        0x0F, 0xB6, 0xC0,                    // 6: movzx eax, al
+        0xC3,
+    };
+    ASSERT_FINDINGS(edge, name, 0);
+
+    // 0xff is the extension alone: not this finding.
+    static const uint8_t ff[] = {
+        0x24, 0xFF,                          // and al, 0xff
+        0x0F, 0xB6, 0xC0,                    // movzx eax, al
+        0xC3,
+    };
+    ASSERT_FINDINGS(ff, name, 0);
+}
+
 // BSF/BSR keep their destination on a zero source, a true input; where a
 // CMOVZ or a JZ/JNZ visibly replaces the zero case, XOR dst, dst first
 // removes it. See bsf_false_dep.
@@ -13906,6 +13999,7 @@ int main(int argc, char *argv[])
     check_store_forwarding_test();
     check_extend_to_r16_test();
     check_bsf_dep_test();
+    check_and_movzx_test();
     check_cmov_mov_test();
     check_cmov_be_compare_test();
     check_oversized_vex_displacement_test();

@@ -63,6 +63,26 @@ argue for or against each, live in [TODO.md](TODO.md).
   consumer. A 32-bit ADD is excluded, since it truncates the sum and
   zero-extends where the 64-bit addressing mode would not
 
+## AND+MOVZX foldable
+
+* `2401 0FB6C0` (AND AL, 1; MOVZX EAX, AL) instead of `83E001` (AND EAX,
+  1). The mask has no bits above 7, so ANDing the whole register leaves
+  the masked byte zero-extended, one instruction and two bytes fewer (a
+  mask from 0x80 takes the imm32 form: one instruction either way, the
+  same length). LLVM [#120389](https://github.com/llvm/llvm-project/issues/120389),
+  fixed after LLVM 23 branched
+* The flags agree but for SF, which the byte AND takes from bit 7 and the
+  wide one from a zero bit: identical for a mask below 0x80, and from 0x80
+  SF must be dead. One register throughout, the extension to 32 or 64
+  bits, never a high byte, and no edge entering at the MOVZX. Masks of 0
+  and 0xff are left to the zero idiom and the extension alone
+* Measured on 2026-12-08 over the 7,403-file Fedora 45 corpus: 6,749 in
+  107 files, 6,594 of them with a mask below 0x80, and almost all
+  LLVM-compiled: 3,579 in 29 clang-built files (Chromium 295, about 250 in
+  each libclang-cpp), Mozilla's clang and Rust build of Firefox 684 in
+  crashhelper and 505 in libxul, WebKitGTK 226 each. Fedora's GCC-built
+  libxul has 151, from its Rust
+
 ## AVX-SSE transition
 
 * `C5F458C2 0F28DC` (VADDPS YMM0, YMM1, YMM2; MOVAPS XMM3, XMM4) -- a

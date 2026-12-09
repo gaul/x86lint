@@ -12840,6 +12840,71 @@ static bool shr_extension_foldable(const uint8_t *inst, size_t len,
            !flags_live_after(inst, len, after, differ);
 }
 
+// A byte AND zero-extended at once:
+//
+//   and al, 1 ; movzx eax, al      ->  and eax, 1
+//   and cl, 0x3c ; movzx ecx, cl   ->  and ecx, 0x3c
+//
+// LLVM #120389. The mask has no bits above 7, so ANDing the whole register
+// with it leaves the masked byte zero-extended, which is what the pair
+// computes, in one instruction and two bytes fewer (the imm8 form
+// sign-extends, so a mask from 0x80 takes the imm32 form, one instruction
+// either way). The flags agree but for SF, which the byte AND takes from
+// bit 7 and the wide AND from a bit that is zero: identical below 0x80, and
+// from 0x80 SF must be dead. CF and OF are zero after both, ZF and PF come
+// from the same byte, AF is undefined after both.
+//
+// One register throughout, the extension to 32 or 64 bits (a 16-bit one
+// merges) and never from AH-style high bytes, which the wide AND cannot
+// name. A mask of 0xff is left to the extension alone and a mask of 0 to
+// the zero idiom, the rewrites the other checks would then ask for. No edge
+// may enter at the MOVZX, which goes.
+static bool and_movzx_foldable(const uint8_t *inst, size_t len,
+                               const uint8_t *branch_targets,
+                               size_t ext_offset,
+                               const xed_decoded_inst_t *and8)
+{
+    if (xed_decoded_inst_get_iclass(and8) != XED_ICLASS_AND ||
+        xed_decoded_inst_number_of_memory_operands(and8) != 0 ||
+        xed_decoded_inst_get_operand_width(and8) != 8 ||
+        !xed_operand_values_has_immediate(
+            xed_decoded_inst_operands_const(and8)) ||
+        ext_offset >= len) {
+        return false;
+    }
+    xed_reg_enum_t b = xed_decoded_inst_get_reg(and8, XED_OPERAND_REG0);
+    if (xed_reg_class(b) != XED_REG_CLASS_GPR ||
+        b == XED_REG_AH || b == XED_REG_BH || b == XED_REG_CH ||
+        b == XED_REG_DH) {
+        return false;
+    }
+    unsigned imm = (unsigned) xed_decoded_inst_get_unsigned_immediate(and8) &
+        0xffu;
+    if (imm == 0 || imm == 0xff) {
+        return false;
+    }
+    xed_reg_enum_t r = xed_get_largest_enclosing_register(b);
+    xed_decoded_inst_t ext;
+    decode_init(&ext);
+    if (xed_decode(&ext, inst + ext_offset, len - ext_offset) !=
+            XED_ERROR_NONE ||
+        xed_decoded_inst_get_iclass(&ext) != XED_ICLASS_MOVZX ||
+        xed_decoded_inst_number_of_memory_operands(&ext) != 0 ||
+        xed_decoded_inst_get_reg(&ext, XED_OPERAND_REG1) != b) {
+        return false;
+    }
+    xed_reg_enum_t a = xed_decoded_inst_get_reg(&ext, XED_OPERAND_REG0);
+    if (xed_get_largest_enclosing_register(a) != r ||
+        xed_get_register_width_bits64(a) < 32) {
+        return false;
+    }
+    if (branch_target_in(branch_targets, ext_offset, ext_offset + 1)) {
+        return false;
+    }
+    size_t after = ext_offset + xed_decoded_inst_get_length(&ext);
+    return imm < 0x80 || !flags_live_after(inst, len, after, FLAG_SF);
+}
+
 // Advisory: a load that store-to-load forwarding cannot serve.
 //
 //   mov [rsp+0x10], rdx ; mov [rsp+0x8], rax ; movups xmm0, [rsp+0x8]
@@ -17876,6 +17941,17 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         if (offset != deleted_at &&
             shr_extension_foldable(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "SHR+zero-extension foldable", offset, &xedd,
+                inst + offset);
+            ++errors;
+            deleted_at = next;
+        }
+
+        // Multi-instruction peephole: and r8, imm ; movzx r32, r8 is and
+        // r32, imm. Reported against the AND; the MOVZX goes. See
+        // and_movzx_foldable.
+        if (offset != deleted_at &&
+            and_movzx_foldable(inst, len, branch_targets, next, &xedd)) {
+            emit_finding(&sink, "AND+MOVZX foldable", offset, &xedd,
                 inst + offset);
             ++errors;
             deleted_at = next;

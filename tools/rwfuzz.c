@@ -1169,7 +1169,21 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 28)) {
+    switch (rnd(&g->rng, 29)) {
+    case 28: { // AND r8, imm ; MOVZX r32/r64, r8, now and then SF read
+        // Masks below and above 0x80, and now and then the extension into
+        // another register or at 16 bits, which keeps the merge.
+        int m = chance(&g->rng, 70) ? 1 + (int) rnd(&g->rng, 0x7e)
+                                    : 0x80 + (int) rnd(&g->rng, 0x7f);
+        ADD("and %s, %d", gpr(r, 8), m);
+        int d = chance(&g->rng, 10) ? s : r;
+        int dw = chance(&g->rng, 10) ? 16 : chance(&g->rng, 30) ? 64 : 32;
+        ADD("movzx %s, %s", gpr(d, dw), gpr(r, 8));
+        if (chance(&g->rng, 40)) {
+            ADD("sets %s", gpr(body_reg(g), 8));
+        }
+        break;
+    }
     case 27: { // SHR r64, k ; MOVZX r32, r8/r16 or AND r, 2^(32-k)-1
         int k;
         switch (rnd(&g->rng, 3)) {
@@ -5810,6 +5824,30 @@ static bool rw_shr_ext(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// and r8, imm ; movzx r32, r8 -> and r32, imm.
+static bool rw_and_movzx(const struct view *v, int i, struct prog *out,
+                         char *why, size_t whylen)
+{
+    struct ins a, e;
+    ins_parse(itext(v, i), &a);
+    int r, bits, j = next_insn(v, i);
+    int64_t x;
+    if (strcmp(a.mn, "and") != 0 || a.nop != 2 || !reg_op(a.op[0], &r, &bits) ||
+        bits != 8 || !imm_parse(a.op[1], &x) || j < 0) {
+        FAIL("not AND r8, imm then an instruction");
+    }
+    ins_parse(itext(v, j), &e);
+    int er, ebits;
+    if (strcmp(e.mn, "movzx") != 0 || !reg_op(e.op[0], &er, &ebits) ||
+        er != r) {
+        FAIL("`%s` is not an extension of the masked register", itext(v, j));
+    }
+    item_set(&out->it[i], "and %s, %" PRIu64, gpr(r, 32),
+             (uint64_t) x & 0xff);
+    delete_item(out, j);
+    return true;
+}
+
 // mov a, b ; and a, X -> test b, X (test X, b for a memory X).
 static bool rw_mov_and_test(const struct view *v, int i, struct prog *out,
                             char *why, size_t whylen)
@@ -6051,6 +6089,7 @@ static const struct kind KINDS[] = {
     {"MOV+AND foldable to TEST", rw_mov_and_test, MODE_FLAGS},
     {"CMOV+MOV foldable", rw_cmov_mov, MODE_FLAGS},
     {"SHR+zero-extension foldable", rw_shr_ext, MODE_FLAGS},
+    {"AND+MOVZX foldable", rw_and_movzx, MODE_FLAGS},
     {"suboptimal BE/A compare", rw_cmov_be, MODE_FLAGS},
     {"redundant TEST after SETcc", rw_setcc_test, MODE_FLAGS},
     {"suboptimal SETcc inversion", rw_setcc_xor, MODE_FLAGS},

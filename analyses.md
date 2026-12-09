@@ -1610,6 +1610,28 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   (MOV EAX, EAX for 32 -> 64). Fires when the low remainder is 8/16/32 bits
   and the second shift's flags are dead (gated by flag liveness)
 
+## SHR+zero-extension foldable
+
+* `48C1EF18 400FB6FF` (SHR RDI, 24; MOVZX EDI, DIL) instead of `C1EF18`
+  (SHR EDI, 24). Keeping the low 32-k bits of a 64-bit shift by k keeps
+  bits k..31 of the original, which is what the 32-bit shift leaves, and
+  it zero-extends. The extension may be MOVZX of the low byte (k = 24) or
+  word (k = 16), or AND with 2^(32-k)-1 at any k from 1 to 31 (`shr rax,
+  21 ; and eax, 0x7ff`). GCC [PR127883](https://gcc.gnu.org/PR127883),
+  fixed for GCC 17
+* Everything names one register, the extension at 32 or 64 bits and never
+  from AH-style high bytes. The flags differ where the values do: after
+  MOVZX they are the 64-bit shift's, whose ZF (and OF for k = 1) the 32-bit
+  shift does not share, and after AND, CF and OF are 0 where the shift sets
+  them. Those flags must be dead, which any Jcc keeps live. No edge may
+  enter at the extension, which goes
+* Measured on 2026-12-08 over the 7,403-file Fedora 45 corpus: 931 in 142
+  files, 7 of them in clang-built ones. PyPy's two builds have about 105
+  each (`shr rax, 21 ; and eax, 0x7ff`, a hash-table index), Mesa 53 in
+  libgallium and 29 in the Intel Vulkan driver, Fedora's libxul 27, and
+  QEMU, Ghostscript and GRUB about 22 each. The census in
+  `tools/shapescan` counts 1,171 by treating the flags as dead at a call
+
 ## split compare/branch pair
 
 * `39D8 89F2 7405` (CMP EAX, EBX; MOV EDX, ESI; JZ) -- a compare and its

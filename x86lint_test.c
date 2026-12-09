@@ -8418,6 +8418,129 @@ static void check_add_cmp_test(void)
     ASSERT_FINDINGS(edge, "redundant CMP after ADD", 0);
 }
 
+// Multi-instruction peephole: shr r64, k ; movzx r32, r8/r16 (or and r,
+// 2^(32-k)-1) is shr r32, k. A flag write after the pair kills the flags.
+static void check_shr_extension_test(void)
+{
+    const char *name = "SHR+zero-extension foldable";
+    // shr rdi, 24 ; movzx edi, dil: fires.
+    static const uint8_t byte[] = {
+        0x48, 0xC1, 0xEF, 0x18,              // 0: shr rdi, 24
+        0x40, 0x0F, 0xB6, 0xFF,              // 4: movzx edi, dil
+        0x83, 0xC7, 0x02,                    // 8: add edi, 2
+        0x89, 0xF8,                          // 11: mov eax, edi
+        0xC3,
+    };
+    ASSERT_FINDINGS(byte, name, 1);
+
+    // shr rax, 16 ; movzx eax, ax: fires.
+    static const uint8_t word[] = {
+        0x48, 0xC1, 0xE8, 0x10,              // 0: shr rax, 16
+        0x0F, 0xB7, 0xC0,                    // 4: movzx eax, ax
+        0x83, 0xC0, 0x02,                    // 7: add eax, 2
+        0xC3,
+    };
+    ASSERT_FINDINGS(word, name, 1);
+
+    // shr rsi, 20 ; and esi, 0xfff: fires.
+    static const uint8_t and12[] = {
+        0x48, 0xC1, 0xEE, 0x14,              // 0: shr rsi, 20
+        0x81, 0xE6, 0xFF, 0x0F, 0x00, 0x00,  // 4: and esi, 0xfff
+        0x83, 0xC6, 0x02,                    // 10: add esi, 2
+        0x89, 0xF0,                          // 13: mov eax, esi
+        0xC3,
+    };
+    ASSERT_FINDINGS(and12, name, 1);
+
+    // shr rcx, 24 ; and ecx, 0xff: fires, and the AND it deletes takes no
+    // "suboptimal AND immediate" of its own.
+    static const uint8_t and8[] = {
+        0x48, 0xC1, 0xE9, 0x18,              // 0: shr rcx, 24
+        0x81, 0xE1, 0xFF, 0x00, 0x00, 0x00,  // 4: and ecx, 0xff
+        0x83, 0xC1, 0x02,                    // 10: add ecx, 2
+        0x89, 0xC8,                          // 13: mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(and8, name, 1);
+
+    // A SETB after the MOVZX reads CF, which both shifts set alike: fires.
+    static const uint8_t setb_movzx[] = {
+        0x48, 0xC1, 0xE9, 0x18,              // 0: shr rcx, 24
+        0x0F, 0xB6, 0xC9,                    // 4: movzx ecx, cl
+        0x0F, 0x92, 0xC0,                    // 7: setb al
+        0xC3,
+    };
+    ASSERT_FINDINGS(setb_movzx, name, 1);
+
+    // A SETE after the MOVZX reads the 64-bit shift's ZF: no finding.
+    static const uint8_t sete_movzx[] = {
+        0x48, 0xC1, 0xE9, 0x18,              // 0: shr rcx, 24
+        0x0F, 0xB6, 0xC9,                    // 4: movzx ecx, cl
+        0x0F, 0x94, 0xC0,                    // 7: sete al
+        0xC3,
+    };
+    ASSERT_FINDINGS(sete_movzx, name, 0);
+
+    // A JE after the MOVZX reads the 64-bit shift's ZF: no finding.
+    static const uint8_t je_movzx[] = {
+        0x48, 0xC1, 0xE9, 0x18,              // 0: shr rcx, 24
+        0x0F, 0xB6, 0xC9,                    // 4: movzx ecx, cl
+        0x74, 0x01,                          // 7: je 10
+        0xC3,                                // 9: ret
+        0xC3,                                // 10: ret
+    };
+    ASSERT_FINDINGS(je_movzx, name, 0);
+
+    // A JB after the AND reads the AND's CF of 0 (and any Jcc counts as a
+    // reader): no finding.
+    static const uint8_t jb_and[] = {
+        0x48, 0xC1, 0xE9, 0x14,              // 0: shr rcx, 20
+        0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00,  // 4: and ecx, 0xfff
+        0x72, 0x01,                          // 10: jb 13
+        0xC3,                                // 12: ret
+        0xC3,                                // 13: ret
+    };
+    ASSERT_FINDINGS(jb_and, name, 0);
+
+    // 20 + 8 is not 32: no finding.
+    static const uint8_t short_k[] = {
+        0x48, 0xC1, 0xEA, 0x14,              // 0: shr rdx, 20
+        0x0F, 0xB6, 0xD2,                    // 4: movzx edx, dl
+        0x83, 0xC2, 0x02,                    // 7: add edx, 2
+        0xC3,
+    };
+    ASSERT_FINDINGS(short_k, name, 0);
+
+    // The extension writes another register: no finding.
+    static const uint8_t other[] = {
+        0x48, 0xC1, 0xEF, 0x18,              // 0: shr rdi, 24
+        0x40, 0x0F, 0xB6, 0xC7,              // 4: movzx eax, dil
+        0x83, 0xC0, 0x02,                    // 8: add eax, 2
+        0xC3,
+    };
+    ASSERT_FINDINGS(other, name, 0);
+
+    // AH is bits 8-15, not the low byte: no finding.
+    static const uint8_t high[] = {
+        0x48, 0xC1, 0xE8, 0x18,              // 0: shr rax, 24
+        0x0F, 0xB6, 0xC4,                    // 4: movzx eax, ah
+        0x83, 0xC0, 0x02,                    // 7: add eax, 2
+        0xC3,
+    };
+    ASSERT_FINDINGS(high, name, 0);
+
+    // A loop's back edge enters at the MOVZX: no finding.
+    static const uint8_t edge[] = {
+        0x48, 0xC1, 0xE9, 0x18,              // 0: shr rcx, 24
+        0x0F, 0xB6, 0xC9,                    // 4: movzx ecx, cl
+        0x83, 0xC1, 0x02,                    // 7: add ecx, 2
+        0xFF, 0xCE,                          // 10: dec esi
+        0x75, 0xF6,                          // 12: jne 4
+        0xC3,
+    };
+    ASSERT_FINDINGS(edge, name, 0);
+}
+
 // Multi-instruction peephole: mov m, 1 ; shl m, cl ; or x, m with the mask
 // and the flags dead is bts x, rcx. The fixtures kill the mask with a MOV
 // and the flags with an XOR.
@@ -13431,6 +13554,7 @@ int main(int argc, char *argv[])
     check_bts_test();
     check_add_cmp_test();
     check_mov_and_test_test();
+    check_shr_extension_test();
     check_cmov_mov_test();
     check_cmov_be_compare_test();
     check_oversized_vex_displacement_test();

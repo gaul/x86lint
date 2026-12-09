@@ -101,6 +101,7 @@ with the corpus populations that argue for or against each, live in
 | [redundant TEST after shift](analyses.md#redundant-test-after-shift) | branch on the shift's flags directly |
 | [redundant TEST immediate](analyses.md#redundant-test-immediate) | `TEST reg, reg` |
 | [shift pair foldable into extend](analyses.md#shift-pair-foldable-into-extend) | `MOVSX`/`MOVZX` |
+| [SHR+zero-extension foldable](analyses.md#shrzero-extension-foldable) | `SHR r32, k` alone, when the extension keeps just the bits a 32-bit shift leaves |
 | [split compare/branch pair](analyses.md#split-comparebranch-pair) | move the instruction between a `CMP`/`TEST` and its `Jcc` above the compare, so the pair fuses |
 | [store of a value the slot already holds](analyses.md#store-of-a-value-the-slot-already-holds) | delete the frame-slot store; the slot already holds those bytes |
 | [rematerialized constant](analyses.md#rematerialized-constant) | `MOV rD, rS`; needs `-t skylake` or `-t zen` |

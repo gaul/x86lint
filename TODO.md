@@ -2991,10 +2991,12 @@ swept over the same 7,403 files (1.14 billion instructions, six minutes).
 * **SHR then extend is GCC 16 code exactly as the PR describes.** PyPy's
   JIT support has 209 (`shr rax, 21 ; and eax, 0x7ff`), Mesa 90 in
   libgallium, capstone 65, Go 42. Local, flag-gated, 3-4 bytes and a uop
-  a site. **Worth a check.**
+  a site. **Worth a check.** **Shipped** as "SHR+zero-extension foldable"
+  (2026-12-08): 931 in 142 files, PyPy 209; any Jcc keeps the flags live.
 * **MOVZX/MOVSX r16** realizes 945 in 216 files (libxul 68, FFmpeg 55,
-  Qt 44), a byte and a partial-register merge each. It needs liveness of
-  bits 16-63 rather than of the register, which x86lint does not have.
+  Qt 44), a byte and a partial-register merge each. It needs bits 16-63
+  dead rather than the register, the walk "merging narrow move" already
+  makes for an 8- or 16-bit MOV, so it would extend that check.
 * **BSR/BSF** is provable only where the zero case is visibly replaced:
   Mesa's `ffs` (`bsf ecx, r12d ; cmove ecx, edi`), 1,371 sites. The other
   28,293 rely on C leaving a zero source undefined, which GCC knows and a

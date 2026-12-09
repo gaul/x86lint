@@ -12747,6 +12747,99 @@ static bool shifted_bit_foldable(const uint8_t *inst, size_t len,
            !flags_live_after(inst, len, end, FLAG_ARITH);
 }
 
+// Multi-instruction peephole: a 64-bit right shift whose result is then cut
+// to the bits a 32-bit shift would have left is that 32-bit shift alone:
+//
+//   shr rdi, 24 ; movzx edi, dil        ->   shr edi, 24
+//   shr rax, 21 ; and eax, 0x7ff        ->   shr eax, 21
+//
+// GCC #127883. `shr` is the decoded instruction ending at `ext_offset`; the
+// caller reports against it, the instruction that changes, and the
+// extension is the one that goes.
+//
+// Soundness. With k the count and keep = 32 - k, SHR r64, k leaves bits
+// k..63 of r in bits 0..63-k, and keeping its low `keep` bits leaves bits
+// k..31 zero-extended. SHR r32, k leaves bits k..31 of r's low half,
+// zero-extended to 64 bits. So:
+//
+// * the shift is a register SHR at 64 bits by an immediate k in 1..31
+//   (taken modulo 64, as the CPU does);
+// * the extension names r alone: MOVZX into r at 32 or 64 bits from r's
+//   low byte (k = 24) or word (k = 16), never AH-style high bytes, or AND
+//   of r at 32 or 64 bits with exactly 2^keep - 1;
+// * the flags differ where the values do: after the MOVZX they are the
+//   64-bit shift's, whose ZF (and OF for k = 1) is not the 32-bit shift's,
+//   while CF, SF (0) and PF (bits k..k+7 either way) agree; after the AND,
+//   CF and OF are 0 where the 32-bit shift sets CF to bit k-1 and OF, for
+//   k = 1, to bit 31. Those flags must be dead (flags_live_after);
+// * no direct edge enters at the extension, which the rewrite deletes.
+static bool shr_extension_foldable(const uint8_t *inst, size_t len,
+                                   const uint8_t *branch_targets,
+                                   size_t ext_offset,
+                                   const xed_decoded_inst_t *shr)
+{
+    if (xed_decoded_inst_get_iclass(shr) != XED_ICLASS_SHR ||
+        xed_decoded_inst_number_of_memory_operands(shr) != 0 ||
+        xed_decoded_inst_get_operand_width(shr) != 64 ||
+        !xed_operand_values_has_immediate(xed_decoded_inst_operands_const(shr)) ||
+        ext_offset >= len) {
+        return false;
+    }
+    xed_reg_enum_t r = xed_decoded_inst_get_reg(shr, XED_OPERAND_REG0);
+    unsigned k = xed_decoded_inst_get_unsigned_immediate(shr) & 63;
+    if (xed_reg_class(r) != XED_REG_CLASS_GPR || k == 0 || k >= 32) {
+        return false;
+    }
+    unsigned keep = 32 - k;
+    xed_decoded_inst_t ext;
+    decode_init(&ext);
+    if (xed_decode(&ext, inst + ext_offset, len - ext_offset) !=
+            XED_ERROR_NONE ||
+        xed_decoded_inst_number_of_memory_operands(&ext) != 0) {
+        return false;
+    }
+    xed_reg_enum_t a = xed_decoded_inst_get_reg(&ext, XED_OPERAND_REG0);
+    if (xed_get_largest_enclosing_register(a) != r ||
+        xed_get_register_width_bits64(a) < 32) {
+        return false;
+    }
+    uint32_t differ;
+    switch (xed_decoded_inst_get_iclass(&ext)) {
+    case XED_ICLASS_MOVZX: {
+        xed_reg_enum_t b = xed_decoded_inst_get_reg(&ext, XED_OPERAND_REG1);
+        if (xed_get_largest_enclosing_register(b) != r ||
+            xed_get_register_width_bits64(b) != keep ||
+            b == XED_REG_AH || b == XED_REG_BH || b == XED_REG_CH ||
+            b == XED_REG_DH) {
+            return false;
+        }
+        differ = FLAG_ZF | FLAG_OF;
+        break;
+    }
+    case XED_ICLASS_AND: {
+        if (!xed_operand_values_has_immediate(
+                xed_decoded_inst_operands_const(&ext))) {
+            return false;
+        }
+        uint64_t imm =
+            (uint64_t) xed_decoded_inst_get_signed_immediate(&ext);
+        if (xed_get_register_width_bits64(a) == 32) {
+            imm &= 0xffffffffu;
+        }
+        if (imm != ((uint64_t) 1 << keep) - 1) {
+            return false;
+        }
+        differ = FLAG_CF | FLAG_OF;
+        break;
+    }
+    default:
+        return false;
+    }
+    size_t after = ext_offset + xed_decoded_inst_get_length(&ext);
+    return !branch_target_in(branch_targets, ext_offset, ext_offset + 1) &&
+           !flags_live_after(inst, len, after, differ);
+}
+
 // Multi-instruction peephole (three instructions). setcc X ; test X, X ; je/jne
 // materializes a condition into a byte register and then branches on that
 // register -- but SETcc writes no flags, so the flags the branch needs are the
@@ -16852,12 +16945,13 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
     // advice already accounts for.
     size_t bzhi_not_offset = SIZE_MAX;
 
-    // The offset of a CMP that an earlier window already reported deleting
-    // ("redundant CMP after SUB" or "after ADD"), whose own rewrites -- a
-    // shorter encoding, swapped operands, a TEST -- are then moot. The
-    // window is dispatched at its first instruction, so it always runs
-    // before the loop reaches the CMP.
-    size_t deleted_cmp = SIZE_MAX;
+    // The offset of an instruction that an earlier window already reported
+    // deleting -- the CMP of "redundant CMP after SUB" or "after ADD", the
+    // extension of "SHR+zero-extension foldable" -- whose own rewrites (a
+    // shorter encoding, swapped operands, a TEST) are then moot. The window
+    // is dispatched at its first instruction, so it always runs before the
+    // loop reaches the deleted one.
+    size_t deleted_at = SIZE_MAX;
     // The offset of the ADD that "MOV+ADD foldable to LEA" just folded,
     // which then sets no flags for "redundant CMP after ADD" to read.
     size_t lea_add_at = SIZE_MAX;
@@ -16919,7 +17013,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
 
         size_t next = offset + xed_decoded_inst_get_length(&xedd);
         for (size_t i = 0;
-             offset != deleted_cmp && i < sizeof(checks) / sizeof(checks[0]);
+             offset != deleted_at && i < sizeof(checks) / sizeof(checks[0]);
              ++i) {
             uint32_t klass = checks[i].klass != 0 ? checks[i].klass
                                                   : X86LINT_CLASS_REWRITE;
@@ -17078,7 +17172,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // Multi-instruction peephole: a CMP or TEST kept from fusing with its
         // Jcc by one instruction that could as well run first. Reported at
         // the compare, the instruction that moves. See compare_branch_split.
-        if (offset != deleted_cmp &&
+        if (offset != deleted_at &&
             compare_branch_split(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "split compare/branch pair", offset, &xedd,
                 inst + offset);
@@ -17362,7 +17456,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // "unsigned < 1", which is "== 0" -- test reg, reg ; jz/jnz answers it
         // a byte shorter. Reported against the cmp (at `offset`). See
         // cmp_one_branch_foldable.
-        if (offset != deleted_cmp &&
+        if (offset != deleted_at &&
             cmp_one_branch_foldable(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "suboptimal CMP one", offset, &xedd,
                 inst + offset);
@@ -17372,7 +17466,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // Multi-instruction peephole: cmp x, 128 ; jb needs an imm32 where
         // cmp x, 127 ; jbe fits an imm8 (and -129 ; jbe -> -128 ; jb).
         // Reported against the cmp (at `offset`). See cmp_128_branch_foldable.
-        if (offset != deleted_cmp &&
+        if (offset != deleted_at &&
             cmp_128_branch_foldable(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "oversized CMP 128", offset, &xedd,
                 inst + offset);
@@ -17382,7 +17476,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // Multi-instruction peephole: cmp r, X ; jcc ; ... ; sub r, X
         // subtracts twice; the SUB can take the CMP's place. Reported against
         // the cmp (at `offset`). See cmp_sub_foldable.
-        if (offset != deleted_cmp &&
+        if (offset != deleted_at &&
             cmp_sub_foldable(inst, len, branch_targets, next, &xedd)) {
             emit_finding(&sink, "CMP foldable into SUB", offset, &xedd,
                 inst + offset);
@@ -17403,7 +17497,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             emit_finding(&sink, "redundant CMP after SUB", sub_cmp_offset,
                 &sub_cmp, inst + sub_cmp_offset);
             ++errors;
-            deleted_cmp = sub_cmp_offset;
+            deleted_at = sub_cmp_offset;
         }
 
         // Multi-instruction peephole: add a, X ; ... ; cmp a, X ; jb (or
@@ -17419,7 +17513,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             emit_finding(&sink, "redundant CMP after ADD", add_cmp_offset,
                 &add_cmp, inst + add_cmp_offset);
             ++errors;
-            deleted_cmp = add_cmp_offset;
+            deleted_at = add_cmp_offset;
         }
 
         // Multi-instruction peephole: mov m, 1 ; shl m, cl ; or x, m (or
@@ -17430,6 +17524,18 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             emit_finding(&sink, "missing BTS/BTR/BTC", offset, &xedd,
                 inst + offset);
             ++errors;
+        }
+
+        // Multi-instruction peephole: shr r64, k ; movzx r32, r8/r16 (or
+        // and r, 2^(32-k)-1) is shr r32, k. Reported against the shr (at
+        // `offset`), which changes; the extension goes. See
+        // shr_extension_foldable.
+        if (offset != deleted_at &&
+            shr_extension_foldable(inst, len, branch_targets, next, &xedd)) {
+            emit_finding(&sink, "SHR+zero-extension foldable", offset, &xedd,
+                inst + offset);
+            ++errors;
+            deleted_at = next;
         }
 
         // Multi-instruction peephole: mov a, b ; and a, X with a dead and
@@ -17445,7 +17551,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // SETBE/SETA, two uops on many cores, can be swapped (or take C+1)
         // so its readers ask B/AE instead. Reported against the cmp (at `offset`). See
         // cmov_be_compare_rewritable.
-        if (offset != deleted_cmp &&
+        if (offset != deleted_at &&
             cmov_be_compare_rewritable(inst, len, branch_targets, next,
                                        &xedd)) {
             emit_finding(&sink, "suboptimal BE/A compare", offset,

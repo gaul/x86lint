@@ -1169,7 +1169,36 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 27)) {
+    switch (rnd(&g->rng, 28)) {
+    case 27: { // SHR r64, k ; MOVZX r32, r8/r16 or AND r, 2^(32-k)-1
+        int k;
+        switch (rnd(&g->rng, 3)) {
+        case 0:   // the low byte: k = 24, now and then a count that misses
+            k = chance(&g->rng, 15) ? 16 + rnd(&g->rng, 15) : 24;
+            ADD("shr %s, %d", gpr(r, 64), k);
+            // Now and then a 16-bit destination, which keeps bits 16-63.
+            ADD("movzx %s, %s", gpr(r, chance(&g->rng, 20) ? 64 :
+                                       chance(&g->rng, 10) ? 16 : 32),
+                gpr(r, 8));
+            break;
+        case 1:   // the low word: k = 16
+            k = chance(&g->rng, 15) ? 8 + rnd(&g->rng, 15) : 16;
+            ADD("shr %s, %d", gpr(r, 64), k);
+            ADD("movzx %s, %s", gpr(r, 32), gpr(r, 16));
+            break;
+        default: { // AND with the remainder's mask, now and then one bit off
+            k = 1 + rnd(&g->rng, 31);
+            unsigned long mask = (1ul << (32 - k)) - 1;
+            if (chance(&g->rng, 15)) {
+                mask >>= 1;
+            }
+            ADD("shr %s, %d", gpr(r, 64), k);
+            ADD("and %s, %lu", gpr(r, chance(&g->rng, 25) ? 64 : 32), mask);
+            break;
+        }
+        }
+        break;
+    }
     case 26: { // MOV m, 1 ; SHL m, CL (or SHLX) ; OR/XOR/NOT+AND/ANDN x
         int w2 = w < 32 ? 32 : w;
         bool shlx = chance(&g->rng, 30) && __builtin_cpu_supports("bmi2");
@@ -5638,6 +5667,28 @@ static bool rw_cmov_mov(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// shr r64, k ; movzx r, r8/r16 (or and r, mask) -> shr r32, k.
+static bool rw_shr_ext(const struct view *v, int i, struct prog *out,
+                       char *why, size_t whylen)
+{
+    struct ins a, e;
+    ins_parse(itext(v, i), &a);
+    int r, bits, j = next_insn(v, i);
+    if (strcmp(a.mn, "shr") != 0 || a.nop != 2 || !reg_op(a.op[0], &r, &bits) ||
+        bits != 64 || j < 0) {
+        FAIL("not SHR r64, k then an instruction");
+    }
+    ins_parse(itext(v, j), &e);
+    int er, ebits;
+    if ((strcmp(e.mn, "movzx") != 0 && strcmp(e.mn, "and") != 0) ||
+        !reg_op(e.op[0], &er, &ebits) || er != r) {
+        FAIL("`%s` is not an extension of the shifted register", itext(v, j));
+    }
+    item_set(&out->it[i], "shr %s, %s", gpr(r, 32), a.op[1]);
+    delete_item(out, j);
+    return true;
+}
+
 // mov a, b ; and a, X -> test b, X (test X, b for a memory X).
 static bool rw_mov_and_test(const struct view *v, int i, struct prog *out,
                             char *why, size_t whylen)
@@ -5878,6 +5929,7 @@ static const struct kind KINDS[] = {
     {"redundant CMP after ADD", rw_add_cmp, MODE_FLAGS},
     {"MOV+AND foldable to TEST", rw_mov_and_test, MODE_FLAGS},
     {"CMOV+MOV foldable", rw_cmov_mov, MODE_FLAGS},
+    {"SHR+zero-extension foldable", rw_shr_ext, MODE_FLAGS},
     {"suboptimal BE/A compare", rw_cmov_be, MODE_FLAGS},
     {"redundant TEST after SETcc", rw_setcc_test, MODE_FLAGS},
     {"suboptimal SETcc inversion", rw_setcc_xor, MODE_FLAGS},

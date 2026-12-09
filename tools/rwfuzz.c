@@ -1956,12 +1956,13 @@ static void plant_fold(struct gen *g)
         break;
     }
     case 17: { // MOVZX/MOVSX into a 16-bit register, then a reader
+        // Byte sources only: clang's assembler rejects the word-source
+        // forms (movzx ax, bx), which the unit tests cover instead.
         const char *ext = chance(&g->rng, 50) ? "movzx" : "movsx";
-        int sw = chance(&g->rng, 75) ? 8 : 16;
         if (chance(&g->rng, 30)) {
-            any_mem(g, sw, a, sizeof(a));
+            any_mem(g, 8, a, sizeof(a));
         } else {
-            snprintf(a, sizeof(a), "%s", gpr(chance(&g->rng, 20) ? r : s, sw));
+            snprintf(a, sizeof(a), "%s", gpr(chance(&g->rng, 20) ? r : s, 8));
         }
         ADD("%s %s, %s", ext, gpr(r, 16), a);
         // A reader of the low word, or of more, which keeps the merge.

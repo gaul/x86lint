@@ -2937,6 +2937,71 @@ in the remainder.
     is hoisted out of the loop in the PR, which a window cannot see.
     PR60778's shift is nearly always followed by an access with a base.
 
+## GCC 17 fixes census (2026-12-08)
+
+Fixed bugs rather than open ones. A fix that landed on GCC's trunk after
+GCC 16 branched states a reviewed rewrite whose unrewritten shape should
+still be in code built by GCC 16, which is the Fedora 45 corpus. On
+2026-12-08 GCC's Bugzilla had 4,803 `missed-optimization` bugs resolved
+FIXED, 1,137 of them naming x86, and 46 of those with a GCC 17 milestone.
+
+- 23 are "[17 Regression]": introduced and fixed during GCC 17
+  development, so never in GCC 16's output.
+- 14 more have no machine-code shape a window can show: vectorizer and
+  cost-model changes and SPEC slowdowns (PR58497, PR100173, PR123603,
+  PR125660, PR126328), wrong code (PR91861), internals
+  (PR125100), interrupt-handler spills (PR124798), atomics routed through
+  libatomic (PR94649, PR104688), memset and memmove expansion (PR125865,
+  PR125968), `<=>` on `__int128` (PR128327) and a select canonicalization
+  (PR112900).
+- PR31889 merges duplicate return paths, which GCC duplicates on purpose at
+  -O2; it is a size question only. PR93006 (`dec ; cmp -1 ; je`) is LLVM
+  #43757's shape, rejected above at 113 sites. PR126231 adds zero-extend
+  patterns for AVX-512 conversions, which "redundant zero-extension"
+  already reports.
+
+The other six became candidates in `tools/shapescan.c` (the
+"2026-12-08: ... fixed for GCC 17" block, run with `-c GCC17`), each
+checked against an assembled control with firing and refused cases, and
+swept over the same 7,403 files (1.14 billion instructions, six minutes).
+
+| PR | shape | rewrite | shape | realized (files) | clang-built | main refusals |
+| --- | --- | --- | --- | --- | --- | --- |
+| [99668](https://gcc.gnu.org/PR99668) | a load that overlaps a store made through the same base in the last ten instructions but is not inside the youngest store it overlaps | rebuild the value in registers | 269,512 | **72,627** (1,026) | 41,389 | part of the load stored before the window 103,973; an immediate store feeds it 92,912 |
+| [128662](https://gcc.gnu.org/PR128662) | `BSR`/`BSF` whose destination its predecessor did not write | `XOR dst, dst` first | 33,894 | 1,371 (65) | 130 | nothing shows the zero case replaced 28,293; an edge at the scan 3,967 |
+| [127883](https://gcc.gnu.org/PR127883) | `SHR r64, k ; MOVZX r32, r8/r16` (or `AND r, 2^(32-k)-1`) with k + 8 or 16 = 32 | `SHR r32, k` | 1,247 | **1,171** (159) | 11 | flags live 76 |
+| [125636](https://gcc.gnu.org/PR125636) | `MOVZX`/`MOVSX r16, r/m8` | the r32 form | 6,791 | 945 (216) | 0 | bits 16-63 read afterward 5,803; reach a RET in RAX/RDX 43 |
+| [98962](https://gcc.gnu.org/PR98962) | `MOVD r, xmm ; AND/OR/XOR/BTC imm ; MOVD xmm, r` | `ANDPS`/`XORPS` with a constant | 424 | 45 (16) | 0 | the GPR read afterward 368 |
+| [125221](https://gcc.gnu.org/PR125221) | a write zeroing bits 63:32, then `POPCNT r64` of it | `POPCNT r32` | 22 | 16 (2) | 0 | R8-R15 keep the REX 6 |
+
+* **Store-forwarding stalls are the find, and mostly LLVM's.** The
+  realized sites are loads every byte of which a register store in the
+  window supplied, so they can be rebuilt in registers; 57% are in the
+  clang packages (libLLVM and libclang-cpp about 3,500 each per version,
+  Chromium 3,975). Typical: libLLVM passes a 16-byte struct by value with
+  `mov [rsp+0x3d0], r12 ; movq [rsp+0x3d8], xmm0 ; movdqu xmm0,
+  [rsp+0x3d0]`, and hashes a packed struct with an 8-byte load across a
+  4-byte and an 8-byte store. GCC has it too: glibc builds a `__float128`
+  from two GPRs (`mov [rbp-0x20], rdx ; mov [rbp-0x18], r11 ; movdqa xmm5,
+  [rbp-0x20]`) and Fedora's libxul copies a pair through the stack. GCC
+  17's fix covers only the complex-to-vector case. The whole shape is a
+  hazard a check can state soundly (the load waits for the stores to
+  retire on every core), so it fits the advisory class; the register
+  rewrite differs by width and is the hard part. **Worth a check.**
+* **SHR then extend is GCC 16 code exactly as the PR describes.** PyPy's
+  JIT support has 209 (`shr rax, 21 ; and eax, 0x7ff`), Mesa 90 in
+  libgallium, capstone 65, Go 42. Local, flag-gated, 3-4 bytes and a uop
+  a site. **Worth a check.**
+* **MOVZX/MOVSX r16** realizes 945 in 216 files (libxul 68, FFmpeg 55,
+  Qt 44), a byte and a partial-register merge each. It needs liveness of
+  bits 16-63 rather than of the register, which x86lint does not have.
+* **BSR/BSF** is provable only where the zero case is visibly replaced:
+  Mesa's `ffs` (`bsf ecx, r12d ; cmove ecx, edi`), 1,371 sites. The other
+  28,293 rely on C leaving a zero source undefined, which GCC knows and a
+  binary does not. It would extend "missing POPCNT dependency break",
+  which leaves BSF/BSR alone for exactly this reason.
+* **POPCNT narrowing and float bit operations are absent** (16 and 45).
+
 ## Candidate lenses (2026-11-05)
 
 The whole-binary analyses proposed on 2026-11-05 in the spirit of `-r`,

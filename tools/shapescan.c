@@ -61,8 +61,9 @@
 // the loaded register again, because a vector constant lives in a register
 // precisely when it is reused" is the answer, and only the breakdown says it.
 //
-// Usage: shapescan [-a] [-e NAME] [-n MAX] <binary>...
+// Usage: shapescan [-a] [-c PREFIX] [-e NAME] [-n MAX] <binary>...
 //   -a  scan every byte, not just the symbol table's function ranges
+//   -c  run only the candidates whose names start with PREFIX
 //   -e  print example sites for the candidate whose name contains NAME
 //       (an empty NAME matches every candidate)
 //   -n  cap the examples printed, per candidate and file (default 8)
@@ -3137,6 +3138,490 @@ static bool c_setc_rebuild(const uint8_t *inst, size_t len,
     return false;
 }
 
+// === 2026-12-08: GCC's x86 missed-optimization bugs fixed for GCC 17 ===
+//
+// Bugs fixed on GCC's trunk after GCC 16 branched, so the shape is still in
+// code built by GCC 16, which is the Fedora 45 corpus. Each fix's commit
+// states the rewrite; TODO.md "GCC 17 fixes" has the corpus figures.
+
+static bool is_ctl(const xed_decoded_inst_t *x)
+{
+    xed_category_enum_t cat = xed_decoded_inst_get_category(x);
+    return cat == XED_CATEGORY_CALL || cat == XED_CATEGORY_UNCOND_BR ||
+        cat == XED_CATEGORY_COND_BR || cat == XED_CATEGORY_RET ||
+        cat == XED_CATEGORY_SYSCALL || cat == XED_CATEGORY_SYSRET ||
+        cat == XED_CATEGORY_INTERRUPT;
+}
+
+static bool legacy_gpr(xed_reg_enum_t r)
+{
+    switch (fam(r)) {
+    case XED_REG_RAX: case XED_REG_RCX: case XED_REG_RDX: case XED_REG_RBX:
+    case XED_REG_RSP: case XED_REG_RBP: case XED_REG_RSI: case XED_REG_RDI:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// An instruction whose first operand is a GPR it writes, leaving bits 63:32
+// of that register zero: any 32-bit write, MOVZX to 64 bits, SHR by 32 or
+// more, AND or MOV with a non-negative 32-bit immediate.
+static bool zero_upper_writer(const xed_decoded_inst_t *d, xed_reg_enum_t *r64)
+{
+    const xed_inst_t *xi = xed_decoded_inst_inst(d);
+    if (xed_inst_noperands(xi) == 0) {
+        return false;
+    }
+    const xed_operand_t *op = xed_inst_operand(xi, 0);
+    if (xed_operand_name(op) != XED_OPERAND_REG0 || !xed_operand_written(op)) {
+        return false;
+    }
+    xed_reg_enum_t r = xed_decoded_inst_get_reg(d, XED_OPERAND_REG0);
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(d);
+    if (xed_reg_class(r) != XED_REG_CLASS_GPR || ic == XED_ICLASS_BSF ||
+        ic == XED_ICLASS_BSR || ic == XED_ICLASS_CMPXCHG) {
+        return false;
+    }
+    unsigned w = xed_get_register_width_bits64(r);
+    bool ok = w == 32;
+    if (w == 64) {
+        int64_t s = has_imm(d) ? xed_decoded_inst_get_signed_immediate(d) : -1;
+        ok = ic == XED_ICLASS_MOVZX ||
+            (ic == XED_ICLASS_SHR && has_imm(d) &&
+             (xed_decoded_inst_get_unsigned_immediate(d) & 63) >= 32) ||
+            ((ic == XED_ICLASS_AND || ic == XED_ICLASS_MOV) && s >= 0 &&
+             s <= 0xffffffffLL);
+    }
+    *r64 = fam(r);
+    return ok;
+}
+
+// PR125221. A write that leaves bits 63:32 of rX zero, then within eight
+// instructions of straight-line code POPCNT r64, rX: POPCNT r32, eX counts
+// the same bits and sets the same ZF, one byte shorter (no REX.W).
+static bool c_popcnt_narrow(const uint8_t *inst, size_t len,
+                            const uint8_t *targets, size_t offset, size_t next,
+                            const xed_decoded_inst_t *d, const char **why)
+{
+    (void) offset;
+    xed_reg_enum_t r;
+    if (!zero_upper_writer(d, &r)) {
+        return false;
+    }
+    size_t off = next;
+    for (int step = 0; step < 8 && off < len; ++step) {
+        xed_decoded_inst_t x;
+        if (!decode_at(inst, len, off, &x) || is_ctl(&x)) {
+            return false;
+        }
+        size_t after = off + xed_decoded_inst_get_length(&x);
+        if (xed_decoded_inst_get_iclass(&x) == XED_ICLASS_POPCNT &&
+            reg_only(&x) && xed_decoded_inst_get_operand_width(&x) == 64 &&
+            xed_decoded_inst_get_reg(&x, XED_OPERAND_REG1) == r) {
+            if (branch_target_in(targets, next, after)) {
+                REFUSE("an edge enters before the POPCNT");
+            }
+            if (!legacy_gpr(r) ||
+                !legacy_gpr(xed_decoded_inst_get_reg(&x, XED_OPERAND_REG0))) {
+                REFUSE("R8-R15 keep the REX prefix");
+            }
+            return true;
+        }
+        if (inst_writes_reg64(&x, r)) {
+            return false;
+        }
+        off = after;
+    }
+    return false;
+}
+
+// PR127883. SHR r64, k ; MOVZX r32, r8/r16 (or AND r, 2^(32-k)-1) on the
+// same register, with k + 8 or k + 16 = 32: SHR r32, k alone leaves the same
+// value, the 32-bit shift zero-extending. The pair's flags differ from the
+// lone shift's except CF, so the rest must be dead.
+static bool c_shr_zext(const uint8_t *inst, size_t len, const uint8_t *targets,
+                       size_t offset, size_t next, const xed_decoded_inst_t *d,
+                       const char **why)
+{
+    (void) offset;
+    if (xed_decoded_inst_get_iclass(d) != XED_ICLASS_SHR || !reg_only(d) ||
+        !has_imm(d) || xed_decoded_inst_get_operand_width(d) != 64) {
+        return false;
+    }
+    xed_reg_enum_t r = fam(xed_decoded_inst_get_reg(d, XED_OPERAND_REG0));
+    unsigned k = xed_decoded_inst_get_unsigned_immediate(d) & 63;
+    if (k == 0 || k >= 32) {
+        return false;
+    }
+    unsigned keep = 32 - k;
+    xed_decoded_inst_t t;
+    if (!decode_at(inst, len, next, &t) || !reg_only(&t)) {
+        return false;
+    }
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&t);
+    xed_reg_enum_t a = xed_decoded_inst_get_reg(&t, XED_OPERAND_REG0);
+    if (fam(a) != r) {
+        return false;
+    }
+    uint32_t keep_flags = FLAG_CF;
+    if (ic == XED_ICLASS_MOVZX) {
+        xed_reg_enum_t b = xed_decoded_inst_get_reg(&t, XED_OPERAND_REG1);
+        if (fam(b) != r || xed_get_register_width_bits64(a) < 32 ||
+            xed_get_register_width_bits64(b) != keep) {
+            return false;
+        }
+        if (b == XED_REG_AH || b == XED_REG_BH || b == XED_REG_CH ||
+            b == XED_REG_DH) {
+            return false;
+        }
+    } else if (ic == XED_ICLASS_AND && has_imm(&t)) {
+        if (eff_imm(&t) != (((uint64_t) 1 << keep) - 1) ||
+            xed_get_register_width_bits64(a) < 32) {
+            return false;
+        }
+        keep_flags = 0;              // AND clears CF, the shift sets it
+    } else {
+        return false;
+    }
+    size_t end = next + xed_decoded_inst_get_length(&t);
+    if (branch_target_in(targets, next, end)) {
+        REFUSE("an edge enters at the extension");
+    }
+    if (flags_live_after_ext(inst, len, end, FLAG_ARITH & ~keep_flags, true)) {
+        REFUSE("the flags are live afterward");
+    }
+    return true;
+}
+
+// The widest read of r64's family by x: 64 for an address use, 0 for none.
+static unsigned read_width(const xed_decoded_inst_t *x, xed_reg_enum_t r64)
+{
+    const xed_inst_t *xi = xed_decoded_inst_inst(x);
+    unsigned w = 0;
+    for (unsigned i = 0; i < xed_inst_noperands(xi); ++i) {
+        const xed_operand_t *op = xed_inst_operand(xi, i);
+        xed_operand_enum_t name = xed_operand_name(op);
+        if (!xed_operand_is_register(name) || !xed_operand_read(op)) {
+            continue;
+        }
+        xed_reg_enum_t r = xed_decoded_inst_get_reg(x, name);
+        if (fam(r) == r64 && xed_get_register_width_bits64(r) > w) {
+            w = xed_get_register_width_bits64(r);
+        }
+    }
+    for (unsigned i = 0; i < xed_decoded_inst_number_of_memory_operands(x);
+         ++i) {
+        if (fam(xed_decoded_inst_get_base_reg(x, i)) == r64 ||
+            fam(xed_decoded_inst_get_index_reg(x, i)) == r64) {
+            w = 64;
+        }
+    }
+    return w;
+}
+
+// Whether bits 16-63 of r64 are read before a write of 32 bits or more
+// replaces them: 0 dead, 1 read, 2 reaching a RET in RAX or RDX, which
+// carry a return value of a width the binary does not say. A Jcc splits the
+// walk once; anything unknown is a read.
+static int upper16_live(const uint8_t *inst, size_t len, size_t offset,
+                        xed_reg_enum_t r64, int depth)
+{
+    for (int step = 0; step < 16 && offset < len; ++step) {
+        xed_decoded_inst_t x;
+        if (!decode_at(inst, len, offset, &x)) {
+            return 1;
+        }
+        size_t after = offset + xed_decoded_inst_get_length(&x);
+        if (read_width(&x, r64) > 16) {
+            return 1;
+        }
+        xed_category_enum_t cat = xed_decoded_inst_get_category(&x);
+        if (cat == XED_CATEGORY_RET) {
+            if (r64 == XED_REG_RAX || r64 == XED_REG_RDX) {
+                return 2;
+            }
+            return r64 == XED_REG_RCX || r64 == XED_REG_RSI ||
+                r64 == XED_REG_RDI || r64 == XED_REG_R8 ||
+                r64 == XED_REG_R9 || r64 == XED_REG_R10 ||
+                r64 == XED_REG_R11 ? 0 : 1;
+        }
+        if (cat == XED_CATEGORY_COND_BR && depth == 0) {
+            int64_t t = direct_target(&x, after, len);
+            if (t < 0) {
+                return 1;
+            }
+            int a = upper16_live(inst, len, after, r64, 1);
+            int b = upper16_live(inst, len, (size_t) t, r64, 1);
+            return a == 1 || b == 1 ? 1 : a > b ? a : b;
+        }
+        if (cat == XED_CATEGORY_UNCOND_BR && depth == 0) {
+            int64_t t = direct_target(&x, after, len);
+            if (t < 0) {
+                return 1;
+            }
+            return upper16_live(inst, len, (size_t) t, r64, 1);
+        }
+        if (is_ctl(&x)) {
+            return 1;
+        }
+        if (redefines_reg_ge32(&x, r64)) {
+            return 0;
+        }
+        offset = after;
+    }
+    return 1;
+}
+
+// PR125636. MOVZX/MOVSX r16, r/m8 writes a 16-bit register, a merge with
+// bits 16-63 and a 0x66 prefix; the r32 form does neither, and clobbers
+// those bits, so they must be dead.
+static bool c_movx16(const uint8_t *inst, size_t len, const uint8_t *targets,
+                     size_t offset, size_t next, const xed_decoded_inst_t *d,
+                     const char **why)
+{
+    (void) targets; (void) offset;
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(d);
+    if ((ic != XED_ICLASS_MOVZX && ic != XED_ICLASS_MOVSX) ||
+        xed_decoded_inst_get_operand_width(d) != 16) {
+        return false;
+    }
+    xed_reg_enum_t r = xed_decoded_inst_get_reg(d, XED_OPERAND_REG0);
+    if (xed_reg_class(r) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    int live = upper16_live(inst, len, next, fam(r), 0);
+    if (live == 2) {
+        REFUSE("bits 16-63 reach a RET in RAX/RDX");
+    }
+    if (live == 1) {
+        REFUSE("bits 16-63 are read afterward");
+    }
+    return true;
+}
+
+// A plain memory operand: one, no index, no segment override, not
+// RIP-relative, not masked.
+struct memref {
+    xed_reg_enum_t base;
+    int64_t lo, hi;
+    bool rd, wr;
+};
+
+static bool simple_mem(const xed_decoded_inst_t *x, struct memref *m)
+{
+    if (xed_decoded_inst_number_of_memory_operands(x) != 1 ||
+        xed_decoded_inst_get_index_reg(x, 0) != XED_REG_INVALID ||
+        xed_decoded_inst_get_seg_reg(x, 0) != XED_REG_INVALID ||
+        xed3_operand_get_mask(x) != 0) {
+        return false;
+    }
+    m->base = xed_decoded_inst_get_base_reg(x, 0);
+    if (m->base == XED_REG_INVALID || m->base == XED_REG_RIP ||
+        xed_reg_class(m->base) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    m->base = fam(m->base);
+    m->lo = xed_decoded_inst_get_memory_displacement(x, 0);
+    m->hi = m->lo + xed_decoded_inst_get_memory_operand_length(x, 0);
+    m->rd = xed_decoded_inst_mem_read(x, 0);
+    m->wr = xed_decoded_inst_mem_written(x, 0);
+    return m->hi > m->lo && (m->rd || m->wr);
+}
+
+// Whether a pure store's data comes from a register rather than an immediate.
+static bool stores_reg(const xed_decoded_inst_t *x)
+{
+    return !has_imm(x);
+}
+
+// PR99668. A load that overlaps a store made a few instructions earlier
+// through the same base register but is not contained in the youngest store
+// it overlaps: store forwarding fails and the load waits for the stores to
+// retire, a dozen cycles or more. Heads come in address order, so the load
+// is counted at the oldest store whose window reaches it, which sees every
+// store in that window, and remembered so the younger ones skip it.
+// Realized where every byte of the load was stored in the window from
+// registers, so the load can be rebuilt from them (two 8-byte halves:
+// UNPCKLPD, MOVLHPS, PUNPCKLQDQ or PINSRQ); the rest are stalls the
+// rewrite cannot remove locally.
+static bool c_stlf(const uint8_t *inst, size_t len, const uint8_t *targets,
+                   size_t offset, size_t next, const xed_decoded_inst_t *d,
+                   const char **why)
+{
+    static const uint8_t *seen_inst;
+    static size_t seen_load = SIZE_MAX;
+    (void) offset;
+    struct memref s;
+    if (!simple_mem(d, &s) || s.rd || !s.wr || is_ctl(d) ||
+        inst_writes_reg64(d, s.base)) {
+        return false;
+    }
+    struct { int64_t lo, hi; bool reg; } st[12];
+    int n = 0;
+    st[n].lo = s.lo; st[n].hi = s.hi; st[n].reg = stores_reg(d); ++n;
+    size_t off = next;
+    for (int step = 0; step < 10 && off < len; ++step) {
+        if (branch_target_in(targets, off, off + 1)) {
+            return false;
+        }
+        xed_decoded_inst_t x;
+        if (!decode_at(inst, len, off, &x) || is_ctl(&x)) {
+            return false;
+        }
+        size_t after = off + xed_decoded_inst_get_length(&x);
+        struct memref m;
+        bool mem = simple_mem(&x, &m) && m.base == s.base;
+        if (mem && m.rd && m.lo < s.hi && s.lo < m.hi) {
+            if (inst == seen_inst && off == seen_load) {
+                return false;           // counted at an older store
+            }
+            seen_inst = inst;
+            seen_load = off;
+            // The youngest store overlapping the load forwards it, or not.
+            int y = n - 1;
+            while (!(st[y].lo < m.hi && m.lo < st[y].hi)) {
+                --y;
+            }
+            if (m.lo >= st[y].lo && m.hi <= st[y].hi) {
+                return false;           // forwarded
+            }
+            for (int64_t b = m.lo; b < m.hi; ++b) {
+                bool got = false;
+                for (int i = n - 1; i >= 0 && !got; --i) {
+                    if (b >= st[i].lo && b < st[i].hi) {
+                        if (!st[i].reg) {
+                            REFUSE("an immediate store feeds the load");
+                        }
+                        got = true;
+                    }
+                }
+                if (!got) {
+                    REFUSE("part of the load was stored before the window");
+                }
+            }
+            return true;
+        }
+        if (inst_writes_reg64(&x, s.base)) {
+            return false;
+        }
+        if (mem && m.wr && !m.rd && n < 12) {
+            st[n].lo = m.lo; st[n].hi = m.hi; st[n].reg = stores_reg(&x); ++n;
+        }
+        off = after;
+    }
+    return false;
+}
+
+// PR98962. MOVD/MOVQ r, xmm ; a bitwise op on r with an immediate (AND, OR,
+// XOR, BTC/BTR/BTS, or ADD/SUB of the sign bit) ; MOVD/MOVQ xmm, r: ANDPS,
+// ORPS or XORPS with a constant does it without the two domain crossings.
+// The rewrite needs the constant in memory, so this is a census.
+static bool c_float_gpr_bitop(const uint8_t *inst, size_t len,
+                              const uint8_t *targets, size_t offset,
+                              size_t next, const xed_decoded_inst_t *d,
+                              const char **why)
+{
+    (void) offset;
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(d);
+    if ((ic != XED_ICLASS_MOVD && ic != XED_ICLASS_MOVQ &&
+         ic != XED_ICLASS_VMOVD && ic != XED_ICLASS_VMOVQ) || !reg_only(d)) {
+        return false;
+    }
+    xed_reg_enum_t g = xed_decoded_inst_get_reg(d, XED_OPERAND_REG0);
+    xed_reg_enum_t v = xed_decoded_inst_get_reg(d, XED_OPERAND_REG1);
+    if (!gpr_3264(g) || xed_reg_class(v) != XED_REG_CLASS_XMM) {
+        return false;
+    }
+    unsigned w = xed_get_register_width_bits64(g);
+    xed_decoded_inst_t t;
+    if (!decode_at(inst, len, next, &t) || !reg_only(&t) || !has_imm(&t) ||
+        xed_decoded_inst_get_reg(&t, XED_OPERAND_REG0) != g) {
+        return false;
+    }
+    xed_iclass_enum_t op = xed_decoded_inst_get_iclass(&t);
+    uint64_t sign = (uint64_t) 1 << (w - 1);
+    if (op != XED_ICLASS_AND && op != XED_ICLASS_OR && op != XED_ICLASS_XOR &&
+        op != XED_ICLASS_BTC && op != XED_ICLASS_BTR && op != XED_ICLASS_BTS &&
+        !((op == XED_ICLASS_ADD || op == XED_ICLASS_SUB) &&
+          eff_imm(&t) == sign)) {
+        return false;
+    }
+    size_t at = next + xed_decoded_inst_get_length(&t);
+    xed_decoded_inst_t b;
+    if (!decode_at(inst, len, at, &b) || !reg_only(&b) ||
+        xed_decoded_inst_get_iclass(&b) != ic ||
+        xed_decoded_inst_get_reg(&b, XED_OPERAND_REG1) != g ||
+        xed_reg_class(xed_decoded_inst_get_reg(&b, XED_OPERAND_REG0)) !=
+        XED_REG_CLASS_XMM) {
+        return false;
+    }
+    size_t end = at + xed_decoded_inst_get_length(&b);
+    if (branch_target_in(targets, next, end)) {
+        REFUSE("an edge enters inside the sequence");
+    }
+    if (abi_reg_live(inst, len, end, fam(g), 0)) {
+        REFUSE("the GPR is read afterward");
+    }
+    if (abi_flags_live(inst, len, end)) {
+        REFUSE("the flags are live afterward");
+    }
+    return true;
+}
+
+// PR128662. BSR/BSF leaves its destination unchanged for a zero source, so
+// the destination's last writer is an input: in a loop, a chain from one
+// iteration's scan to the next. XOR dst, dst first breaks it, and changes
+// the result only for a zero source. The head is the instruction before the
+// scan, which must not already write the destination (that is either the
+// break or a deliberate default). Realized where the zero case is visibly
+// replaced -- CMOVZ into the destination right after, or a JZ/JNZ whose zero
+// side has the destination dead; GCC 17 inserts the XOR everywhere the C
+// semantics leave a zero source undefined, which a binary cannot show.
+static bool c_bsr_dep(const uint8_t *inst, size_t len, const uint8_t *targets,
+                      size_t offset, size_t next, const xed_decoded_inst_t *d,
+                      const char **why)
+{
+    (void) offset;
+    xed_decoded_inst_t s;
+    if (is_ctl(d) || !decode_at(inst, len, next, &s)) {
+        return false;
+    }
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(&s);
+    if (ic != XED_ICLASS_BSR && ic != XED_ICLASS_BSF) {
+        return false;
+    }
+    xed_reg_enum_t r = fam(xed_decoded_inst_get_reg(&s, XED_OPERAND_REG0));
+    if (read_width(&s, r) != 0 || inst_writes_reg64(d, r)) {
+        return false;                   // a real dependency, or broken already
+    }
+    if (branch_target_in(targets, next, next + 1)) {
+        REFUSE("an edge enters at the scan");
+    }
+    size_t after = next + xed_decoded_inst_get_length(&s);
+    xed_decoded_inst_t c;
+    if (!decode_at(inst, len, after, &c)) {
+        REFUSE("nothing shows the zero case replaced");
+    }
+    xed_iclass_enum_t cc = xed_decoded_inst_get_iclass(&c);
+    size_t cend = after + xed_decoded_inst_get_length(&c);
+    if (cc == XED_ICLASS_CMOVZ &&
+        fam(xed_decoded_inst_get_reg(&c, XED_OPERAND_REG0)) == r) {
+        return true;
+    }
+    if (cc == XED_ICLASS_JZ || cc == XED_ICLASS_JNZ) {
+        int64_t t = direct_target(&c, cend, len);
+        if (t >= 0) {
+            size_t zero_side = cc == XED_ICLASS_JZ ? (size_t) t : cend;
+            if (!abi_reg_live(inst, len, zero_side, r, 0)) {
+                return true;
+            }
+            REFUSE("the zero side reads the destination");
+        }
+    }
+    REFUSE("nothing shows the zero case replaced");
+}
+
 static const struct candidate candidates[] = {
     { "CAS loop foldable into LOCK op", "LOCK OR/AND/XOR",
       w_cas, NULL },
@@ -3248,9 +3733,31 @@ static const struct candidate candidates[] = {
       c_cmp_int_min, NULL },
     { "GCC: SETB r8; ...; ADD r8, -1 (PR93990)", "delete the rebuild",
       c_setc_rebuild, NULL },
+    // 2026-12-08: GCC's x86 missed-optimization bugs fixed for GCC 17.
+    { "GCC17: zero-upper write; POPCNT r64 (PR125221)", "POPCNT r32",
+      c_popcnt_narrow, NULL },
+    { "GCC17: SHR r64, k; MOVZX/AND to 32-k bits (PR127883)", "SHR r32, k",
+      c_shr_zext, NULL },
+    { "GCC17: MOVZX/MOVSX r16, r/m8 (PR125636)", "the r32 form",
+      c_movx16, NULL },
+    { "GCC17: load spanning younger stores (PR99668)",
+      "rebuild the value in registers", c_stlf, NULL },
+    { "GCC17: MOVD r, xmm; bitop imm; MOVD xmm, r (PR98962)",
+      "ANDPS/ORPS/XORPS with a constant", c_float_gpr_bitop, NULL },
+    { "GCC17: BSR/BSF with a stale destination (PR128662)",
+      "XOR dst, dst first", c_bsr_dep, NULL },
 };
 
 #define NCAND (sizeof(candidates) / sizeof(candidates[0]))
+
+// With -c, only the candidates whose names start with this prefix run.
+static const char *g_only;
+
+static bool selected(size_t i)
+{
+    return g_only == NULL ||
+        strncmp(candidates[i].name, g_only, strlen(g_only)) == 0;
+}
 
 struct file_result {
     const char *path;
@@ -3287,7 +3794,7 @@ static void scan_section(const corpus_section *sec, void *vctx)
         NULL);
 
     for (size_t i = 0; i < NCAND; ++i) {
-        if (candidates[i].run == NULL) {
+        if (candidates[i].run == NULL || !selected(i)) {
             continue;
         }
         bool want = ctx->example != NULL &&
@@ -3308,7 +3815,7 @@ static void scan_section(const corpus_section *sec, void *vctx)
         size_t next = offset + xed_decoded_inst_get_length(&xedd);
 
         for (size_t i = 0; i < NCAND; ++i) {
-            if (candidates[i].window == NULL) {
+            if (candidates[i].window == NULL || !selected(i)) {
                 continue;
             }
             const char *why = NULL;
@@ -3351,6 +3858,9 @@ static void report(const struct file_result *fr, size_t nfr)
     printf("%12s\n", "TOTAL");
 
     for (size_t i = 0; i < NCAND; ++i) {
+        if (!selected(i)) {
+            continue;
+        }
         unsigned long shape = 0, real = 0;
         for (size_t f = 0; f < nfr; ++f) {
             shape += fr[f].t[i].shape;
@@ -3405,7 +3915,8 @@ static void report(const struct file_result *fr, size_t nfr)
 
 static void usage(const char *argv0)
 {
-    fprintf(stderr, "usage: %s [-a] [-e NAME] [-n MAX] <binary>...\n", argv0);
+    fprintf(stderr, "usage: %s [-a] [-c PREFIX] [-e NAME] [-n MAX] <binary>...\n",
+            argv0);
 }
 
 int main(int argc, char **argv)
@@ -3418,6 +3929,8 @@ int main(int argc, char **argv)
          ++argi) {
         if (strcmp(argv[argi], "-a") == 0) {
             scan_all = true;
+        } else if (strcmp(argv[argi], "-c") == 0 && argi + 1 < argc) {
+            g_only = argv[++argi];
         } else if (strcmp(argv[argi], "-e") == 0 && argi + 1 < argc) {
             example = argv[++argi];
         } else if (strcmp(argv[argi], "-n") == 0 && argi + 1 < argc) {

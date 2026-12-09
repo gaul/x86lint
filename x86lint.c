@@ -15201,6 +15201,37 @@ static bool narrow_move_merge(const xed_decoded_inst_t *xedd,
         width);
 }
 
+// The extending sibling of the merging narrow move:
+//
+//   movzx ax, byte ptr [rdi]   ->  movzx eax, byte ptr [rdi]
+//   movsx dx, cl               ->  movsx edx, cl
+//
+// GCC #125636. MOVZX and MOVSX into a 16-bit register write bits 0-15 and
+// merge bits 16-63 from the register's old value, which every current core
+// treats as an input, so the extension waits on whatever last wrote the
+// register. The 32-bit destination performs the same extension, zeroes
+// bits 32-63 (and fills bits 16-31 with zeros or the sign), and is a byte
+// shorter: the 66 prefix goes and nothing else changes, the REX prefix
+// included. The two disagree only in bits 16-63, so the rewrite is sound
+// exactly when reg_bits_above_live_after proves those dead, which a RET, a
+// branch or a call does not. No flags are involved.
+static bool extend_to_r16(const xed_decoded_inst_t *xedd, const uint8_t *inst,
+                          size_t len, size_t next_offset)
+{
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(xedd);
+    if (ic != XED_ICLASS_MOVZX && ic != XED_ICLASS_MOVSX) {
+        return false;
+    }
+    xed_reg_enum_t dst = xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0);
+    if (xed_reg_class(dst) != XED_REG_CLASS_GPR ||
+        xed_get_register_width_bits64(dst) != 16) {
+        return false;
+    }
+    return !reg_bits_above_live_after(inst, len, next_offset,
+                                      xed_get_largest_enclosing_register(dst),
+                                      16);
+}
+
 // True for a legacy-encoded SSE instruction that touches an XMM register.
 // xed_classify_sse is encoding-exclusive -- the VEX and EVEX spellings
 // classify as AVX and AVX512 -- and the XMM-operand requirement drops the
@@ -17997,6 +18028,14 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         if (narrow_move_merge(&xedd, inst, len, branch_targets, next)) {
             emit_finding(&sink, "merging narrow move", offset, &xedd,
                 inst + offset);
+            ++errors;
+        }
+
+        // MOVZX or MOVSX into a 16-bit register merges the same way, and
+        // the 32-bit destination is a byte shorter. See extend_to_r16.
+        if (extend_to_r16(&xedd, inst, len, next)) {
+            emit_finding(&sink, "MOVZX/MOVSX to 16-bit register", offset,
+                &xedd, inst + offset);
             ++errors;
         }
 

@@ -3000,7 +3000,10 @@ swept over the same 7,403 files (1.14 billion instructions, six minutes).
 * **MOVZX/MOVSX r16** realizes 945 in 216 files (libxul 68, FFmpeg 55,
   Qt 44), a byte and a partial-register merge each. It needs bits 16-63
   dead rather than the register, the walk "merging narrow move" already
-  makes for an 8- or 16-bit MOV, so it would extend that check.
+  makes for an 8- or 16-bit MOV, so it would extend that check. **Shipped**
+  as "MOVZX/MOVSX to 16-bit register" (2026-12-08), a separate check
+  with that walk: 1,395 in 215 files, all `MOVSX` (GCC emits no 16-bit
+  `MOVZX`), LibreOffice's `char16_t` widening the largest.
 * **BSR/BSF** is provable only where the zero case is visibly replaced:
   Mesa's `ffs` (`bsf ecx, r12d ; cmove ecx, edi`), 1,371 sites. The other
   28,293 rely on C leaving a zero source undefined, which GCC knows and a

@@ -1877,7 +1877,36 @@ static void plant_fold(struct gen *g)
     int w = chance(&g->rng, 60) ? 64 : 32;
     static const char *const ALU[] = {"add", "sub", "and", "or", "xor", "cmp",
                                       "test", "mov"};
-    switch (rnd(&g->rng, 17)) {
+    switch (rnd(&g->rng, 18)) {
+    case 17: { // MOVZX/MOVSX into a 16-bit register, then a reader
+        const char *ext = chance(&g->rng, 50) ? "movzx" : "movsx";
+        int sw = chance(&g->rng, 75) ? 8 : 16;
+        if (chance(&g->rng, 30)) {
+            any_mem(g, sw, a, sizeof(a));
+        } else {
+            snprintf(a, sizeof(a), "%s", gpr(chance(&g->rng, 20) ? r : s, sw));
+        }
+        ADD("%s %s, %s", ext, gpr(r, 16), a);
+        // A reader of the low word, or of more, which keeps the merge.
+        switch (rnd(&g->rng, 4)) {
+        case 0:
+            ADD("add %s, %s", gpr(t, 16), gpr(r, 16));
+            break;
+        case 1:
+            ADD("movzx %s, %s", gpr(t, 32), gpr(r, 8));
+            break;
+        case 2:
+            ADD("mov %s, %s", gpr(t, 32), gpr(r, 32));
+            break;
+        default:
+            ADD("add %s, %s", gpr(t, 64), gpr(r, 64));
+            break;
+        }
+        if (chance(&g->rng, 70)) {
+            ADD("mov %s, %d", gpr(r, 32), (int) rnd(&g->rng, 100));
+        }
+        break;
+    }
     case 16: { // a copy read in place, the copy often dead afterwards
         // B is r and A is s. The readers are drawn from several kinds; one
         // that writes A, or a filler instruction, tests the refusals.
@@ -3817,6 +3846,20 @@ static bool rw_narrow_move(const struct view *v, int i, struct prog *out,
     } else {
         FAIL("unknown source");
     }
+    return true;
+}
+
+static bool rw_extend_r16(const struct view *v, int i, struct prog *out,
+                          char *why, size_t whylen)
+{
+    struct ins in;
+    ins_parse(itext(v, i), &in);
+    int d, dbits;
+    if ((strcmp(in.mn, "movzx") != 0 && strcmp(in.mn, "movsx") != 0) ||
+        !reg_op(in.op[0], &d, &dbits) || dbits != 16) {
+        FAIL("not MOVZX/MOVSX r16");
+    }
+    item_set(&out->it[i], "%s %s, %s", in.mn, gpr(d, 32), in.op[1]);
     return true;
 }
 
@@ -5974,6 +6017,7 @@ static const struct kind KINDS[] = {
     {"load foldable into vector op", rw_load_vecop, MODE_FOLD},
     {"load foldable into vector transfer", rw_load_vec_transfer, MODE_FOLD},
     {"merging narrow move", rw_narrow_move, MODE_FOLD},
+    {"MOVZX/MOVSX to 16-bit register", rw_extend_r16, MODE_FOLD},
     {"missing SHLX/SHRX/SARX", rw_shlx, MODE_FOLD},
     {"missing POPCNT dependency break", rw_insert_xor, MODE_FOLD},
     {"redundant reload", rw_frame_forward, MODE_FRAME},

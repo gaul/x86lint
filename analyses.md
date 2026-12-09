@@ -1039,6 +1039,28 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   almost none of TurboFan's JavaScript code; clang's bash and glibc have 4
   sites each
 
+## MOVZX/MOVSX to 16-bit register
+
+* `66 0FBE 16` (MOVSX DX, BYTE PTR [RSI]) instead of `0FBE16` (MOVSX EDX,
+  BYTE PTR [RSI]). Into a 16-bit register the extension writes bits 0-15
+  and merges bits 16-63 from the old value, a dependency on whatever last
+  wrote the register, as for the [merging narrow move](#merging-narrow-move).
+  The 32-bit destination performs the same extension and writes the whole
+  register, and drops the 66 prefix. GCC
+  [PR125636](https://gcc.gnu.org/PR125636), fixed for GCC 17
+* The two agree in bits 0-15 and nowhere above, so the finding needs bits
+  16-63 dead: the same walk the merging narrow move makes, at boundary 16,
+  which a RET, branch or call keeps live. No flags are written
+* Measured on 2026-12-08 over the 7,403-file Fedora 45 corpus: 1,395 in
+  215 files, none clang-built and every one a `MOVSX`; GCC never emits a
+  16-bit `MOVZX`, since the 32-bit one is free. 1,303 are byte loads,
+  and 680 sit in functions whose mangled names take `char16_t`: `char`
+  widened in a copy loop, such as LibreOffice's `OUString` from an ASCII
+  literal. LibreOffice has 814 in 124 files (158 in libunoidllo, about 90
+  in each VCL plugin), Node 78, Mozilla's libxul 62, FFmpeg's libavcodec
+  54. The
+  census in `tools/shapescan` counts 945 with a coarser liveness model
+
 ## OR foldable into memory (only with `-m v8`)
 
 * `8B4E6B 4C09F1 448B414F` (MOV ECX, [RSI+0x6B]; OR RCX, R14; MOV R8D,

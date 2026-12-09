@@ -67,6 +67,7 @@ with the corpus populations that argue for or against each, live in
 | [MOV+ADD foldable to LEA](analyses.md#movadd-foldable-to-lea) | one non-destructive `LEA` |
 | [MOV+AND foldable to TEST](analyses.md#movand-foldable-to-test) | `TEST` of the original, when the copy is ANDed only for the flags |
 | [MOV copy foldable](analyses.md#mov-copy-foldable) | the copy's readers read its source; delete the copy |
+| [MOVZX/MOVSX to 16-bit register](analyses.md#movzxmovsx-to-16-bit-register) | the 32-bit destination, a byte shorter, when bits 16-63 are dead |
 | [OR foldable into memory (only with `-m v8`)](analyses.md#or-foldable-into-memory-only-with--m-v8) | fold V8's decompressed pointer into the consumer's addressing mode |
 | [oversized ADD/SUB 128](analyses.md#oversized-addsub-128) | the imm8 form of the opposite operation |
 | [oversized ADD/SUB one](analyses.md#oversized-addsub-one) | `INC`/`DEC`, while CF is dead |

@@ -3379,13 +3379,16 @@ static void check_redundant_reextension_test(void)
     };
     ASSERT_FINDINGS(sx64_after_sx32, "redundant re-extension", 0);
 
-    // A 16-bit producer guarantees nothing above bit 15.
+    // A 16-bit producer guarantees nothing above bit 15. (The second
+    // extension redefines the register whole, so the first one's own
+    // 16-bit destination is the one finding.)
     static const uint8_t zx32_after_zx16dest[] = {
         0x66, 0x0F, 0xB6, 0xC3,  // movzx ax, bl
         0x0F, 0xB6, 0xC0,        // movzx eax, al
         0xC3,
     };
-    ASSERT_FINDINGS(zx32_after_zx16dest, "redundant re-extension", 0);
+    ASSERT_FINDINGS_AMONG(zx32_after_zx16dest, "redundant re-extension", 0, 1);
+    ASSERT_FINDINGS(zx32_after_zx16dest, "MOVZX/MOVSX to 16-bit register", 1);
 
     // Different register families are unrelated.
     static const uint8_t different_family[] = {
@@ -8416,6 +8419,74 @@ static void check_add_cmp_test(void)
         0xC3,
     };
     ASSERT_FINDINGS(edge, "redundant CMP after ADD", 0);
+}
+
+// MOVZX/MOVSX into a 16-bit register merges bits 16-63; the 32-bit
+// destination is a byte shorter, sound when those bits are dead. See
+// extend_to_r16.
+static void check_extend_to_r16_test(void)
+{
+    const char *name = "MOVZX/MOVSX to 16-bit register";
+    // A byte load extended into AX, then RAX redefined: one finding.
+    static const uint8_t load[] = {
+        0x66, 0x0F, 0xB6, 0x07,              // movzx ax, byte ptr [rdi]
+        0x66, 0x89, 0x06,                    // mov [rsi], ax
+        0xB8, 0x02, 0x00, 0x00, 0x00,        // mov eax, 2
+        0xC3,
+    };
+    ASSERT_FINDINGS(load, name, 1);
+
+    // The signed register form, into R9W: one finding.
+    static const uint8_t sx[] = {
+        0x66, 0x44, 0x0F, 0xBE, 0xC9,        // movsx r9w, cl
+        0x66, 0x44, 0x89, 0x0E,              // mov [rsi], r9w
+        0x45, 0x31, 0xC9,                    // xor r9d, r9d
+        0xC3,
+    };
+    ASSERT_FINDINGS(sx, name, 1);
+
+    // A word source, movzx ax, bx: one finding.
+    static const uint8_t word[] = {
+        0x66, 0x0F, 0xB7, 0xC3,              // movzx ax, bx
+        0x66, 0x89, 0x06,                    // mov [rsi], ax
+        0xB8, 0x02, 0x00, 0x00, 0x00,        // mov eax, 2
+        0xC3,
+    };
+    ASSERT_FINDINGS(word, name, 1);
+
+    // The merge is wanted: RAX is read whole afterwards, no finding.
+    static const uint8_t merged[] = {
+        0x66, 0x0F, 0xB6, 0x07,              // movzx ax, byte ptr [rdi]
+        0x48, 0x89, 0x06,                    // mov [rsi], rax
+        0xB8, 0x02, 0x00, 0x00, 0x00,        // mov eax, 2
+        0xC3,
+    };
+    ASSERT_FINDINGS(merged, name, 0);
+
+    // EAX read: bits 16-31 differ, no finding.
+    static const uint8_t eax_read[] = {
+        0x66, 0x0F, 0xBE, 0x07,              // movsx ax, byte ptr [rdi]
+        0x89, 0x06,                          // mov [rsi], eax
+        0xB8, 0x02, 0x00, 0x00, 0x00,        // mov eax, 2
+        0xC3,
+    };
+    ASSERT_FINDINGS(eax_read, name, 0);
+
+    // A RET may return RAX whole: no finding.
+    static const uint8_t ret[] = {
+        0x66, 0x0F, 0xB6, 0x07,              // movzx ax, byte ptr [rdi]
+        0xC3,
+    };
+    ASSERT_FINDINGS(ret, name, 0);
+
+    // A 32-bit destination already: no finding.
+    static const uint8_t wide[] = {
+        0x0F, 0xB6, 0x07,                    // movzx eax, byte ptr [rdi]
+        0x66, 0x89, 0x06,                    // mov [rsi], ax
+        0xB8, 0x02, 0x00, 0x00, 0x00,        // mov eax, 2
+        0xC3,
+    };
+    ASSERT_FINDINGS(wide, name, 0);
 }
 
 // Advisory: a load that spans the stores made just before it cannot be
@@ -13701,6 +13772,7 @@ int main(int argc, char *argv[])
     check_mov_and_test_test();
     check_shr_extension_test();
     check_store_forwarding_test();
+    check_extend_to_r16_test();
     check_cmov_mov_test();
     check_cmov_be_compare_test();
     check_oversized_vex_displacement_test();

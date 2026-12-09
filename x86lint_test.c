@@ -8418,6 +8418,151 @@ static void check_add_cmp_test(void)
     ASSERT_FINDINGS(edge, "redundant CMP after ADD", 0);
 }
 
+// Advisory: a load that spans the stores made just before it cannot be
+// forwarded from them. Reported only with the advisory class.
+static void check_store_forwarding_test(void)
+{
+    const char *name = "store-forwarding stall";
+    // Two 8-byte halves read back as 16 bytes: one finding.
+    static const uint8_t halves[] = {
+        0xF2, 0x0F, 0x11, 0x44, 0x24, 0xE8,  // 0: movsd [rsp-24], xmm0
+        0xF2, 0x0F, 0x11, 0x4C, 0x24, 0xF0,  // 6: movsd [rsp-16], xmm1
+        0x0F, 0x10, 0x44, 0x24, 0xE8,        // 12: movups xmm0, [rsp-24]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(halves, name, 1);
+    ASSERT_FINDINGS(halves, name, 0);
+
+    // Two dwords read back as a qword: one finding.
+    static const uint8_t dwords[] = {
+        0x89, 0x44, 0x24, 0xE8,              // 0: mov [rsp-24], eax
+        0x89, 0x54, 0x24, 0xEC,              // 4: mov [rsp-20], edx
+        0x48, 0x8B, 0x4C, 0x24, 0xE8,        // 8: mov rcx, [rsp-24]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(dwords, name, 1);
+
+    // A load reaching past the one store it overlaps: one finding.
+    static const uint8_t past[] = {
+        0x89, 0x44, 0x24, 0xE8,              // 0: mov [rsp-24], eax
+        0x48, 0x8B, 0x4C, 0x24, 0xE8,        // 4: mov rcx, [rsp-24]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(past, name, 1);
+
+    // Eight instructions between the stores and the load: one finding.
+    static const uint8_t near[] = {
+        0x89, 0x44, 0x24, 0xE8,              // 0: mov [rsp-24], eax
+        0x89, 0x54, 0x24, 0xEC,              // 4: mov [rsp-20], edx
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x48, 0x8B, 0x4C, 0x24, 0xE8,        // 16: mov rcx, [rsp-24]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(near, name, 1);
+
+    // Ten between: past the window, no finding.
+    static const uint8_t far[] = {
+        0x89, 0x44, 0x24, 0xE8,              // 0: mov [rsp-24], eax
+        0x89, 0x54, 0x24, 0xEC,              // 4: mov [rsp-20], edx
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x48, 0x8B, 0x4C, 0x24, 0xE8,        // 18: mov rcx, [rsp-24]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(far, name, 0);
+
+    // A load within the youngest store is forwarded: no finding.
+    static const uint8_t inside[] = {
+        0x48, 0x89, 0x44, 0x24, 0xE8,        // 0: mov [rsp-24], rax
+        0x8B, 0x4C, 0x24, 0xEC,              // 5: mov ecx, [rsp-20]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(inside, name, 0);
+
+    // RSP moves between, so the same displacement is other bytes: no
+    // finding.
+    static const uint8_t moved[] = {
+        0x89, 0x44, 0x24, 0xE8,              // 0: mov [rsp-24], eax
+        0x89, 0x54, 0x24, 0xEC,              // 4: mov [rsp-20], edx
+        0x48, 0x83, 0xEC, 0x08,              // 8: sub rsp, 8
+        0x48, 0x8B, 0x4C, 0x24, 0xE8,        // 12: mov rcx, [rsp-24]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(moved, name, 0);
+
+    // A store through another base may alias the load and forward it: no
+    // finding.
+    static const uint8_t alias[] = {
+        0x89, 0x44, 0x24, 0xE8,              // 0: mov [rsp-24], eax
+        0x89, 0x54, 0x24, 0xEC,              // 4: mov [rsp-20], edx
+        0x48, 0x89, 0x0F,                    // 8: mov [rdi], rcx
+        0x48, 0x8B, 0x4C, 0x24, 0xE8,        // 11: mov rcx, [rsp-24]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(alias, name, 0);
+
+    // An indexed store, which the window cannot place, may alias the load:
+    // no finding.
+    static const uint8_t indexed[] = {
+        0x89, 0x44, 0x24, 0xE8,              // 0: mov [rsp-24], eax
+        0x89, 0x54, 0x24, 0xEC,              // 4: mov [rsp-20], edx
+        0x48, 0x89, 0x4C, 0x04, 0xE8,        // 8: mov [rsp+rax-24], rcx
+        0x48, 0x8B, 0x4C, 0x24, 0xE8,        // 13: mov rcx, [rsp-24]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(indexed, name, 0);
+
+    // MFENCE drains the store buffer: no finding.
+    static const uint8_t fence[] = {
+        0x89, 0x44, 0x24, 0xE8,              // 0: mov [rsp-24], eax
+        0x89, 0x54, 0x24, 0xEC,              // 4: mov [rsp-20], edx
+        0x0F, 0xAE, 0xF0,                    // 8: mfence
+        0x48, 0x8B, 0x4C, 0x24, 0xE8,        // 11: mov rcx, [rsp-24]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(fence, name, 0);
+
+    // A loop's back edge enters at the load, from a path without the
+    // stores: no finding.
+    static const uint8_t edge[] = {
+        0x89, 0x44, 0x24, 0xE8,              // 0: mov [rsp-24], eax
+        0x89, 0x54, 0x24, 0xEC,              // 4: mov [rsp-20], edx
+        0x48, 0x8B, 0x4C, 0x24, 0xE8,        // 8: mov rcx, [rsp-24]
+        0xFF, 0xCE,                          // 13: dec esi
+        0x75, 0xF7,                          // 15: jne 8
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(edge, name, 0);
+
+    // Zero bytes and a small integer, data decoded as ADD [RAX], AL ; ADD
+    // [RAX], EAX: a read-modify-write is not recorded as a store, so no
+    // finding.
+    static const uint8_t data[] = {
+        0x00, 0x00,                          // 0: add [rax], al
+        0x01, 0x00,                          // 2: add [rax], eax
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(data, name, 0);
+
+    // The same stores and load after a RET, which no walk reaches: no
+    // finding.
+    static const uint8_t unreached[] = {
+        0xC3,                                // 0: ret
+        0x89, 0x44, 0x24, 0xE8,              // 1: mov [rsp-24], eax
+        0x89, 0x54, 0x24, 0xEC,              // 5: mov [rsp-20], edx
+        0x48, 0x8B, 0x4C, 0x24, 0xE8,        // 9: mov rcx, [rsp-24]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(unreached, name, 0);
+
+    // Another base register: no finding.
+    static const uint8_t other[] = {
+        0x89, 0x44, 0x24, 0xE8,              // 0: mov [rsp-24], eax
+        0x48, 0x8B, 0x4D, 0xE8,              // 4: mov rcx, [rbp-24]
+        0xC3,
+    };
+    ASSERT_FINDINGS_CLASSES(other, name, 0);
+}
+
 // Multi-instruction peephole: shr r64, k ; movzx r32, r8/r16 (or and r,
 // 2^(32-k)-1) is shr r32, k. A flag write after the pair kills the flags.
 static void check_shr_extension_test(void)
@@ -13555,6 +13700,7 @@ int main(int argc, char *argv[])
     check_add_cmp_test();
     check_mov_and_test_test();
     check_shr_extension_test();
+    check_store_forwarding_test();
     check_cmov_mov_test();
     check_cmov_be_compare_test();
     check_oversized_vex_displacement_test();

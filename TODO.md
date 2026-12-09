@@ -2988,6 +2988,10 @@ swept over the same 7,403 files (1.14 billion instructions, six minutes).
   hazard a check can state soundly (the load waits for the stores to
   retire on every core), so it fits the advisory class; the register
   rewrite differs by width and is the hard part. **Worth a check.**
+  **Shipped** as "store-forwarding stall" in the advisory class
+  (2026-12-08): 143,186 in 1,477 files, 55% clang-built, once data decoded
+  as code was kept out (pure stores only, reached code only). Measured on
+  this Zen 5: 8-9 TSC ticks a stall against under 1 for a forwarded load.
 * **SHR then extend is GCC 16 code exactly as the PR describes.** PyPy's
   JIT support has 209 (`shr rax, 21 ; and eax, 0x7ff`), Mesa 90 in
   libgallium, capstone 65, Go 42. Local, flag-gated, 3-4 bytes and a uop

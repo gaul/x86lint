@@ -104,6 +104,7 @@ with the corpus populations that argue for or against each, live in
 | [SHR+zero-extension foldable](analyses.md#shrzero-extension-foldable) | `SHR r32, k` alone, when the extension keeps just the bits a 32-bit shift leaves |
 | [split compare/branch pair](analyses.md#split-comparebranch-pair) | move the instruction between a `CMP`/`TEST` and its `Jcc` above the compare, so the pair fuses |
 | [store of a value the slot already holds](analyses.md#store-of-a-value-the-slot-already-holds) | delete the frame-slot store; the slot already holds those bytes |
+| [store-forwarding stall](analyses.md#store-forwarding-stall) | keep the value in registers, or store it whole; advisory |
 | [rematerialized constant](analyses.md#rematerialized-constant) | `MOV rD, rS`; needs `-t skylake` or `-t zen` |
 | [suboptimal AND immediate](analyses.md#suboptimal-and-immediate) | `MOVZX` |
 | [suboptimal AND zero](analyses.md#suboptimal-and-zero) | `XOR reg, reg` |

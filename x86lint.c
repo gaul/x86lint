@@ -12840,6 +12840,177 @@ static bool shr_extension_foldable(const uint8_t *inst, size_t len,
            !flags_live_after(inst, len, after, differ);
 }
 
+// Advisory: a load that store-to-load forwarding cannot serve.
+//
+//   mov [rsp+0x10], rdx ; mov [rsp+0x8], rax ; movups xmm0, [rsp+0x8]
+//   mov [rsp+8], eax ; mov [rsp+12], edx ; mov rcx, [rsp+8]
+//
+// GCC #99668. A load reads bytes a store still in the store buffer is
+// writing. Every Intel and AMD core forwards them only when the load lies
+// within the youngest store it overlaps; a load that spans two stores, or
+// reaches past one, waits instead until the stores have written the cache,
+// a dozen cycles or more. The usual cause is a value built in pieces on the
+// stack and read back whole: a struct passed or copied, two halves of a
+// vector or a __float128. The fix -- assembling the value in registers, or
+// storing it whole -- depends on the widths and on who else reads the slot,
+// so the tool states the hazard and does not verify a rewrite.
+//
+// The window holds the plain stores ([base + disp], no index or segment, not
+// RIP-relative, not masked) of the last STLF_WINDOW instructions, and a load
+// is compared with the stores through its own base register. So that "the
+// youngest store it overlaps" is the one the window names:
+//
+// * the window empties at a branch target (another path arrives with other
+//   stores), at a control transfer, and at anything that drains the store
+//   buffer -- MFENCE, SFENCE, a LOCK prefix, XCHG with memory, a
+//   serializing instruction;
+// * any other memory write, through another base or an address the window
+//   cannot place, empties it too, since it may alias the bytes the load
+//   reads and forward them itself;
+// * a write of a store's base register drops that store, whose address no
+//   longer means what the load's does; PUSH and POP move RSP and write or
+//   read through it, so they count as both;
+// * only a pure store is recorded, not a read-modify-write, which is where
+//   data decoded as code (ADD [RAX], AL is two zero bytes) fakes the
+//   pattern, and a stall is reported only at a load a walk from a known
+//   entry reaches (collect_reached): GHC's info tables in ShellCheck gave
+//   12,186 findings without either gate, SLDT [RAX] being 0F 00 00.
+#define STLF_WINDOW 10
+#define STLF_STORES 8
+
+struct stlf_store {
+    xed_reg_enum_t base;        // largest enclosing register
+    int64_t lo, hi;             // [disp, disp + size)
+    size_t when;                // the window's instruction count at the store
+};
+
+struct stlf_window {
+    struct stlf_store st[STLF_STORES];
+    int n;
+    size_t count;
+};
+
+static void stlf_reset(struct stlf_window *w)
+{
+    w->n = 0;
+}
+
+// The single plain memory operand of `x`, or false.
+static bool stlf_mem(const xed_decoded_inst_t *x, xed_reg_enum_t *base,
+                     int64_t *lo, int64_t *hi)
+{
+    if (xed_decoded_inst_number_of_memory_operands(x) != 1 ||
+        xed_decoded_inst_get_index_reg(x, 0) != XED_REG_INVALID ||
+        xed_decoded_inst_get_seg_reg(x, 0) != XED_REG_INVALID ||
+        xed3_operand_get_mask(x) != 0) {
+        return false;
+    }
+    xed_reg_enum_t b = xed_decoded_inst_get_base_reg(x, 0);
+    if (b == XED_REG_INVALID || xed_reg_class(b) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    *base = xed_get_largest_enclosing_register(b);
+    *lo = xed_decoded_inst_get_memory_displacement(x, 0);
+    *hi = *lo + (int64_t) xed_decoded_inst_get_memory_operand_length(x, 0);
+    return *hi > *lo;
+}
+
+// Whether `x` drains the store buffer.
+static bool stlf_drains(const xed_decoded_inst_t *x)
+{
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(x);
+    return ic == XED_ICLASS_MFENCE || ic == XED_ICLASS_SFENCE ||
+        xed_decoded_inst_get_attribute(x, XED_ATTRIBUTE_LOCKED) ||
+        ic == XED_ICLASS_CPUID ||
+        xed_decoded_inst_get_category(x) == XED_CATEGORY_SERIALIZE ||
+        (ic == XED_ICLASS_XCHG &&
+         xed_decoded_inst_number_of_memory_operands(x) != 0);
+}
+
+// Step the window over `x`, at a branch target when `target`. True when `x`
+// is a load the window says cannot be forwarded.
+static bool stlf_step(struct stlf_window *w, const xed_decoded_inst_t *x,
+                      bool target)
+{
+    ++w->count;
+    if (target) {
+        stlf_reset(w);
+    }
+    int keep = 0;
+    for (int i = 0; i < w->n; ++i) {
+        if (w->count - w->st[i].when <= STLF_WINDOW) {
+            w->st[keep++] = w->st[i];
+        }
+    }
+    w->n = keep;
+
+    xed_reg_enum_t base = XED_REG_INVALID;
+    int64_t lo = 0, hi = 0;
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(x);
+    bool stack = ic == XED_ICLASS_PUSH || ic == XED_ICLASS_POP;
+    bool plain = !stack && stlf_mem(x, &base, &lo, &hi);
+    bool rd = plain && xed_decoded_inst_mem_read(x, 0);
+    bool wr = false;
+    for (unsigned i = 0; i < xed_decoded_inst_number_of_memory_operands(x);
+         ++i) {
+        wr = wr || xed_decoded_inst_mem_written(x, i);
+    }
+
+    bool stall = false;
+    if (rd) {
+        for (int i = w->n - 1; i >= 0; --i) {
+            const struct stlf_store *s = &w->st[i];
+            if (s->base == base && s->lo < hi && lo < s->hi) {
+                stall = lo < s->lo || hi > s->hi;
+                break;
+            }
+        }
+    }
+
+    xed_category_enum_t cat = xed_decoded_inst_get_category(x);
+    if (cat == XED_CATEGORY_CALL || cat == XED_CATEGORY_RET ||
+        cat == XED_CATEGORY_UNCOND_BR || cat == XED_CATEGORY_COND_BR ||
+        cat == XED_CATEGORY_SYSCALL || cat == XED_CATEGORY_SYSRET ||
+        cat == XED_CATEGORY_INTERRUPT || stlf_drains(x) ||
+        (wr && !plain)) {
+        stlf_reset(w);
+        return stall;
+    }
+    keep = 0;
+    for (int i = 0; i < w->n; ++i) {
+        if (!inst_writes_reg64(x, w->st[i].base)) {
+            w->st[keep++] = w->st[i];
+        }
+    }
+    w->n = keep;
+    if (wr) {
+        // A write through another base may alias anything recorded.
+        for (int i = 0; i < w->n; ++i) {
+            if (w->st[i].base != base) {
+                stlf_reset(w);
+                break;
+            }
+        }
+        // Only a pure store is recorded. A read-modify-write is rare as the
+        // store a wider load spans, and common where data decodes as code:
+        // zero bytes are ADD [RAX], AL, and a small integer after them
+        // ADD [RAX], EAX, a "load" across the "store".
+        if (!rd && !inst_writes_reg64(x, base)) {
+            if (w->n == STLF_STORES) {
+                memmove(&w->st[0], &w->st[1],
+                        (STLF_STORES - 1) * sizeof(w->st[0]));
+                --w->n;
+            }
+            w->st[w->n].base = base;
+            w->st[w->n].lo = lo;
+            w->st[w->n].hi = hi;
+            w->st[w->n].when = w->count;
+            ++w->n;
+        }
+    }
+    return stall;
+}
+
 // Multi-instruction peephole (three instructions). setcc X ; test X, X ; je/jne
 // materializes a condition into a byte register and then branches on that
 // register -- but SETcc writes no flags, so the flags the branch needs are the
@@ -16901,6 +17072,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
     // dep_history); wider than `prev`, which the adjacency-only gates keep.
     struct dep_history dep_history;
     dep_history_reset(&dep_history);
+    // The recent stores a load may fail to forward from; see stlf_step.
+    struct stlf_window stlf = { .n = 0, .count = 0 };
 
     // True while the upper halves of ymm0-15 are provably dirty on every
     // path reaching the current instruction: a 256- or 512-bit write to
@@ -16926,9 +17099,11 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         collect_branch_targets(inst, len, &backward_targets, &call_targets);
 
     // The instructions a path provably reaches, for the one finding that
-    // calls the code wrong rather than long (see collect_reached). Built only
-    // when that class is asked for.
-    uint8_t *reached = (classes & X86LINT_CLASS_CORRECTNESS) != 0
+    // calls the code wrong rather than long, and for the store-forwarding
+    // stall, whose shape data decoded as code fakes (see collect_reached).
+    // Built only when one of those classes is asked for.
+    uint8_t *reached =
+        (classes & (X86LINT_CLASS_CORRECTNESS | X86LINT_CLASS_ADVISORY)) != 0
         ? collect_reached(inst, len, summary) : NULL;
 
     // What each recently accessed frame slot holds (see frame_step), and the
@@ -16974,6 +17149,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             have_prev = false;
             since_stack_bound = GO_STACK_BOUND_GAP + 1;
             dep_history_reset(&dep_history);
+            stlf_reset(&stlf);
             ymm_upper_dirty = false;
             memset(&const_map, 0, sizeof(const_map));
             frame_table_reset(&frame_table);
@@ -16989,6 +17165,19 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
 
         uint32_t xmm_zeroed = xmm_zero_enter(&xmm_zero, offset, &xedd,
                                              branch_targets, backward_targets);
+
+        // Advisory: a load that store forwarding cannot serve, because it
+        // spans the stores made just before it. The window steps over every
+        // instruction, here ahead of any `continue`, whether or not the
+        // class is enabled. See stlf_step.
+        if (stlf_step(&stlf, &xedd,
+                      branch_target_in(branch_targets, offset, offset + 1)) &&
+            (classes & X86LINT_CLASS_ADVISORY) != 0 &&
+            reached_at(reached, offset)) {
+            emit_finding(&sink, "store-forwarding stall", offset, &xedd,
+                inst + offset);
+            ++errors;
+        }
 
         // Disabled: the savings are at most one decoded uop (same byte count)
         // and benign alignment-padding patterns generate noise even after the

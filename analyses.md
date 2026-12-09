@@ -1682,6 +1682,49 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   a call and `mov [rbp-0x28], rcx` three instructions on in
   `ASYNC_start_job` -- often through `r8`-`r11`
 
+## store-forwarding stall
+
+*Advisory class: reported only under `-a advisory` or `-a all`. The finding
+is the hazard; the fix depends on the widths and on who else reads the
+slot, so no rewrite is verified.*
+
+* `48895424 10 48894424 08 0F10442408` (MOV [RSP+0x10], RDX; MOV [RSP+8],
+  RAX; MOVUPS XMM0, [RSP+8]) -- a load that overlaps a store still in the
+  store buffer is served from it only when the load lies within the
+  youngest store it overlaps. A load spanning two stores, or reaching past
+  one, waits for them to write the cache instead. The usual cause is a
+  value built in pieces and read back whole: a struct passed or copied by
+  value, the halves of a vector or a `__float128`, packed bitfields. GCC
+  [PR99668](https://gcc.gnu.org/PR99668), fixed for GCC 17 in the
+  complex-to-vector case only
+* Measured on this Zen 5 (Ryzen AI Max+ 395) with each load feeding the
+  next iteration's stores: two 4-byte stores read back as 8 bytes cost 8.9
+  TSC ticks an iteration where the same chain reading 4 bytes costs 0.6;
+  two 8-byte stores read back as 16 cost 12.0 against 7.7 reading 8; an
+  8-byte load over a 4-byte store, 9.0
+* The window holds the plain stores (`[base + disp]`, no index, segment or
+  mask, not RIP-relative) of the last ten instructions, and a load is
+  held against the stores through its own base register. So that the
+  youngest store it overlaps is the one the window names, the window
+  empties at a branch target, a control transfer, a fence, a LOCK or
+  XCHG with memory, a serializing instruction and any memory write through
+  another base or an address it cannot place, which may alias the load; a
+  write of a store's base register drops that store. Only pure stores are
+  recorded, and a stall is reported only in code a walk from a known entry
+  reaches: data decoded as code fakes the pattern (two zero bytes are `ADD
+  [RAX], AL`, `0F 00 00` is `SLDT [RAX]`), and GHC's info tables in
+  ShellCheck gave 12,186 findings without the two gates and 4 with them.
+  The walk misses stripped code reached only indirectly, so Chromium
+  reports none
+* Measured on 2026-12-08 over the 7,403-file Fedora 45 corpus: 143,186 in
+  1,477 files, 79,020 of them in 52 clang-built ones -- libLLVM and
+  libclang-cpp about 7,000 in each version, libclang about 4,200. GCC's
+  code has them too: Mesa 6,194 in libgallium and 4,805 in the Intel
+  Vulkan driver, WebKitGTK 2,302, Mozilla's libxul 1,495, glibc 22.
+  `MOVUPS`, `MOVDQA` and `MOVDQU` are 90,115 of the loads, a 16-byte value
+  read across 8-byte stores. The census in `tools/shapescan` counts
+  269,512 with neither gate and every memory write left in place
+
 ## suboptimal AND immediate
 
 * `25 FF000000` (AND EAX, 0xFF) -- use MOVZBL

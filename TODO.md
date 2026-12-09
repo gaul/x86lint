@@ -3008,7 +3008,11 @@ swept over the same 7,403 files (1.14 billion instructions, six minutes).
   Mesa's `ffs` (`bsf ecx, r12d ; cmove ecx, edi`), 1,371 sites. The other
   28,293 rely on C leaving a zero source undefined, which GCC knows and a
   binary does not. It would extend "missing POPCNT dependency break",
-  which leaves BSF/BSR alone for exactly this reason.
+  which leaves BSF/BSR alone for exactly this reason. **Shipped** as
+  "missing BSF/BSR dependency break" (2026-12-08), a separate check since
+  the dependency is real on every core: 4,060 in 108 files with up to
+  three instructions before the CMOVZ or branch, Go's `TrailingZeros64`
+  2,040 and Mesa 1,599.
 * **POPCNT narrowing and float bit operations are absent** (16 and 45).
 
 ## Candidate lenses (2026-11-05)

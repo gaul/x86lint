@@ -14666,6 +14666,129 @@ static bool popcnt_false_dep(const xed_decoded_inst_t *xedd,
                                   gpr_dep_mitigation);
 }
 
+// The bit scans' own dependency, which no core removes:
+//
+//   bsf ecx, r12d ; cmove ecx, edi      ->  xor ecx, ecx ; bsf ecx, r12d ;
+//                                           cmove ecx, edi
+//
+// GCC #128662. On a zero source BSF and BSR leave their destination as it
+// was -- AMD documents it, Intel calls it undefined and does the same -- so
+// the destination is a true input on every core, and the scan waits on
+// whatever last wrote it. The zero idiom first removes the input and
+// changes the result only when the source is zero, which is the case code
+// that wants a defined answer handles itself. Where that handling is in
+// view the rewrite is sound:
+//
+// * a CMOVZ into the destination, at 32 or 64 bits so it rewrites the
+//   whole register, replaces the zero case outright; or
+// * a JZ or JNZ splits it off, and on the zero side the register is dead
+//   (reg_live_after, which a RET, a call or a second branch keeps live).
+//
+// Up to BSF_WINDOW instructions may sit between the scan and that
+// instruction if none transfers control, writes the flags, or reads or
+// writes the destination, whose zero-case value they would see. Everywhere
+// else the code may rely on the destination passing through -- LLVM's
+// `mov eax, 32 ; bsf eax, edi` is that idiom, and its MOV is the
+// predecessor that already breaks the dependency -- so nothing is
+// reported. As for POPCNT, not flagged when the source or an address
+// register is the destination (the XOR would destroy an input), when the
+// preceding instruction already redefined it, or for the REP forms, which
+// are TZCNT and LZCNT. The XOR's flags are dead: the scan writes every
+// arithmetic flag, ZF defined and the rest undefined.
+#define BSF_WINDOW 3
+
+static bool bsf_false_dep(const xed_decoded_inst_t *xedd,
+                          const struct dep_history *history,
+                          const uint8_t *inst, size_t len, size_t next)
+{
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(xedd);
+    if ((ic != XED_ICLASS_BSF && ic != XED_ICLASS_BSR) ||
+        xed_operand_values_has_rep_prefix(
+            xed_decoded_inst_operands_const(xedd))) {
+        return false;
+    }
+    unsigned width = xed_decoded_inst_get_operand_width(xedd);
+    if (width != 32 && width != 64) {
+        return false;
+    }
+    xed_reg_enum_t dst = xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG0);
+    if (xed_reg_class(dst) != XED_REG_CLASS_GPR) {
+        return false;
+    }
+    xed_reg_enum_t parent = xed_get_largest_enclosing_register(dst);
+    if (parent == XED_REG_RSP) {
+        return false;
+    }
+    if (xed_decoded_inst_number_of_memory_operands(xedd) > 0) {
+        if (xed_get_largest_enclosing_register(
+                xed_decoded_inst_get_base_reg(xedd, 0)) == parent ||
+            xed_get_largest_enclosing_register(
+                xed_decoded_inst_get_index_reg(xedd, 0)) == parent) {
+            return false;
+        }
+    } else {
+        xed_reg_enum_t src = xed_decoded_inst_get_reg(xedd, XED_OPERAND_REG1);
+        if (xed_get_largest_enclosing_register(src) == parent) {
+            return false;
+        }
+    }
+    if (dep_broken_in_history(history, parent, redefines_reg_ge32,
+                              gpr_dep_mitigation)) {
+        return false;
+    }
+
+    size_t off = next;
+    for (int step = 0; step <= BSF_WINDOW && off < len; ++step) {
+        xed_decoded_inst_t x;
+        decode_init(&x);
+        if (xed_decode(&x, inst + off, len - off) != XED_ERROR_NONE) {
+            return false;
+        }
+        size_t end = off + xed_decoded_inst_get_length(&x);
+        xed_iclass_enum_t xc = xed_decoded_inst_get_iclass(&x);
+        if (xc == XED_ICLASS_CMOVZ) {
+            xed_reg_enum_t cd = xed_decoded_inst_get_reg(&x, XED_OPERAND_REG0);
+            if (xed_get_largest_enclosing_register(cd) != parent ||
+                xed_get_register_width_bits64(cd) < 32) {
+                return false;
+            }
+            // Nothing but the merge input may read the destination.
+            if (xed_decoded_inst_number_of_memory_operands(&x) > 0) {
+                return xed_get_largest_enclosing_register(
+                           xed_decoded_inst_get_base_reg(&x, 0)) != parent &&
+                    xed_get_largest_enclosing_register(
+                        xed_decoded_inst_get_index_reg(&x, 0)) != parent;
+            }
+            return xed_get_largest_enclosing_register(xed_decoded_inst_get_reg(
+                       &x, XED_OPERAND_REG1)) != parent;
+        }
+        if (xc == XED_ICLASS_JZ || xc == XED_ICLASS_JNZ) {
+            if (xed_decoded_inst_get_branch_displacement_width_bits(&x) == 0) {
+                return false;
+            }
+            int64_t target = (int64_t) end +
+                xed_decoded_inst_get_branch_displacement(&x);
+            if (target < 0 || (uint64_t) target >= len) {
+                return false;
+            }
+            size_t zero_side = xc == XED_ICLASS_JZ ? (size_t) target : end;
+            return !reg_live_after(inst, len, zero_side, parent);
+        }
+        xed_category_enum_t cat = xed_decoded_inst_get_category(&x);
+        const xed_simple_flag_t *fl = xed_decoded_inst_get_rflags_info(&x);
+        if (cat == XED_CATEGORY_COND_BR || cat == XED_CATEGORY_UNCOND_BR ||
+            cat == XED_CATEGORY_CALL || cat == XED_CATEGORY_RET ||
+            cat == XED_CATEGORY_SYSCALL || cat == XED_CATEGORY_INTERRUPT ||
+            (fl != NULL &&
+             xed_simple_flag_get_written_flag_set(fl)->flat != 0) ||
+            inst_reads_reg64(&x, parent) || inst_writes_reg64(&x, parent)) {
+            return false;
+        }
+        off = end;
+    }
+    return false;
+}
+
 // True when `xedd` unconditionally rewrites every bit of the vector register
 // enclosed by `vec_parent`, leaving nothing of its previous value for a
 // later merge to depend on. The suppression step of sse_merge_false_dep, and
@@ -17973,6 +18096,15 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         if ((tprops & TARGET_POPCNT_FALSE_DEP) != 0 &&
             popcnt_false_dep(&xedd, &dep_history, tprops)) {
             emit_finding(&sink, "missing POPCNT dependency break", offset,
+                &xedd, inst + offset);
+            ++errors;
+        }
+
+        // The bit scans keep their destination on a zero source, a true
+        // input on every core; where the code visibly replaces the zero
+        // case, a zero idiom first removes it. See bsf_false_dep.
+        if (bsf_false_dep(&xedd, &dep_history, inst, len, next)) {
+            emit_finding(&sink, "missing BSF/BSR dependency break", offset,
                 &xedd, inst + offset);
             ++errors;
         }

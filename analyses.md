@@ -823,6 +823,32 @@ argue for or against each, live in [TODO.md](TODO.md).
   MULX takes that operand from any r/m, so applying such a finding frequently
   removes that instruction too, three to one
 
+## missing BSF/BSR dependency break
+
+* `410FBCCC 0F44CF` (BSF ECX, R12D; CMOVE ECX, EDI) -- Mesa's `ffs`. On a
+  zero source BSF and BSR leave their destination as it was (AMD documents
+  it; Intel calls it undefined and does the same, and this Zen 5 does), so
+  the destination is a true input on every core and the scan waits on its
+  last writer. `XOR ECX, ECX` first removes the input and changes the
+  result only for a zero source, which the CMOVE then replaces. GCC
+  [PR128662](https://gcc.gnu.org/PR128662), fixed for GCC 17
+* Reported only where the zero case is replaced in view: a CMOVZ into the
+  destination at 32 or 64 bits, or a JZ or JNZ whose zero side leaves the
+  register dead, with up to three instructions between that neither
+  branch, write the flags, nor read or write the destination. Elsewhere
+  the code may rely on the destination passing through, LLVM's `mov eax,
+  32 ; bsf eax, edi` among them, whose MOV already breaks the dependency.
+  Not flagged when the source or an address register is the destination,
+  when the preceding instruction redefined it, or for the REP forms, which
+  are TZCNT and LZCNT and belong to the POPCNT finding. The XOR's flags are
+  dead, since the scan writes every arithmetic flag
+* Measured on 2026-12-08 over the 7,403-file Fedora 45 corpus: 4,060 in
+  108 files. Go has 2,040 in 18 (`math/bits.TrailingZeros64` and `Len64`
+  compile to `bsf rdx, rsi ; mov edi, 64 ; cmove rdx, rdi`; rclone 332,
+  podman 214), Mesa 1,599 in 13 (libgallium 732, the Radeon Vulkan driver
+  207), clang-built code 148 in 5. The census in `tools/shapescan` counts
+  1,371 by accepting only an adjacent CMOVZ or branch
+
 ## missing POPCNT dependency break
 
 * `F30FB8C1` (POPCNT EAX, ECX) -- on Sandy Bridge through Cascade Lake the
@@ -835,8 +861,10 @@ argue for or against each, live in [TODO.md](TODO.md).
   destination, or when the preceding instruction already redefined the
   register -- the mitigation gcc and clang emit. LZCNT and TZCNT (affected
   through Broadwell) are flagged the same way; their legacy aliases
-  BSF/BSR are never flagged -- real silicon preserves their destination on
-  a zero source, which the xor would change
+  BSF/BSR are not -- real silicon preserves their destination on a zero
+  source, which the xor would change, so they are the
+  [missing BSF/BSR dependency break](#missing-bsfbsr-dependency-break),
+  reported only where the code replaces the zero case itself
 
 ## missing SSE dependency break
 

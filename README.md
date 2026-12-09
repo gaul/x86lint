@@ -57,6 +57,7 @@ with the corpus populations that argue for or against each, live in
 | [missing BZHI (only with `-m bmi2`)](analyses.md#missing-bzhi-only-with--m-bmi2) | `BZHI`, when the count is below the width; advisory |
 | [missing MOVBE (only with `-m movbe`)](analyses.md#missing-movbe-only-with--m-movbe) | `MOVBE` |
 | [missing MULX (only with `-m bmi2`)](analyses.md#missing-mulx-only-with--m-bmi2) | `MULX`, dropping the move out of the fixed register |
+| [missing BSF/BSR dependency break](analyses.md#missing-bsfbsr-dependency-break) | insert `XOR dst, dst` ahead of it, where a `CMOVZ` or `JZ` replaces the zero case |
 | [missing POPCNT dependency break](analyses.md#missing-popcnt-dependency-break) | insert `XOR dst, dst` ahead of it |
 | [missing SSE dependency break](analyses.md#missing-sse-dependency-break) | insert `XORPS dst, dst` ahead of it; advisory |
 | [stale VEX merge operand](analyses.md#stale-vex-merge-operand) | name the data source, or a dead register, as the merge operand |

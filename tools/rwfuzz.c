@@ -1877,7 +1877,84 @@ static void plant_fold(struct gen *g)
     int w = chance(&g->rng, 60) ? 64 : 32;
     static const char *const ALU[] = {"add", "sub", "and", "or", "xor", "cmp",
                                       "test", "mov"};
-    switch (rnd(&g->rng, 18)) {
+    switch (rnd(&g->rng, 19)) {
+    case 18: { // BSF/BSR, the zero case replaced or passed through
+        // A zero source half the time, so the case the XOR changes runs.
+        switch (rnd(&g->rng, 3)) {
+        case 0:
+            ADD("xor %s, %s", gpr(s, 32), gpr(s, 32));
+            break;
+        case 1:
+            ADD("and %s, 1", gpr(s, 32));
+            break;
+        default:
+            break;
+        }
+        gen_filler(g);
+        const char *scan = chance(&g->rng, 50) ? "bsf" : "bsr";
+        if (chance(&g->rng, 15)) {
+            any_mem(g, w, a, sizeof(a));
+            ADD("%s %s, %s", scan, gpr(r, w), a);
+        } else {
+            ADD("%s %s, %s", scan, gpr(r, w),
+                gpr(chance(&g->rng, 10) ? r : s, w));
+        }
+        for (unsigned k = rnd(&g->rng, 3); k > 0; --k) {
+            switch (rnd(&g->rng, 5)) {
+            case 0: // reads the destination: refused
+                ADD("mov %s, %s", gpr(t, 32), gpr(r, 32));
+                break;
+            case 1: // writes the flags: refused
+                ADD("add %s, 3", gpr(t, 32));
+                break;
+            default: // t may be the destination, which refuses too
+                ADD("mov %s, %d", gpr(t, 32), (int) rnd(&g->rng, 100));
+                break;
+            }
+        }
+        int c = body_reg(g);
+        switch (rnd(&g->rng, 6)) {
+        case 0: case 1:
+            ADD("cmove %s, %s", gpr(r, w), gpr(c, w));
+            break;
+        case 2: // a narrow or inverted CMOV keeps the zero case
+            if (chance(&g->rng, 50)) {
+                ADD("cmove %s, %s", gpr(r, 16), gpr(c, 16));
+            } else {
+                ADD("cmovne %s, %s", gpr(r, w), gpr(c, w));
+            }
+            break;
+        case 3: { // JZ: the zero side at the target
+            int z = new_label(g->p), j = new_label(g->p);
+            ADD("jz @%d", z);
+            ADD("lea %s, [%s+3]", gpr(t, 64), gpr(r, 64));
+            ADD("jmp @%d", j);
+            if (chance(&g->rng, 75)) {
+                ADD("mov %s, 77", gpr(r, 32))->label = (short) z;
+            } else {
+                ADD("lea %s, [%s+1]", gpr(t, 64), gpr(r, 64))->label =
+                    (short) z;
+            }
+            ADD("add %s, %s", gpr(t, 64), gpr(r, 64))->label = (short) j;
+            break;
+        }
+        case 4: { // JNZ: the zero side falls through
+            int n = new_label(g->p);
+            ADD("jnz @%d", n);
+            if (chance(&g->rng, 75)) {
+                ADD("mov %s, 77", gpr(r, 32));
+            } else {
+                ADD("lea %s, [%s+1]", gpr(t, 64), gpr(r, 64));
+            }
+            ADD("lea %s, [%s+3]", gpr(t, 64), gpr(r, 64))->label = (short) n;
+            break;
+        }
+        default: // nothing replaces it
+            ADD("mov %s, %s", gpr(t, 64), gpr(r, 64));
+            break;
+        }
+        break;
+    }
     case 17: { // MOVZX/MOVSX into a 16-bit register, then a reader
         const char *ext = chance(&g->rng, 50) ? "movzx" : "movsx";
         int sw = chance(&g->rng, 75) ? 8 : 16;
@@ -6020,6 +6097,7 @@ static const struct kind KINDS[] = {
     {"MOVZX/MOVSX to 16-bit register", rw_extend_r16, MODE_FOLD},
     {"missing SHLX/SHRX/SARX", rw_shlx, MODE_FOLD},
     {"missing POPCNT dependency break", rw_insert_xor, MODE_FOLD},
+    {"missing BSF/BSR dependency break", rw_insert_xor, MODE_FOLD},
     {"redundant reload", rw_frame_forward, MODE_FRAME},
     {"load of a just-stored value", rw_frame_forward, MODE_FRAME},
     {"load of a value the register still holds", rw_delete_frame_load,

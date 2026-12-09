@@ -8421,6 +8421,138 @@ static void check_add_cmp_test(void)
     ASSERT_FINDINGS(edge, "redundant CMP after ADD", 0);
 }
 
+// BSF/BSR keep their destination on a zero source, a true input; where a
+// CMOVZ or a JZ/JNZ visibly replaces the zero case, XOR dst, dst first
+// removes it. See bsf_false_dep.
+static void check_bsf_dep_test(void)
+{
+    const char *name = "missing BSF/BSR dependency break";
+    // Mesa's ffs: one finding.
+    static const uint8_t cmov[] = {
+        0x41, 0x0F, 0xBC, 0xCC,              // bsf ecx, r12d
+        0x0F, 0x44, 0xCF,                    // cmove ecx, edi
+        0x89, 0xC8,                          // mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(cmov, name, 1);
+
+    // 64-bit BSR: one finding.
+    static const uint8_t bsr64[] = {
+        0x48, 0x0F, 0xBD, 0xC7,              // bsr rax, rdi
+        0x48, 0x0F, 0x44, 0xC6,              // cmove rax, rsi
+        0xC3,
+    };
+    ASSERT_FINDINGS(bsr64, name, 1);
+
+    // A MOV to another register between: one finding.
+    static const uint8_t between[] = {
+        0x0F, 0xBC, 0xC7,                    // bsf eax, edi
+        0xB9, 0x20, 0x00, 0x00, 0x00,        // mov ecx, 32
+        0x0F, 0x44, 0xC1,                    // cmove eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(between, name, 1);
+
+    // JE to a side that redefines the destination: one finding.
+    static const uint8_t jz_dead[] = {
+        0x0F, 0xBC, 0xCF,                    // 0: bsf ecx, edi
+        0x74, 0x03,                          // 3: je 8
+        0x89, 0xC8,                          // 5: mov eax, ecx
+        0xC3,                                // 7: ret
+        0xB9, 0x20, 0x00, 0x00, 0x00,        // 8: mov ecx, 32
+        0x89, 0xC8,                          // 13: mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(jz_dead, name, 1);
+
+    // The zero side reads the destination: no finding.
+    static const uint8_t jz_live[] = {
+        0x0F, 0xBC, 0xCF,                    // 0: bsf ecx, edi
+        0x74, 0x03,                          // 3: je 8
+        0x89, 0xC8,                          // 5: mov eax, ecx
+        0xC3,                                // 7: ret
+        0x89, 0xC8,                          // 8: mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(jz_live, name, 0);
+
+    // The predecessor sets the zero-case default: no finding.
+    static const uint8_t preset[] = {
+        0xB9, 0x20, 0x00, 0x00, 0x00,        // mov ecx, 32
+        0x0F, 0xBC, 0xCF,                    // bsf ecx, edi
+        0x89, 0xC8,                          // mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(preset, name, 0);
+
+    // Nothing replaces the zero case: no finding.
+    static const uint8_t bare[] = {
+        0x0F, 0xBC, 0xCF,                    // bsf ecx, edi
+        0x89, 0xC8,                          // mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(bare, name, 0);
+
+    // CMOVNE keeps the zero case: no finding.
+    static const uint8_t cmovne[] = {
+        0x0F, 0xBC, 0xCF,                    // bsf ecx, edi
+        0x0F, 0x45, 0xCE,                    // cmovne ecx, esi
+        0x89, 0xC8,                          // mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(cmovne, name, 0);
+
+    // The destination read between: no finding.
+    static const uint8_t read_between[] = {
+        0x0F, 0xBC, 0xCF,                    // bsf ecx, edi
+        0x89, 0xCA,                          // mov edx, ecx
+        0x0F, 0x44, 0xCE,                    // cmove ecx, esi
+        0x01, 0xD1,                          // add ecx, edx
+        0x89, 0xC8,                          // mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS_AMONG(read_between, name, 0, 0);
+
+    // The flags rewritten between: no finding.
+    static const uint8_t flags_between[] = {
+        0x0F, 0xBC, 0xCF,                    // bsf ecx, edi
+        0x83, 0xC2, 0x02,                    // add edx, 2
+        0x0F, 0x44, 0xCE,                    // cmove ecx, esi
+        0x89, 0xC8,                          // mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(flags_between, name, 0);
+
+    // The source is the destination: no finding.
+    static const uint8_t self[] = {
+        0x0F, 0xBC, 0xC9,                    // bsf ecx, ecx
+        0x0F, 0x44, 0xCE,                    // cmove ecx, esi
+        0x89, 0xC8,                          // mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS(self, name, 0);
+
+    // A 16-bit CMOVZ leaves bits 16-63 of the zero case: no finding.
+    static const uint8_t cmov16[] = {
+        0x0F, 0xBC, 0xCF,                    // bsf ecx, edi
+        0x66, 0x0F, 0x44, 0xCE,              // cmove cx, si
+        0x89, 0xC8,                          // mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS_AMONG(cmov16, name, 0, 0);
+
+    // REP BSF is TZCNT, whose false dependency is the POPCNT family's
+    // finding, not this one.
+    static const uint8_t tzcnt[] = {
+        0xF3, 0x0F, 0xBC, 0xCF,              // tzcnt ecx, edi
+        0x0F, 0x44, 0xCE,                    // cmove ecx, esi
+        0x89, 0xC8,                          // mov eax, ecx
+        0xC3,
+    };
+    ASSERT_FINDINGS_AMONG(tzcnt, name, 0, 1);
+    ASSERT_FINDINGS(tzcnt, "missing POPCNT dependency break", 1);
+}
+
 // MOVZX/MOVSX into a 16-bit register merges bits 16-63; the 32-bit
 // destination is a byte shorter, sound when those bits are dead. See
 // extend_to_r16.
@@ -13773,6 +13905,7 @@ int main(int argc, char *argv[])
     check_shr_extension_test();
     check_store_forwarding_test();
     check_extend_to_r16_test();
+    check_bsf_dep_test();
     check_cmov_mov_test();
     check_cmov_be_compare_test();
     check_oversized_vex_displacement_test();

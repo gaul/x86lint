@@ -12946,6 +12946,120 @@ static bool and_movzx_foldable(const uint8_t *inst, size_t len,
     return imm < 0x80 || !flags_live_after(inst, len, after, FLAG_SF);
 }
 
+static int const_slot(xed_reg_enum_t r);
+
+// The carry flag materialized only to be added, which ADC or SBB does:
+//
+//   setb al ; movzx eax, al ; add rcx, rax  ->  adc rcx, 0
+//   setb dl ; sub r13, rdx                  ->  sbb r13, 0
+//   setae al ; add ecx, eax                 ->  sbb ecx, -1
+//   setae al ; sub ecx, eax                 ->  adc ecx, -1
+//
+// the last three with the register's bits 63:8 already zero, as in Botan's
+// bignum code, `xor eax, eax ; add r9, [rsi+8] ; setb al ; add rcx, rax ;
+// adc r10, 0`. LLVM's ADC/SBB combine has long done this (#228710 extended
+// it to SETA); Go's bits.Add64 and bits.Sub64 carries and GCC's leave the
+// SETcc, MOVZX and ADD, two or three instructions where one does.
+//
+// SETB reads CF itself, so ADD x, CF is ADC x, 0 and SUB x, CF is SBB x, 0:
+// the same sum, and the same flags, every one of which is a function of the
+// mathematical sum or difference and the operands' signs, which agree. SETAE
+// is 1 - CF: ADD x, 1 - CF is x - (-1) - CF, SBB x, -1, and SUB x, 1 - CF is
+// x + (-1) + CF, ADC x, -1, the same results with other flags, so the flags
+// must be dead after. Other conditions need the compare reworked and are
+// left alone; after an FP compare that is not even sound.
+//
+// The ADD must read nothing but the 0 or 1: its source is the SETcc's byte
+// itself, or a wider form of the register whose bits 63:8 are zero on every
+// path here (`upper_zero`, which the dispatcher keeps; see upper_zero_step),
+// or the MOVZX in between that makes them so. Both registers go unwritten by
+// the rewrite, so the SETcc's and the MOVZX's must be dead after the ADD,
+// and neither may be the ADD's destination. Nothing between the SETcc and
+// the ADD writes the flags, MOVZX being the only instruction allowed there,
+// and no edge may enter at the MOVZX or the ADD, which a path skipping the
+// SETcc would then run with other contents. Register operands only; a high
+// byte (SETB AH) is refused. `*movzx_out` is the MOVZX's offset or SIZE_MAX.
+static bool setcc_add_carry_foldable(const uint8_t *inst, size_t len,
+                                     const uint8_t *branch_targets,
+                                     size_t next,
+                                     const xed_decoded_inst_t *setcc,
+                                     uint16_t upper_zero, size_t *movzx_out)
+{
+    *movzx_out = SIZE_MAX;
+    xed_iclass_enum_t sc = xed_decoded_inst_get_iclass(setcc);
+    if ((sc != XED_ICLASS_SETB && sc != XED_ICLASS_SETNB) ||
+        xed_decoded_inst_number_of_memory_operands(setcc) != 0 ||
+        next >= len) {
+        return false;
+    }
+    xed_reg_enum_t b = xed_decoded_inst_get_reg(setcc, XED_OPERAND_REG0);
+    if (xed_reg_class(b) != XED_REG_CLASS_GPR ||
+        b == XED_REG_AH || b == XED_REG_BH || b == XED_REG_CH ||
+        b == XED_REG_DH) {
+        return false;
+    }
+    xed_reg_enum_t r = xed_get_largest_enclosing_register(b);
+    xed_reg_enum_t g = r;           // the register the ADD reads
+    bool zero_above = false;        // its bits 63:8 are zero at the ADD
+    size_t add_offset = next;
+
+    xed_decoded_inst_t op;
+    decode_init(&op);
+    if (xed_decode(&op, inst + next, len - next) != XED_ERROR_NONE) {
+        return false;
+    }
+    if (xed_decoded_inst_get_iclass(&op) == XED_ICLASS_MOVZX) {
+        xed_reg_enum_t d = xed_decoded_inst_get_reg(&op, XED_OPERAND_REG0);
+        if (xed_decoded_inst_number_of_memory_operands(&op) != 0 ||
+            xed_decoded_inst_get_reg(&op, XED_OPERAND_REG1) != b ||
+            xed_get_register_width_bits64(d) < 32) {
+            return false;
+        }
+        g = xed_get_largest_enclosing_register(d);
+        zero_above = true;
+        *movzx_out = next;
+        add_offset = next + xed_decoded_inst_get_length(&op);
+        decode_init(&op);
+        if (add_offset >= len ||
+            xed_decode(&op, inst + add_offset, len - add_offset) !=
+                XED_ERROR_NONE) {
+            return false;
+        }
+    } else {
+        int slot = const_slot(r);
+        zero_above = slot >= 0 && (upper_zero & (1u << slot)) != 0;
+    }
+
+    xed_iclass_enum_t ac = xed_decoded_inst_get_iclass(&op);
+    const xed_inst_t *ai = xed_decoded_inst_inst(&op);
+    if ((ac != XED_ICLASS_ADD && ac != XED_ICLASS_SUB) ||
+        xed_operand_name(xed_inst_operand(ai, 0)) != XED_OPERAND_REG0 ||
+        xed_operand_name(xed_inst_operand(ai, 1)) != XED_OPERAND_REG1) {
+        return false;
+    }
+    xed_reg_enum_t x = xed_decoded_inst_get_reg(&op, XED_OPERAND_REG0);
+    xed_reg_enum_t s = xed_decoded_inst_get_reg(&op, XED_OPERAND_REG1);
+    xed_reg_enum_t xp = xed_get_largest_enclosing_register(x);
+    if (xed_reg_class(x) != XED_REG_CLASS_GPR ||
+        xed_get_largest_enclosing_register(s) != g || xp == g || xp == r ||
+        s == XED_REG_AH || s == XED_REG_BH || s == XED_REG_CH ||
+        s == XED_REG_DH ||
+        (s != b && !zero_above)) {
+        return false;
+    }
+
+    size_t after = add_offset + xed_decoded_inst_get_length(&op);
+    if (branch_target_in(branch_targets, next, after)) {
+        return false;
+    }
+    if (reg_live_after_branch(inst, len, after, r) ||
+        (g != r && reg_live_after_branch(inst, len, after, g))) {
+        return false;
+    }
+    return sc == XED_ICLASS_SETB ||
+           !flags_live_after(inst, len, after, FLAG_ARITH);
+}
+
 // Advisory: a load that store-to-load forwarding cannot serve.
 //
 //   mov [rsp+0x10], rdx ; mov [rsp+0x8], rax ; movups xmm0, [rsp+0x8]
@@ -15949,6 +16063,74 @@ static enum const_verdict const_remat_step(struct const_map *map,
     return verdict;
 }
 
+// The GPRs whose bits 63:8 are zero on every path reaching an instruction,
+// for setcc_add_carry_foldable: bit n is RAX + n. The dispatcher clears the
+// mask at a branch target and a decode resync, judges the instruction
+// against it, then steps it over the instruction here. A zero idiom at 32
+// or 64 bits, a MOVZX from a byte into 32 or 64 bits and a MOV of a constant
+// below 256 set a register's bit; a write of its low byte (SETcc AL) keeps
+// it; any other write clears it, conditional ones included, and so does
+// every call, return, unconditional jump, interrupt and syscall. A
+// conditional branch keeps the mask: the instruction after it is reached by
+// falling through, and if also by the branch it is a branch target.
+static uint16_t upper_zero_step(uint16_t mask, const xed_decoded_inst_t *d)
+{
+    switch (xed_decoded_inst_get_category(d)) {
+    case XED_CATEGORY_CALL:
+    case XED_CATEGORY_RET:
+    case XED_CATEGORY_UNCOND_BR:
+    case XED_CATEGORY_INTERRUPT:
+    case XED_CATEGORY_SYSCALL:
+    case XED_CATEGORY_SYSRET:
+        return 0;
+    default:
+        break;
+    }
+
+    const xed_inst_t *xi = xed_decoded_inst_inst(d);
+    for (unsigned i = 0; i < xed_inst_noperands(xi); ++i) {
+        const xed_operand_t *op = xed_inst_operand(xi, i);
+        xed_operand_enum_t nm = xed_operand_name(op);
+        if (!xed_operand_is_register(nm) || !xed_operand_written(op)) {
+            continue;
+        }
+        xed_reg_enum_t r = xed_decoded_inst_get_reg(d, nm);
+        int w = const_slot(r);
+        if (w < 0) {
+            continue;
+        }
+        bool low8 = xed_get_register_width_bits64(r) == 8 &&
+                    r != XED_REG_AH && r != XED_REG_BH && r != XED_REG_CH &&
+                    r != XED_REG_DH;
+        if (!low8) {
+            mask &= (uint16_t) ~(1u << w);
+        }
+    }
+
+    xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(d);
+    xed_reg_enum_t dest = xed_decoded_inst_get_reg(d, XED_OPERAND_REG0);
+    int slot = -1;
+    uint64_t value = 0;
+    if (xed_decoded_inst_number_of_memory_operands(d) == 0 &&
+        (ic == XED_ICLASS_XOR || ic == XED_ICLASS_SUB) &&
+        dest == xed_decoded_inst_get_reg(d, XED_OPERAND_REG1) &&
+        xed_reg_class(dest) == XED_REG_CLASS_GPR &&
+        xed_get_register_width_bits64(dest) >= 32) {
+        slot = const_slot(dest);
+    } else if (ic == XED_ICLASS_MOVZX &&
+               xed_reg_class(dest) == XED_REG_CLASS_GPR &&
+               xed_get_register_width_bits64(dest) >= 32 &&
+               xed_decoded_inst_operand_length_bits(d, 1) == 8) {
+        slot = const_slot(dest);
+    } else if (const_mov_value(d, &slot, &value) && value >= 256) {
+        slot = -1;
+    }
+    if (slot >= 0) {
+        mask |= (uint16_t) (1u << slot);
+    }
+    return mask;
+}
+
 
 // The frame-slot table: what each recently accessed stack slot is known to
 // hold, carried forward one instruction at a time like the constant map
@@ -17376,6 +17558,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
     // xmm_zero_state).
     struct xmm_zero_state xmm_zero = {0};
 
+    // The GPRs whose bits 63:8 are zero on every path here (see
+    // upper_zero_step).
+    uint16_t upper_zero = 0;
+
     // The NOT inside the last BZHI advice's window, whose ANDN fold that
     // advice already accounts for.
     size_t bzhi_not_offset = SIZE_MAX;
@@ -17415,6 +17601,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             frame_table_reset(&frame_table);
             xmm_zero.mask = 0;
             xmm_zero.falls_through = false;
+            upper_zero = 0;
             offset += 1;
             continue;
         }
@@ -17425,6 +17612,13 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
 
         uint32_t xmm_zeroed = xmm_zero_enter(&xmm_zero, offset, &xedd,
                                              branch_targets, backward_targets);
+
+        // The registers known byte-valued before this instruction, and after
+        // it for the next one.
+        uint16_t upper_zero_here =
+            branch_target_in(branch_targets, offset, offset + 1) ? 0
+                                                                 : upper_zero;
+        upper_zero = upper_zero_step(upper_zero_here, &xedd);
 
         // Advisory: a load that store forwarding cannot serve, because it
         // spans the stores made just before it. The window steps over every
@@ -18060,6 +18254,25 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             ++errors;
         }
 
+        // Multi-instruction peephole: setb/setae X ; [movzx Y, X] ; add/sub
+        // Z, Y is adc/sbb Z, 0 or -1. Reported against the SETcc (at
+        // `offset`), which goes with the MOVZX; the ADD/SUB changes. The
+        // SETZU and zero-extension advice below would keep the MOVZX's
+        // work, so a fold here stands them down. See
+        // setcc_add_carry_foldable.
+        size_t carry_movzx;
+        bool carry_fold = offset != deleted_at &&
+            setcc_add_carry_foldable(inst, len, branch_targets, next, &xedd,
+                                     upper_zero_here, &carry_movzx);
+        if (carry_fold) {
+            emit_finding(&sink, "SETcc+ADD foldable to ADC/SBB", offset, &xedd,
+                inst + offset);
+            ++errors;
+            if (carry_movzx != SIZE_MAX) {
+                deleted_at = carry_movzx;
+            }
+        }
+
         // Multi-instruction peephole: setcc X ; movzx of X into its own
         // 32/64-bit parent. Under -m apx the pair is one zero-upper setcc
         // -- setzu.cc r32 writes the 0/1 result zero-extended to 64 bits
@@ -18075,7 +18288,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // One matcher, one site, one finding either way. See
         // setcc_movzx_zero_extend.
         xed_decoded_inst_t widen_movzx;
-        if (setcc_movzx_zero_extend(inst, len, branch_targets, next, &xedd,
+        if (!carry_fold &&
+            setcc_movzx_zero_extend(inst, len, branch_targets, next, &xedd,
                                     &widen_movzx)) {
             if ((extensions & X86LINT_EXT_APX) != 0) {
                 // The zero-upper form replaces the pair in place, so under

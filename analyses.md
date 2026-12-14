@@ -1695,6 +1695,40 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   GCC: 14 in 9 files, among them a switch's range check emitted
   twice (`cmp dl, 0x11 ; ja ; ja`, libselinux and openconnect)
 
+## SETcc+ADD foldable to ADC/SBB
+
+* `0F92C0 0FB6C0 4829C2` (SETB AL; MOVZX EAX, AL; SUB RDX, RAX) instead of
+  `4883DA00` (SBB RDX, 0). Adding the carry flag is ADC with 0 and
+  subtracting it SBB with 0, giving the same result and the same flags, so
+  a carry chain read after it still sees the right CF. SETAE is 1 - CF:
+  adding it is SBB with -1 and subtracting it ADC with -1, the same result
+  with other flags, which must then be dead. LLVM's ADC/SBB combine has long
+  done this, and #228710 (abef48f7c85b) extended it to SETA after LLVM 23
+  branched. Go and GCC leave the SETcc in place
+* The ADD must read only the 0 or 1: the SETcc's own byte, a MOVZX of it in
+  between, or a wider form of a register whose bits 63:8 are zero on every
+  path. A dispatcher mask tracks those bits, set by a 32- or 64-bit zero
+  idiom, a MOVZX from a byte or a MOV of a constant below 256, kept by a
+  low-byte write, and cleared by any other write, a call, an unconditional
+  transfer or a branch target. The rewrite leaves the SETcc's register,
+  and the MOVZX's, holding something else, so both must be dead after the
+  ADD, and neither may be its destination. No edge may enter at the MOVZX
+  or the ADD. Register operands only, and never a high byte. The SETA and
+  SETBE forms need the compare's operands swapped, which is unsound after
+  an FP compare (NaN), and are not reported
+* Measured on 2026-12-14 over the 7,403-file Fedora 45 corpus: 421 in 26
+  files, 408 of them SETB, of the 1,008 adjacent SETB/SETAE shapes before
+  the gates. Go: 256 in 9 binaries, around 42 in each large one (rclone,
+  podman, skopeo, gh, toolbox, ipp-usb), 240 of those 253 in the
+  `bits.Add64`/`Sub64` carries of `crypto/internal/fips140`'s fiat-crypto
+  NIST curves and edwards25519, the rest in `math/big` and compress
+  (`setb al ; movzx eax, al ; sub rdx, rax` in `nat.divBasic`). GCC:
+  Botan 3 96, its Montgomery reductions
+  (`xor eax, eax ; add r9, [rsi+8] ; setb al ; add rcx, rax ; adc r10, 0`),
+  and libmpfr 3. LLVM: Chromium 45, every one in llvm-libc's
+  correctly rounded math (`log1p`, `expm1`, `exp10`, the 128-bit
+  DyadicFloat). The other 21 are scattered across 14 files
+
 ## shift pair foldable into extend
 
 * `C1E018 C1F818` (SHL EAX, 24; SAR EAX, 24) -- shifting the low byte to the

@@ -103,6 +103,7 @@ with the corpus populations that argue for or against each, live in
 | [redundant TEST after SETcc](analyses.md#redundant-test-after-setcc) | branch on the compare's flags directly |
 | [redundant TEST after shift](analyses.md#redundant-test-after-shift) | branch on the shift's flags directly |
 | [redundant TEST immediate](analyses.md#redundant-test-immediate) | `TEST reg, reg` |
+| [SETcc+ADD foldable to ADC/SBB](analyses.md#setccadd-foldable-to-adcsbb) | `ADC reg, 0` or `SBB reg, 0` (-1 after `SETAE`), with no `SETcc` or `MOVZX` |
 | [shift pair foldable into extend](analyses.md#shift-pair-foldable-into-extend) | `MOVSX`/`MOVZX` |
 | [SHR+zero-extension foldable](analyses.md#shrzero-extension-foldable) | `SHR r32, k` alone, when the extension keeps just the bits a 32-bit shift leaves |
 | [split compare/branch pair](analyses.md#split-comparebranch-pair) | move the instruction between a `CMP`/`TEST` and its `Jcc` above the compare, so the pair fuses |

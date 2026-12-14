@@ -1169,7 +1169,82 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 30)) {
+    switch (rnd(&g->rng, 31)) {
+    case 30: { // SETB/SETAE ; [MOVZX] ; ADD/SUB of the 0 or 1
+        // Three ways to make the register read 0 or 1: a MOVZX between, a
+        // zeroing before the compare, a byte ADD. Now and then another
+        // condition, a 16-bit MOVZX, no zeroing, the register read after
+        // or the flags left live, each of which must be refused.
+        const char *cc = chance(&g->rng, 85) ? (chance(&g->rng, 60) ? "b"
+                                                                    : "ae")
+                                             : rand_cc(g);
+        int x = body_reg_other(g, r);
+        int t = body_reg_other(g, r);
+        int form = (int) rnd(&g->rng, 10);
+        int aw = chance(&g->rng, 50) ? 64 : 32;
+        const char *op = chance(&g->rng, 50) ? "add" : "sub";
+        int gr = r;
+        if (form < 3) {
+            // The zeroing before a compare of other registers.
+            if (chance(&g->rng, 85)) {
+                ADD("xor %s, %s", gpr(r, 32), gpr(r, 32));
+            }
+            // Now and then a write between that keeps bits 63:8 zero or
+            // not: a byte, a word, a high byte, a constant, a call.
+            static const char *const HI[] = {"ah", "ch", "dh", "bh"};
+            switch (chance(&g->rng, 25) ? rnd(&g->rng, 5) : 5) {
+            case 0:
+                ADD("mov %s, %s", gpr(r, 8), gpr(t, 8));
+                break;
+            case 1:
+                ADD("mov %s, %s", gpr(r, 16), gpr(t, 16));
+                break;
+            case 2:
+                if (r < 4) {
+                    ADD("mov %s, %d", HI[r], 1 + (int) rnd(&g->rng, 255));
+                }
+                break;
+            case 3:
+                ADD("mov %s, %d", gpr(r, 32), (int) rnd(&g->rng, 512));
+                break;
+            case 4:
+                ADD("call @%d", STUB_LABEL);
+                break;
+            default:
+                break;
+            }
+            ADD("cmp %s, %s", gpr(x, aw), gpr(t, aw));
+            ADD("set%s %s", cc, gpr(r, 8));
+            ADD("%s %s, %s", op, gpr(x, aw), gpr(r, aw));
+        } else if (form < 5) {
+            ADD("cmp %s, %s", gpr(x, w), gpr(t, w));
+            ADD("set%s %s", cc, gpr(r, 8));
+            ADD("%s %s, %s", op, gpr(x, 8), gpr(r, 8));
+        } else {
+            if (chance(&g->rng, 30)) {
+                gr = body_reg_other(g, x);
+            }
+            ADD("cmp %s, %s", gpr(x, aw), gpr(t, aw));
+            ADD("set%s %s", cc, gpr(r, 8));
+            ADD("movzx %s, %s", gpr(gr, chance(&g->rng, 10) ? 16 :
+                                       chance(&g->rng, 50) ? 64 : 32),
+                gpr(r, 8));
+            // Now and then into the SETcc's own register.
+            ADD("%s %s, %s", op, gpr(gr != r && chance(&g->rng, 15) ? r : x,
+                                     aw), gpr(gr, aw));
+        }
+        // Kill what the rewrite leaves different, most of the time.
+        if (chance(&g->rng, 85)) {
+            ADD("mov %s, %d", gpr(r, 32), (int) rnd(&g->rng, 300));
+        }
+        if (gr != r && chance(&g->rng, 85)) {
+            ADD("mov %s, %d", gpr(gr, 32), (int) rnd(&g->rng, 300));
+        }
+        if (chance(&g->rng, 70)) {
+            gen_flag_definer(g);
+        }
+        break;
+    }
     case 29: { // Jcc ; Jcc on one condition, the second never taken
         // Now and then another condition, which can be taken, or a branch
         // from before the compare entering at the second with its own
@@ -5907,6 +5982,49 @@ static bool rw_repeated_jcc(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// set{b,ae} r8 ; [movzx g, r8] ; add/sub x, g -> adc/sbb x, 0 or -1.
+static bool rw_setcc_add_carry(const struct view *v, int i, struct prog *out,
+                               char *why, size_t whylen)
+{
+    struct ins sc, a;
+    ins_parse(itext(v, i), &sc);
+    bool ae;
+    if (strcmp(sc.mn, "setb") == 0 || strcmp(sc.mn, "setc") == 0 ||
+        strcmp(sc.mn, "setnae") == 0) {
+        ae = false;
+    } else if (strcmp(sc.mn, "setae") == 0 || strcmp(sc.mn, "setnc") == 0 ||
+               strcmp(sc.mn, "setnb") == 0) {
+        ae = true;
+    } else {
+        FAIL("not SETB or SETAE");
+    }
+    int j = next_insn(v, i), k = j;
+    if (j < 0) {
+        FAIL("nothing after the SETcc");
+    }
+    ins_parse(itext(v, j), &a);
+    if (strcmp(a.mn, "movzx") == 0) {
+        k = next_insn(v, j);
+        if (k < 0) {
+            FAIL("nothing after the MOVZX");
+        }
+        ins_parse(itext(v, k), &a);
+    }
+    bool add = strcmp(a.mn, "add") == 0;
+    if ((!add && strcmp(a.mn, "sub") != 0) || a.nop != 2) {
+        FAIL("`%s` is not an ADD or SUB", itext(v, k));
+    }
+    // ADD of CF is ADC 0, SUB of it SBB 0; ADD of 1 - CF is SBB -1, SUB of
+    // it ADC -1.
+    item_set(&out->it[k], "%s %s, %d", add != ae ? "adc" : "sbb", a.op[0],
+             ae ? -1 : 0);
+    delete_item(out, i);
+    if (j != k) {
+        delete_item(out, j);
+    }
+    return true;
+}
+
 // mov a, b ; and a, X -> test b, X (test X, b for a memory X).
 static bool rw_mov_and_test(const struct view *v, int i, struct prog *out,
                             char *why, size_t whylen)
@@ -6150,6 +6268,7 @@ static const struct kind KINDS[] = {
     {"SHR+zero-extension foldable", rw_shr_ext, MODE_FLAGS},
     {"AND+MOVZX foldable", rw_and_movzx, MODE_FLAGS},
     {"repeated conditional branch", rw_repeated_jcc, MODE_FLAGS},
+    {"SETcc+ADD foldable to ADC/SBB", rw_setcc_add_carry, MODE_FLAGS},
     {"suboptimal BE/A compare", rw_cmov_be, MODE_FLAGS},
     {"redundant TEST after SETcc", rw_setcc_test, MODE_FLAGS},
     {"suboptimal SETcc inversion", rw_setcc_xor, MODE_FLAGS},

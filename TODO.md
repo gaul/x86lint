@@ -3055,7 +3055,7 @@ files against libxul, libgallium and glibc:
 | --- | --- | --- | --- |
 | `Jcc ; Jcc`, one condition (b11881e5daa2) | 694 | 4 | shipped as "repeated conditional branch" |
 | `CMP/TEST ; Jcc` repeated | 4,032 | 220 | not dead: every one of libclang's 201 second copies is a branch target |
-| `SETB/SETAE` into ADD/SUB, an ADC/SBB | 130 | 8 | small |
+| `SETB/SETAE` into ADD/SUB, an ADC/SBB | 130 | 8 | shipped as "SETcc+ADD foldable to ADC/SBB" |
 | `MOV ; SHL ; SUB` as `NEG ; LEA` (54702ff00a04) | 0 | 51 | absent from clang's code |
 | shift pairs, `SETO ; NEG` as SBB | at most 3 | at most 2 | absent |
 
@@ -3066,6 +3066,17 @@ tests that reassoc merges into the table's bounds check, so GCC 16 emits
 (2026-12-14). Trunk lost the adjacent pair when c9609467230 (PR128102)
 moved switch lowering after reassoc, but still tests the range twice in
 four compares, which no x86lint window can see.
+
+The rest of the 68 commits were sized over the whole corpus (2026-12-14).
+LZCNT/TZCNT followed by `cmp src, 1` before a CF reader (b1a6a90dff53) is
+absent: 20 pairs, none read only CF. SETcc added into a register
+(abef48f7c85b) shipped in its CF-direct form as "SETcc+ADD foldable to
+ADC/SBB": 421 in 26 files through the gates, of 1,008 adjacent SETB/SETAE
+shapes, mostly Go's fips140 field arithmetic, Botan 3 and Chromium's
+llvm-libc math. The SETA/SETBE forms (about 2,900, plus 2,262 where the
+SETcc's register is the destination) need the compare swapped, unsound
+after an FP compare, for one instruction at best. Not built. The rest of
+the 68 leave no local shape, so the test diffs since the branch are spent.
 
 ## Candidate lenses (2026-11-05)
 

@@ -8637,6 +8637,249 @@ static void check_repeated_jcc_test(void)
     ASSERT_FINDINGS(rex, name, 0);
 }
 
+static void check_setcc_add_carry_test(void)
+{
+    const char *name = "SETcc+ADD foldable to ADC/SBB";
+    // Go's carry: setb ; movzx ; add of the 64-bit register, one finding.
+    static const uint8_t movzx64[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 3: setb al
+        0x0F, 0xB6, 0xC0,                    // 6: movzx eax, al
+        0x48, 0x01, 0xC1,                    // 9: add rcx, rax
+        0x48, 0x89, 0xC8,                    // 12: mov rax, rcx
+        0xC3,                                // 15: ret
+    };
+    ASSERT_FINDINGS(movzx64, name, 1);
+
+    // Botan's form: the register zeroed before the compare, no MOVZX, the
+    // SUB reading it whole: one finding.
+    static const uint8_t xorsub[] = {
+        0x31, 0xD2,                          // 0: xor edx, edx
+        0x48, 0x39, 0xF7,                    // 2: cmp rdi, rsi
+        0x0F, 0x92, 0xC2,                    // 5: setb dl
+        0x49, 0x29, 0xD0,                    // 8: sub r8, rdx
+        0xBA, 0x01, 0x00, 0x00, 0x00,        // 11: mov edx, 1
+        0x4C, 0x89, 0xC0,                    // 16: mov rax, r8
+        0xC3,                                // 19: ret
+    };
+    ASSERT_FINDINGS(xorsub, name, 1);
+
+    // The same without the zeroing, bits 63:8 unknown: no finding.
+    static const uint8_t noxor[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x92, 0xC2,                    // 3: setb dl
+        0x49, 0x29, 0xD0,                    // 6: sub r8, rdx
+        0xBA, 0x01, 0x00, 0x00, 0x00,        // 9: mov edx, 1
+        0x4C, 0x89, 0xC0,                    // 14: mov rax, r8
+        0xC3,                                // 17: ret
+    };
+    ASSERT_FINDINGS(noxor, name, 0);
+
+    // A byte ADD of the SETcc's own byte needs no zeroing: one finding.
+    static const uint8_t byte[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 3: setb al
+        0x00, 0xC1,                          // 6: add cl, al
+        0x48, 0x89, 0xC8,                    // 8: mov rax, rcx
+        0xC3,                                // 11: ret
+    };
+    ASSERT_FINDINGS(byte, name, 1);
+
+    // SETAE, flags dead at the return: one finding (sbb rcx, -1).
+    static const uint8_t setae[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x93, 0xC0,                    // 3: setae al
+        0x0F, 0xB6, 0xC0,                    // 6: movzx eax, al
+        0x48, 0x01, 0xC1,                    // 9: add rcx, rax
+        0x48, 0x89, 0xC8,                    // 12: mov rax, rcx
+        0xC3,                                // 15: ret
+    };
+    ASSERT_FINDINGS(setae, name, 1);
+
+    // SETAE with the ADD's carry read after, which SBB sets otherwise: no
+    // finding.
+    static const uint8_t setaelive[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x93, 0xC0,                    // 3: setae al
+        0x0F, 0xB6, 0xC0,                    // 6: movzx eax, al
+        0x48, 0x01, 0xC1,                    // 9: add rcx, rax
+        0x48, 0x83, 0xD2, 0x00,              // 12: adc rdx, 0
+        0x48, 0x89, 0xC8,                    // 16: mov rax, rcx
+        0xC3,                                // 19: ret
+    };
+    ASSERT_FINDINGS(setaelive, name, 0);
+
+    // SETB with the carry read after, which ADC sets alike: one finding.
+    static const uint8_t setblive[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 3: setb al
+        0x0F, 0xB6, 0xC0,                    // 6: movzx eax, al
+        0x48, 0x01, 0xC1,                    // 9: add rcx, rax
+        0x48, 0x83, 0xD2, 0x00,              // 12: adc rdx, 0
+        0x48, 0x89, 0xC8,                    // 16: mov rax, rcx
+        0xC3,                                // 19: ret
+    };
+    ASSERT_FINDINGS(setblive, name, 1);
+
+    // The 0 or 1 read again after the ADD: no finding.
+    static const uint8_t regread[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 3: setb al
+        0x0F, 0xB6, 0xC0,                    // 6: movzx eax, al
+        0x48, 0x01, 0xC1,                    // 9: add rcx, rax
+        0x48, 0x89, 0xC2,                    // 12: mov rdx, rax
+        0x48, 0x89, 0xC8,                    // 15: mov rax, rcx
+        0xC3,                                // 18: ret
+    };
+    ASSERT_FINDINGS(regread, name, 0);
+
+    // The SETcc's register is the ADD's destination, its carry read after:
+    // no finding.
+    static const uint8_t dst[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 3: setb al
+        0x0F, 0xB6, 0xD0,                    // 6: movzx edx, al
+        0x01, 0xD0,                          // 9: add eax, edx
+        0x48, 0x83, 0xD1, 0x00,              // 11: adc rcx, 0
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 15: mov eax, 1
+        0xBA, 0x02, 0x00, 0x00, 0x00,        // 20: mov edx, 2
+        0x48, 0x89, 0xC8,                    // 25: mov rax, rcx
+        0xC3,                                // 28: ret
+    };
+    ASSERT_FINDINGS(dst, name, 0);
+
+    // A branch enters at the ADD, skipping the SETcc: no finding.
+    static const uint8_t edgeadd[] = {
+        0x85, 0xF6,                          // 0: test esi, esi
+        0x74, 0x09,                          // 2: je 13
+        0x48, 0x39, 0xF7,                    // 4: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 7: setb al
+        0x0F, 0xB6, 0xC0,                    // 10: movzx eax, al
+        0x48, 0x01, 0xC1,                    // 13: add rcx, rax
+        0x48, 0x89, 0xC8,                    // 16: mov rax, rcx
+        0xC3,                                // 19: ret
+    };
+    ASSERT_FINDINGS(edgeadd, name, 0);
+
+    // A branch from before the zeroing enters at the SETcc: no finding.
+    static const uint8_t edgexor[] = {
+        0x85, 0xF6,                          // 0: test esi, esi
+        0x74, 0x05,                          // 2: je 9
+        0x31, 0xC0,                          // 4: xor eax, eax
+        0x48, 0x39, 0xF7,                    // 6: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 9: setb al
+        0x48, 0x01, 0xC1,                    // 12: add rcx, rax
+        0x48, 0x89, 0xC8,                    // 15: mov rax, rcx
+        0xC3,                                // 18: ret
+    };
+    ASSERT_FINDINGS(edgexor, name, 0);
+
+    // AH written after the zeroing: no finding.
+    static const uint8_t highbyte[] = {
+        0x31, 0xC0,                          // 0: xor eax, eax
+        0x88, 0xD4,                          // 2: mov ah, dl
+        0x48, 0x39, 0xF7,                    // 4: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 7: setb al
+        0x48, 0x01, 0xC1,                    // 10: add rcx, rax
+        0x48, 0x89, 0xC8,                    // 13: mov rax, rcx
+        0xC3,                                // 16: ret
+    };
+    ASSERT_FINDINGS(highbyte, name, 0);
+
+    // AX written after the zeroing: no finding.
+    static const uint8_t word[] = {
+        0x31, 0xC0,                          // 0: xor eax, eax
+        0x66, 0x89, 0xF0,                    // 2: mov ax, si
+        0x48, 0x39, 0xF7,                    // 5: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 8: setb al
+        0x48, 0x01, 0xC1,                    // 11: add rcx, rax
+        0x48, 0x89, 0xC8,                    // 14: mov rax, rcx
+        0xC3,                                // 17: ret
+    };
+    ASSERT_FINDINGS(word, name, 0);
+
+    // A memory destination: no finding.
+    static const uint8_t memdst[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 3: setb al
+        0x0F, 0xB6, 0xC0,                    // 6: movzx eax, al
+        0x48, 0x01, 0x02,                    // 9: add QWORD PTR [rdx], rax
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 12: mov eax, 1
+        0xC3,                                // 17: ret
+    };
+    ASSERT_FINDINGS(memdst, name, 0);
+
+    // A call after the zeroing: no finding.
+    static const uint8_t callclr[] = {
+        0x31, 0xC0,                          // 0: xor eax, eax
+        0xE8, 0x0D, 0x00, 0x00, 0x00,        // 2: call 20
+        0x48, 0x39, 0xF7,                    // 7: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 10: setb al
+        0x48, 0x01, 0xC1,                    // 13: add rcx, rax
+        0x48, 0x89, 0xC8,                    // 16: mov rax, rcx
+        0xC3,                                // 19: ret
+        0xC3,                                // 20: ret
+    };
+    ASSERT_FINDINGS(callclr, name, 0);
+
+    // A constant below 256 zeroes bits 63:8 too: one finding.
+    static const uint8_t movimm[] = {
+        0xB8, 0x07, 0x00, 0x00, 0x00,        // 0: mov eax, 7
+        0x48, 0x39, 0xF7,                    // 5: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 8: setb al
+        0x48, 0x01, 0xC1,                    // 11: add rcx, rax
+        0x48, 0x89, 0xC8,                    // 14: mov rax, rcx
+        0xC3,                                // 17: ret
+    };
+    ASSERT_FINDINGS(movimm, name, 1);
+
+    // One of 256 does not: no finding.
+    static const uint8_t movbig[] = {
+        0xB8, 0x00, 0x01, 0x00, 0x00,        // 0: mov eax, 256
+        0x48, 0x39, 0xF7,                    // 5: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 8: setb al
+        0x48, 0x01, 0xC1,                    // 11: add rcx, rax
+        0x48, 0x89, 0xC8,                    // 14: mov rax, rcx
+        0xC3,                                // 17: ret
+    };
+    ASSERT_FINDINGS(movbig, name, 0);
+
+    // The MOVZX into another register, both dead after: one finding.
+    static const uint8_t movzxother[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 3: setb al
+        0x0F, 0xB6, 0xD0,                    // 6: movzx edx, al
+        0x29, 0xD1,                          // 9: sub ecx, edx
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 11: mov eax, 1
+        0xBA, 0x02, 0x00, 0x00, 0x00,        // 16: mov edx, 2
+        0x48, 0x89, 0xC8,                    // 21: mov rax, rcx
+        0xC3,                                // 24: ret
+    };
+    ASSERT_FINDINGS(movzxother, name, 1);
+
+    // The SETcc's own register live at the return: no finding.
+    static const uint8_t movzxlive[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 3: setb al
+        0x0F, 0xB6, 0xD0,                    // 6: movzx edx, al
+        0x29, 0xD1,                          // 9: sub ecx, edx
+        0xBA, 0x02, 0x00, 0x00, 0x00,        // 11: mov edx, 2
+        0xC3,                                // 16: ret
+    };
+    ASSERT_FINDINGS(movzxlive, name, 0);
+
+    // The MOVZX's register read after the SUB: no finding.
+    static const uint8_t movzxglive[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x0F, 0x92, 0xC0,                    // 3: setb al
+        0x0F, 0xB6, 0xD0,                    // 6: movzx edx, al
+        0x29, 0xD1,                          // 9: sub ecx, edx
+        0x89, 0xD0,                          // 11: mov eax, edx
+        0xC3,                                // 13: ret
+    };
+    ASSERT_FINDINGS(movzxglive, name, 0);
+}
+
 // BSF/BSR keep their destination on a zero source, a true input; where a
 // CMOVZ or a JZ/JNZ visibly replaces the zero case, XOR dst, dst first
 // removes it. See bsf_false_dep.
@@ -14124,6 +14367,7 @@ int main(int argc, char *argv[])
     check_bsf_dep_test();
     check_and_movzx_test();
     check_repeated_jcc_test();
+    check_setcc_add_carry_test();
     check_cmov_mov_test();
     check_cmov_be_compare_test();
     check_oversized_vex_displacement_test();

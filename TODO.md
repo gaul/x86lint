@@ -3059,6 +3059,14 @@ files against libxul, libgallium and glibc:
 | `MOV ; SHL ; SUB` as `NEG ; LEA` (54702ff00a04) | 0 | 51 | absent from clang's code |
 | shift pairs, `SETO ; NEG` as SBB | at most 3 | at most 2 | absent |
 
+The corpus sweep of "repeated conditional branch" found GCC's own form in
+libselinux and openconnect: switch lowering guards a jump table with range
+tests that reassoc merges into the table's bounds check, so GCC 16 emits
+`cmp ; ja ; ja`. Filed as [PR129529](https://gcc.gnu.org/PR129529)
+(2026-12-14). Trunk lost the adjacent pair when c9609467230 (PR128102)
+moved switch lowering after reassoc, but still tests the range twice in
+four compares, which no x86lint window can see.
+
 ## Candidate lenses (2026-11-05)
 
 The whole-binary analyses proposed on 2026-11-05 in the spirit of `-r`,

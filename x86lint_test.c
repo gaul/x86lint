@@ -8525,6 +8525,118 @@ static void check_and_movzx_test(void)
     ASSERT_FINDINGS(ff, name, 0);
 }
 
+// Multi-instruction peephole: a Jcc directly after one of the same condition
+// is never taken. See repeated_jcc.
+static void check_repeated_jcc_test(void)
+{
+    const char *name = "repeated conditional branch";
+    // The same target (SwiftShader's division guard): one finding.
+    static const uint8_t same[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x77, 0x05,                          // 3: ja 10
+        0x77, 0x03,                          // 5: ja 10
+        0x31, 0xC0,                          // 7: xor eax, eax
+        0xC3,                                // 9: ret
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 10: mov eax, 1
+        0xC3,
+    };
+    ASSERT_FINDINGS(same, name, 1);
+
+    // Another target (Go's nil test): one finding.
+    static const uint8_t other[] = {
+        0x48, 0x85, 0xC0,                    // 0: test rax, rax
+        0x74, 0x05,                          // 3: je 10
+        0x74, 0x04,                          // 5: je 11
+        0x8B, 0x40, 0x17,                    // 7: mov eax, [rax+0x17]
+        0xC3,                                // 10: ret
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 11: mov eax, 1
+        0xC3,
+    };
+    ASSERT_FINDINGS(other, name, 1);
+
+    // The second in its rel32 form: one finding.
+    static const uint8_t rel32[] = {
+        0x48, 0x85, 0xC0,                    // 0: test rax, rax
+        0x74, 0x09,                          // 3: je 14
+        0x0F, 0x84, 0x03, 0x00, 0x00, 0x00,  // 5: je 14
+        0x8B, 0x40, 0x17,                    // 11: mov eax, [rax+0x17]
+        0xC3,                                // 14: ret
+    };
+    ASSERT_FINDINGS_AMONG(rel32, name, 1, 2);
+
+    // Three in a row: the second and third go.
+    static const uint8_t three[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x77, 0x07,                          // 3: ja 12
+        0x77, 0x05,                          // 5: ja 12
+        0x77, 0x03,                          // 7: ja 12
+        0x31, 0xC0,                          // 9: xor eax, eax
+        0xC3,                                // 11: ret
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 12: mov eax, 1
+        0xC3,
+    };
+    ASSERT_FINDINGS(three, name, 2);
+
+    // Another condition: no finding.
+    static const uint8_t cond[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x77, 0x05,                          // 3: ja 10
+        0x73, 0x03,                          // 5: jae 10
+        0x31, 0xC0,                          // 7: xor eax, eax
+        0xC3,                                // 9: ret
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 10: mov eax, 1
+        0xC3,
+    };
+    ASSERT_FINDINGS(cond, name, 0);
+
+    // An instruction between: no finding (adjacent pairs only).
+    static const uint8_t gap[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x77, 0x06,                          // 3: ja 11
+        0x90,                                // 5: nop
+        0x77, 0x03,                          // 6: ja 11
+        0x31, 0xC0,                          // 8: xor eax, eax
+        0xC3,                                // 10: ret
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 11: mov eax, 1
+        0xC3,
+    };
+    ASSERT_FINDINGS(gap, name, 0);
+
+    // A branch enters at the second with other flags: no finding.
+    static const uint8_t edge[] = {
+        0x85, 0xF6,                          // 0: test esi, esi
+        0x74, 0x04,                          // 2: je 8
+        0x39, 0xF7,                          // 4: cmp edi, esi
+        0x77, 0x04,                          // 6: ja 12
+        0x77, 0x02,                          // 8: ja 12
+        0x31, 0xC0,                          // 10: xor eax, eax
+        0xC3,                                // 12: ret
+    };
+    ASSERT_FINDINGS(edge, name, 0);
+
+    // JRCXZ reads RCX, not the flags: no finding.
+    static const uint8_t jrcxz[] = {
+        0xE3, 0x05,                          // 0: jrcxz 7
+        0xE3, 0x03,                          // 2: jrcxz 7
+        0x31, 0xC0,                          // 4: xor eax, eax
+        0xC3,                                // 6: ret
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // 7: mov eax, 1
+        0xC3,
+    };
+    ASSERT_FINDINGS(jrcxz, name, 0);
+
+    // A REX prefix on the second, which no compiler emits: data decoded as
+    // code (shellcheck's GHC info tables). No finding.
+    static const uint8_t rex[] = {
+        0x48, 0x39, 0xF7,                    // 0: cmp rdi, rsi
+        0x70, 0x04,                          // 3: jo 9
+        0x45, 0x70, 0x01,                    // 5: rex.RB jo 9
+        0x90,                                // 8: nop
+        0xC3,                                // 9: ret
+    };
+    ASSERT_FINDINGS(rex, name, 0);
+}
+
 // BSF/BSR keep their destination on a zero source, a true input; where a
 // CMOVZ or a JZ/JNZ visibly replaces the zero case, XOR dst, dst first
 // removes it. See bsf_false_dep.
@@ -14011,6 +14123,7 @@ int main(int argc, char *argv[])
     check_extend_to_r16_test();
     check_bsf_dep_test();
     check_and_movzx_test();
+    check_repeated_jcc_test();
     check_cmov_mov_test();
     check_cmov_be_compare_test();
     check_oversized_vex_displacement_test();

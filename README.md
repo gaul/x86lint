@@ -108,6 +108,7 @@ with the corpus populations that argue for or against each, live in
 | [split compare/branch pair](analyses.md#split-comparebranch-pair) | move the instruction between a `CMP`/`TEST` and its `Jcc` above the compare, so the pair fuses |
 | [store of a value the slot already holds](analyses.md#store-of-a-value-the-slot-already-holds) | delete the frame-slot store; the slot already holds those bytes |
 | [store-forwarding stall](analyses.md#store-forwarding-stall) | keep the value in registers, or store it whole; advisory |
+| [repeated conditional branch](analyses.md#repeated-conditional-branch) | delete the second; it reads the flags the first found false |
 | [rematerialized constant](analyses.md#rematerialized-constant) | `MOV rD, rS`; needs `-t skylake` or `-t zen` |
 | [suboptimal AND immediate](analyses.md#suboptimal-and-immediate) | `MOVZX` |
 | [suboptimal AND zero](analyses.md#suboptimal-and-zero) | `XOR reg, reg` |

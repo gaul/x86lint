@@ -1671,6 +1671,30 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
 * `A9 FFFFFFFF` instead of `85C0` (TEST EAX, -1 -> TEST EAX, EAX; an all-ones
   mask sets identical flags)
 
+## repeated conditional branch
+
+* `4D39FD 771A 7718` (CMP R13, R15; JA L; JA L) -- a Jcc writes nothing,
+  so a Jcc directly after one of the same condition reads the flags the
+  first found false, and falling through never takes it, whatever its
+  target. It goes, two bytes or six. LLVM stopped emitting these in
+  b11881e5daa2 ("[BranchFolding] Fold away subsequent identical branches"),
+  after LLVM 23 branched
+* No edge may enter at the second Jcc, which the entering path could reach
+  with other flags; 22 of the corpus pairs are entered, 13 in Chromium (a
+  `jbe` onto a `ja` in V8). A Jcc with a REX prefix, which no compiler
+  emits, is refused: it is data decoded as code, as the sweep through GHC's
+  info tables in shellcheck's `.text` shows. Gating on the reached map
+  instead would lose every Chromium site, since Chromium has no ENDBR64
+  and few symbols to seed the walk. JRCXZ and LOOP do not match
+* Measured on 2026-12-14 over the 7,403-file Fedora 45 corpus: 1,124 in 47
+  files from four code generators. LLVM: Chromium 597 (half to the same
+  target), SwiftShader 25 (the guard before a 32-bit `DIV`),
+  libLLVM 20 to 23 48, Mozilla's clang builds of libxul 17 and 18. Go: 374
+  in 18 binaries, rclone 154, gh 43 and Go's own toolchain, mostly
+  `test rax, rax ; je ; je` before a type's kind byte. GHC: shellcheck 12.
+  GCC: 14 in 9 files, among them a switch's range check emitted
+  twice (`cmp dl, 0x11 ; ja ; ja`, libselinux and openconnect)
+
 ## shift pair foldable into extend
 
 * `C1E018 C1F818` (SHL EAX, 24; SAR EAX, 24) -- shifting the low byte to the

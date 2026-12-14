@@ -12182,6 +12182,43 @@ static int condition_reader(xed_iclass_enum_t ic, char *kind)
     return -1;
 }
 
+// Multi-instruction peephole: a Jcc directly after a Jcc of the same
+// condition is never taken, whatever its target:
+//
+//   cmp r13, r15 ; ja L ; ja L ; div r13d     ->   cmp r13, r15 ; ja L ; div r13d
+//   test rax, rax ; je L1 ; je L2             ->   test rax, rax ; je L1
+//
+// A Jcc writes nothing, so the second reads the flags the first did, and is
+// reached by falling through only when the first found its condition false.
+// It goes, two bytes or six. `prev` is the decoded instruction ending at
+// `offset`; the caller reports against the second Jcc, at `offset`.
+//
+// Soundness: no edge may enter at the second Jcc, which the entering path
+// could reach with other flags (Chromium's V8 has `jbe` onto one). The
+// direct-branch map sees direct branches and ENDBR64 pads; an indirect
+// branch onto unpadded code is the residual risk every deleting check
+// carries (design.md, "Linear sweep with resync"). JRCXZ and LOOP are not
+// condition readers and do not match. A Jcc with a REX prefix, which no
+// compiler emits, is data decoded as code: the sweep through GHC's info
+// tables, data in .text, lands misaligned on `jo ; rex jo` in shellcheck.
+// Gating on collect_reached instead would cost every site in Chromium, which
+// has no ENDBR64 and few symbols to seed the walk.
+//
+// LLVM emitted these until b11881e5daa2 ("[BranchFolding] Fold away
+// subsequent identical branches"), after LLVM 23 branched; Go's compiler,
+// GCC (a switch's range check, twice) and GHC emit them too.
+static bool repeated_jcc(const xed_decoded_inst_t *prev,
+                         const xed_decoded_inst_t *jcc,
+                         const uint8_t *branch_targets, size_t offset)
+{
+    char pk, jk;
+    int pc = condition_reader(xed_decoded_inst_get_iclass(prev), &pk);
+    int jc = condition_reader(xed_decoded_inst_get_iclass(jcc), &jk);
+    return pc >= 0 && pk == 'j' && jk == 'j' && pc == jc &&
+           !xed3_operand_get_rex(prev) && !xed3_operand_get_rex(jcc) &&
+           !branch_target_in(branch_targets, offset, offset + 1);
+}
+
 // Multi-instruction peephole. The BE and A conditions read CF and ZF
 // together, and cost an extra uop where the other conditions do not
 // (uops.info, register forms):
@@ -17959,6 +17996,16 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                 inst + offset);
             ++errors;
             deleted_at = next;
+        }
+
+        // Multi-instruction peephole: jcc L1 ; jcc L2 on one condition, the
+        // second never taken. Reported against the second (at `offset`),
+        // which goes. See repeated_jcc.
+        if (offset != deleted_at && have_prev &&
+            repeated_jcc(&prev, &xedd, branch_targets, offset)) {
+            emit_finding(&sink, "repeated conditional branch", offset, &xedd,
+                inst + offset);
+            ++errors;
         }
 
         // Multi-instruction peephole: mov a, b ; and a, X with a dead and

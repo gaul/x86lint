@@ -1169,7 +1169,48 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 29)) {
+    switch (rnd(&g->rng, 30)) {
+    case 29: { // Jcc ; Jcc on one condition, the second never taken
+        // Now and then another condition, which can be taken, or a branch
+        // from before the compare entering at the second with its own
+        // flags; both must be refused.
+        if (g->npending + 2 >
+            (int) (sizeof(g->pending) / sizeof(g->pending[0]))) {
+            break;
+        }
+        int entry = -1;
+        if (chance(&g->rng, 20)) {
+            entry = new_label(g->p);
+            ADD("test %s, %s", gpr(s, 32), gpr(s, 32));
+            ADD("j%s @%d", rand_cc(g), entry);
+        }
+        if (chance(&g->rng, 50)) {
+            ADD("cmp %s, %s", gpr(r, w), gpr(s, w));
+        } else {
+            ADD("test %s, %s", gpr(r, w), gpr(r, w));
+        }
+        const char *cc = rand_cc(g);
+        const char *cc2 = chance(&g->rng, 15) ? rand_cc(g) : cc;
+        if (chance(&g->rng, 40)) {
+            // One target, placed here: a pending label shared by two
+            // branches would be re-spelled in the first alone.
+            int l = new_label(g->p), t = body_reg(g);
+            ADD("j%s @%d", cc, l);
+            struct item *second = ADD("j%s @%d", cc2, l);
+            if (entry >= 0) {
+                second->label = (short) entry;
+            }
+            ADD("mov %s, %d", gpr(t, 32), (int) rnd(&g->rng, 300));
+            ADD("add %s, %s", gpr(t, 64), gpr(r, 64))->label = (short) l;
+        } else {
+            gen_branch_cc(g, cc);
+            gen_branch_cc(g, cc2);
+            if (entry >= 0) {
+                g->p->it[g->p->n - 1].label = (short) entry;
+            }
+        }
+        break;
+    }
     case 28: { // AND r8, imm ; MOVZX r32/r64, r8, now and then SF read
         // Masks below and above 0x80, and now and then the extension into
         // another register or at 16 bits, which keeps the merge.
@@ -5848,6 +5889,24 @@ static bool rw_and_movzx(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// jcc L1 ; jcc L2 on one condition -> jcc L1: the second goes.
+static bool rw_repeated_jcc(const struct view *v, int i, struct prog *out,
+                            char *why, size_t whylen)
+{
+    struct ins a, b;
+    int h = prev_insn(v, i);
+    ins_parse(itext(v, i), &b);
+    if (b.mn[0] != 'j' || strcmp(b.mn, "jmp") == 0 || h < 0) {
+        FAIL("not a conditional branch after an instruction");
+    }
+    ins_parse(itext(v, h), &a);
+    if (a.mn[0] != 'j' || strcmp(a.mn, "jmp") == 0) {
+        FAIL("`%s` is not a conditional branch", itext(v, h));
+    }
+    delete_item(out, i);
+    return true;
+}
+
 // mov a, b ; and a, X -> test b, X (test X, b for a memory X).
 static bool rw_mov_and_test(const struct view *v, int i, struct prog *out,
                             char *why, size_t whylen)
@@ -6090,6 +6149,7 @@ static const struct kind KINDS[] = {
     {"CMOV+MOV foldable", rw_cmov_mov, MODE_FLAGS},
     {"SHR+zero-extension foldable", rw_shr_ext, MODE_FLAGS},
     {"AND+MOVZX foldable", rw_and_movzx, MODE_FLAGS},
+    {"repeated conditional branch", rw_repeated_jcc, MODE_FLAGS},
     {"suboptimal BE/A compare", rw_cmov_be, MODE_FLAGS},
     {"redundant TEST after SETcc", rw_setcc_test, MODE_FLAGS},
     {"suboptimal SETcc inversion", rw_setcc_xor, MODE_FLAGS},

@@ -3042,6 +3042,23 @@ files against libxul, libgallium and glibc:
   which no window can establish; at most an advisory, and 94,529 is the
   shape, not the cost.
 
+The issues were followed by LLVM's own test diffs (2026-12-13): the
+FileCheck lines of `llvm/test/CodeGen/X86/` changed by the 1,086 commits
+since the branch, 14,110 changed blocks, of which 68 commits made 64-bit
+scalar code shorter. Most of those are register allocation, scheduling or
+constant folding, which leave no local shape. 07118f5e45dd is #120389
+again, and the redundant TEST after a shift, the load into a compare and
+the copy eliminations already ship. Shapes sized on the 68 clang-built
+files against libxul, libgallium and glibc:
+
+| shape | clang-built | GCC (3 files) | verdict |
+| --- | --- | --- | --- |
+| `Jcc ; Jcc`, one condition (b11881e5daa2) | 694 | 4 | shipped as "repeated conditional branch" |
+| `CMP/TEST ; Jcc` repeated | 4,032 | 220 | not dead: every one of libclang's 201 second copies is a branch target |
+| `SETB/SETAE` into ADD/SUB, an ADC/SBB | 130 | 8 | small |
+| `MOV ; SHL ; SUB` as `NEG ; LEA` (54702ff00a04) | 0 | 51 | absent from clang's code |
+| shift pairs, `SETO ; NEG` as SBB | at most 3 | at most 2 | absent |
+
 ## Candidate lenses (2026-11-05)
 
 The whole-binary analyses proposed on 2026-11-05 in the spirit of `-r`,

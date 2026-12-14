@@ -2641,18 +2641,40 @@ MiniDebugInfo the mining tools read since 2026-11-05 would make every
 function available, and the driver does not read it because that is a
 dependency (liblzma) rather than a line of code. Left as a decision.
 
-**Next.** Follow `shl r64, n` after `mov r32, imm32` into the same
-register, within the basic block -- the pair sits up to seven
-instructions apart and the shift varies, 47 for the Undefined tag and 49
-for Null -- so GCC's two-instruction builds key by the value they build,
-and the Fedora build's Undefined count reads 17,791 beside the clang
-build's 15,046 instead of nothing. The literal-
-pool counterfactual: libxul's 206,123 MOVABS are 1.65 MB of immediates
-where a `mov r64, [rip+disp32]` is seven bytes against ten, 618 KB back
-for a 78 KB pool of 9,733 values, at a load each -- the AArch64 shape,
-and the question is which of those constants are hot. The profile join
-again: `js::Interpret` carries the Undefined tag 55 times and is the one
-function where a pinned register's cost and gain are both measurable.
+**The chain fold (2026-12-14).** The census now keys `mov r, imm32`
+followed by `shl r64, n` by the value the pair builds (modes.md,
+"Constant census", has the rule). Fedora has moved to Firefox 162, and
+its libxul has no chained `0xfff9800000000000` at all: every chained tag
+is a multiple of `1 << 48` (String `0xfffb…`, Object `0xfffe…`, Null
+`0xfffa…`, Boolean `0xfff9…`, PrivateGCThing `0xfffc…`), so the
+Undefined comparison above has no successor here. That libxul has 68,117
+pairs building 1,577 values (31,785 adjacent, 613,053 bytes against
+681,170 as MOVABS), against 100,015 MOVABS. Those five tags are 49% of
+the pairs, and the empty-`nsString` and `nsAutoString` words
+`0x2000100000000` and `0x3001100000000` another 31%. The String tag is
+17,674 sites (15,093 pairs), the Object tag 14,898 (11,974), and
+`0x2000100000000` 14,563 (11,357). Before the fold the table showed the
+pairs' MOVs instead (`32-bit 0xfffb`, 15,215 sites), and the three
+values' MOVABS spellings fell below its twentieth row. The rule above
+was incomplete: GCC 16.2 also emits the pair at plain `-O2` for some
+values (`0xfffb << 48` and `0x22020000000000` in a two-line control,
+against MOVABS for `0xffffffff00000000` and `1 << 63`). An objdump scan
+of the corpus without the branch-target gate found 98,700 pairs in 877
+files, 69% of them in libxul and about 4,300 in each of cc1, cc1plus and
+lto1. The gate matters only for clang, whose switch arms each set a
+register and meet at one SHL: it takes libLLVM from 212 to 3 and cc1
+from 4,308 to 4,289. Clang builds have almost no pairs (13 in the local
+libxul and 39 in Chromium, by the same scan). The gate's branch-target
+pass makes the census about half again as slow, 27.5 s to 42.4 s on
+libxul.
+
+**Next.** The literal-pool counterfactual: libxul's 206,123 MOVABS are
+1.65 MB of immediates where a `mov r64, [rip+disp32]` is seven bytes
+against ten, 618 KB back for a 78 KB pool of 9,733 values, at a load
+each -- the AArch64 shape, and the question is which of those constants
+are hot. The profile join again: `js::Interpret` carries the Undefined
+tag 55 times and is the one function where a pinned register's cost and
+gain are both measurable.
 
 ## Inlining census (2026-11-05)
 
@@ -3091,7 +3113,7 @@ the next one can be picked by size.
 | analysis | what it measures | sizing so far | status |
 | --- | --- | --- | --- |
 | Hot/cold partition as an axis | Every count split by the PGO partition, read from each FDE's initial CFA in `.eh_frame` (a fragment whose first CFA row is not `rsp+8` starts inside its parent's frame). Also the natural weighting for `framescan`. | Fedora libxul: the frame-layout bound fell from 34.2% to 17.9% when weighted by hand; the GCC chain tables in "Constant census" show a per-partition compiler policy the census could only see by address | **Done for `-p` 2026-11-28**: fragments by `.cold` name or entry CFA (`parse_eh_frame_fragments`; 29,021 of libxul's 34,247 stripped) are set apart from the functions and their fingerprint tallied alone. Still open: the split in the `-i`/`-r`/`-c`/`-n` censuses and `framescan` |
-| `mov`+`shl` chain fold in `-c` | Key `mov r32, imm32 ; shl r64, n` (same register, within the basic block, up to seven instructions apart, any `n`: 47 for the Undefined tag, 49 for Null) by the value it builds, a nine-byte imm64 site | Fedora libxul: 15,178 pairs; the Undefined count would read 17,791 beside the clang build's 15,046 instead of nothing | Specified by measurement; an afternoon in `consts_tally` with a per-register pending slot |
+| `mov`+`shl` chain fold in `-c` | Key `mov r32, imm32 ; shl r64, n` (same register, within the basic block, up to seven instructions apart, any `n`: 47 for the Undefined tag, 49 for Null) by the value it builds, a nine-byte imm64 site | Fedora libxul: 15,178 pairs; the Undefined count would read 17,791 beside the clang build's 15,046 instead of nothing | Done 2026-12-14: `consts_chain` keys the pair by the value it builds, refusing a branch target between (clang's switch joins); Firefox 162's libxul has 68,117 pairs building 1,577 values, the String tag `0xfffb000000000000` now 17,674 sites. See "Constant census" |
 | Literal-pool counterfactual | What a 7-byte RIP-relative load would save against the 10-byte MOVABS, per value, at a load each | libxul: 618 KB back for a 78 KB pool of 9,733 values | Needs the profile to say which constants are hot; `tools/` work, since it wants MiniDebugInfo |
 | MiniDebugInfo in the driver | Function tables for stripped Fedora binaries, so `-c` repeats, `-n` placement and `-f` work there | Fedora libxul: 2 exported functions; `-n` placed none of its 1.6 M calls | Done 2026-11-28: the driver links liblzma, and the MiniDebugInfo `.symtab` with `.dynsym` stands in for `.symtab`; `-n` now places 1,342,707 |
 | ~~Profile join~~ | Weight `--json` findings by `perf script` samples | `js::Interpret` is the test function: 2,492 of 2,562 slot accesses disp32, 55 Undefined tags, and the one place a pinned register's cost and gain are both measurable | **Done.** `tools/jitperf.py` did this for JIT objects and, since 2026-12, for any ELF file the profile names, joined by file offset ([#18](https://github.com/gaul/x86lint/issues/18)). The `js::Interpret` measurement itself has not been run |

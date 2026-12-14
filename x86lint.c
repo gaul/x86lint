@@ -5137,6 +5137,14 @@ void x86lint_regs_print(const x86lint_regs *regs, bool verbose)
 // every wide value seen, and the values of the function being swept, which
 // close into the first when the sweep leaves the function.
 
+static uint8_t *collect_branch_targets(const uint8_t *inst, size_t len,
+                                       uint8_t **backward, uint8_t **calls);
+static bool branch_target_in(const uint8_t *targets, size_t lo, size_t hi);
+static bool inst_reads_reg64(const xed_decoded_inst_t *xedd,
+                             xed_reg_enum_t reg64);
+static bool inst_writes_reg64(const xed_decoded_inst_t *xedd,
+                              xed_reg_enum_t reg64);
+
 #define CONSTS_TOP 20
 #define CONSTS_SAMPLES 3
 
@@ -5164,6 +5172,7 @@ struct consts_value {
     uint64_t bytes;             // immediate bytes spent on it
     size_t role[CROLE_ROLES];
     size_t imm64;               // sites carrying it in eight bytes
+    size_t chain;               // sites building it by MOV and SHL
     size_t unevidenced;
     uint64_t at[CONSTS_SAMPLES];    // its first sites
     // Repeats within a function, and the function that carries it most
@@ -5199,6 +5208,12 @@ struct x86lint_consts {
     uint64_t role_bytes[CROLE_ROLES];
     size_t outside;             // wide sites in no installed function
     uint64_t outside_bytes;
+    // MOV r, imm32 then SHL r64, imm8 building one 64-bit value (see
+    // consts_chain), with the bytes the pairs took and how many were
+    // adjacent.
+    size_t chains;
+    uint64_t chain_bytes;
+    size_t chain_adjacent;
     // imm32 sites whose value would fit a sign-extended imm8, by what
     // carries them: MOV into a register and MOV to memory, neither of
     // which has an imm8 form; TEST, which has none either above a byte
@@ -5475,7 +5490,7 @@ static void consts_flush(x86lint_consts *c)
 }
 
 static void consts_tally(x86lint_consts *c, const xed_decoded_inst_t *xedd,
-                         uint64_t at)
+                         uint64_t at, bool chained, uint64_t built)
 {
     unsigned bits = xed_decoded_inst_get_immediate_width_bits(xedd);
     enum x86lint_imm_width w;
@@ -5537,6 +5552,13 @@ static void consts_tally(x86lint_consts *c, const xed_decoded_inst_t *xedd,
             c->fit[kind]++;
         }
     }
+    // A chain's MOV is keyed by the 64-bit value it and its SHL build,
+    // which is what the register holds; the encoding counts above stay
+    // the MOV's own.
+    if (chained) {
+        value = built;
+        is_64bit = true;
+    }
 
     if (c->oom) {
         return;
@@ -5559,6 +5581,7 @@ static void consts_tally(x86lint_consts *c, const xed_decoded_inst_t *xedd,
     e->bytes += bits / 8;
     e->role[role]++;
     e->imm64 += bits == 64;
+    e->chain += chained;
     e->unevidenced += unevidenced;
 
     // Within a function. The sweep is in address order, so leaving the
@@ -5598,6 +5621,85 @@ static void consts_tally(x86lint_consts *c, const xed_decoded_inst_t *xedd,
     l->count++;
 }
 
+// A 64-bit constant built in two instructions: `mov eax, 0xfffb ; shl rax,
+// 48` is 0xfffb000000000000, nine bytes against MOVABS's ten, which GCC
+// prefers at -Os, in cold functions, and for some values at -O2
+// (SpiderMonkey's NaN-box tags, masks).
+// The MOV writes a register at 32 bits (zero-extended) or 64 (an imm32,
+// sign-extended); within CONSTS_CHAIN_SPAN instructions, with no control
+// transfer, branch target, or other read or write of the register between,
+// SHL of the 64-bit register by an immediate makes the value. A branch
+// target at the SHL or before it is a join -- clang's switch arms each set
+// ECX and meet at one `shl rcx, 4` -- and not a constant. Sets the value,
+// the pair's bytes, and whether it was adjacent.
+#define CONSTS_CHAIN_SPAN 8
+
+static bool consts_chain(const uint8_t *inst, size_t len, size_t at,
+                         const xed_decoded_inst_t *mov,
+                         const uint8_t *targets, uint64_t *built,
+                         uint64_t *bytes, bool *adjacent)
+{
+    // A MOV to memory has no REG0, so the register class refuses it.
+    if (xed_decoded_inst_get_iclass(mov) != XED_ICLASS_MOV ||
+        xed_decoded_inst_get_immediate_width_bits(mov) != 32) {
+        return false;
+    }
+    xed_reg_enum_t r = xed_decoded_inst_get_reg(mov, XED_OPERAND_REG0);
+    unsigned w = xed_get_register_width_bits64(r);
+    if (xed_reg_class(r) != XED_REG_CLASS_GPR || (w != 32 && w != 64)) {
+        return false;
+    }
+    xed_reg_enum_t r64 = xed_get_largest_enclosing_register(r);
+    uint64_t value = (uint64_t) (int64_t)
+        xed_decoded_inst_get_signed_immediate(mov);
+    if (w == 32) {
+        value &= 0xffffffffu;
+    }
+    size_t j = at + xed_decoded_inst_get_length(mov);
+    for (int step = 0; step < CONSTS_CHAIN_SPAN && j < len; ++step) {
+        if (branch_target_in(targets, j, j + 1)) {
+            return false;
+        }
+        xed_decoded_inst_t x;
+        decode_init(&x);
+        if (xed_decode(&x, inst + j, len - j) != XED_ERROR_NONE) {
+            return false;
+        }
+        switch (xed_decoded_inst_get_category(&x)) {
+        case XED_CATEGORY_CALL:
+        case XED_CATEGORY_RET:
+        case XED_CATEGORY_UNCOND_BR:
+        case XED_CATEGORY_COND_BR:
+        case XED_CATEGORY_INTERRUPT:
+        case XED_CATEGORY_SYSCALL:
+        case XED_CATEGORY_SYSRET:
+            return false;
+        default:
+            break;
+        }
+        // A SHL of memory has no REG0, and a SHL by CL no immediate, which
+        // reads as a shift by 0.
+        if (xed_decoded_inst_get_iclass(&x) == XED_ICLASS_SHL &&
+            xed_decoded_inst_get_reg(&x, XED_OPERAND_REG0) == r64) {
+            unsigned n = (unsigned)
+                xed_decoded_inst_get_unsigned_immediate(&x) & 63;
+            if (n == 0) {
+                return false;
+            }
+            *built = value << n;
+            *bytes = xed_decoded_inst_get_length(mov) +
+                xed_decoded_inst_get_length(&x);
+            *adjacent = step == 0;
+            return true;
+        }
+        if (inst_reads_reg64(&x, r64) || inst_writes_reg64(&x, r64)) {
+            return false;
+        }
+        j += xed_decoded_inst_get_length(&x);
+    }
+    return false;
+}
+
 void x86lint_consts_scan(x86lint_consts *c, const uint8_t *inst, size_t len,
                          uint64_t vaddr)
 {
@@ -5605,6 +5707,11 @@ void x86lint_consts_scan(x86lint_consts *c, const uint8_t *inst, size_t len,
         return;
     }
     c->swept += len;
+    // NULL on allocation failure, which branch_target_in reads as every
+    // offset targeted: no chains, the rest of the census unchanged.
+    uint8_t *backward = NULL;
+    uint8_t *targets = collect_branch_targets(inst, len, &backward, NULL);
+    free(backward);
     for (size_t i = 0; i < len; ) {
         xed_decoded_inst_t xedd;
         decode_init(&xedd);
@@ -5613,10 +5720,20 @@ void x86lint_consts_scan(x86lint_consts *c, const uint8_t *inst, size_t len,
             ++c->skipped;
             continue;
         }
-        consts_tally(c, &xedd, vaddr + i);
+        uint64_t built = 0, bytes = 0;
+        bool adjacent = false;
+        bool chained = consts_chain(inst, len, i, &xedd, targets, &built,
+                                    &bytes, &adjacent);
+        if (chained) {
+            c->chains++;
+            c->chain_bytes += bytes;
+            c->chain_adjacent += adjacent;
+        }
+        consts_tally(c, &xedd, vaddr + i, chained, built);
         c->instructions++;
         i += xed_decoded_inst_get_length(&xedd);
     }
+    free(targets);
     // A function does not span two calls, so whatever is open closes here.
     consts_flush(c);
     c->fn = SIZE_MAX;
@@ -5641,6 +5758,27 @@ bool x86lint_consts_lookup(const x86lint_consts *c, bool is_64bit,
     *imm64 = e->imm64;
     *repeats = e->repeats;
     return true;
+}
+
+size_t x86lint_consts_chains(const x86lint_consts *c, size_t *adjacent,
+                             uint64_t *bytes)
+{
+    *adjacent = 0;
+    *bytes = 0;
+    if (c == NULL) {
+        return 0;
+    }
+    *adjacent = c->chain_adjacent;
+    *bytes = c->chain_bytes;
+    return c->chains;
+}
+
+size_t x86lint_consts_chain_sites(const x86lint_consts *c, uint64_t value)
+{
+    if (c == NULL || c->values_cap == 0) {
+        return 0;
+    }
+    return consts_value_slot(c->values, c->values_cap, true, value)->chain;
 }
 
 static double consts_pct(uint64_t n, uint64_t d)
@@ -5712,8 +5850,8 @@ static void consts_print_ranking(const x86lint_consts *c, bool repeats,
             "value");
     } else {
         printf("  most bytes spent on one value:\n");
-        printf("    %9s %8s %8s %8s %8s  %s\n", "bytes", "sites", "mov",
-            "store", "imm64", "value");
+        printf("    %9s %8s %8s %8s %8s %8s  %s\n", "bytes", "sites", "mov",
+            "store", "imm64", "chain", "value");
     }
     for (size_t i = 0; i < ntop; ++i) {
         const struct consts_value *e = &c->values[top[i]];
@@ -5721,9 +5859,9 @@ static void consts_print_ranking(const x86lint_consts *c, bool repeats,
             printf("    %9" PRIu64 " %8zu %9zu  ", e->repeat_bytes,
                 e->repeats, e->functions);
         } else {
-            printf("    %9" PRIu64 " %8zu %8zu %8zu %8zu  ", e->bytes,
+            printf("    %9" PRIu64 " %8zu %8zu %8zu %8zu %8zu  ", e->bytes,
                 e->sites, e->role[CROLE_MOV], e->role[CROLE_STORE],
-                e->imm64);
+                e->imm64, e->chain);
         }
         const char *width = e->is_64bit ? "64-bit" : "32-bit";
         if (!verbose) {
@@ -5811,6 +5949,19 @@ void x86lint_consts_print(const x86lint_consts *c, bool verbose)
         printf(", %zu unevidenced", c->imm64_unevidenced);
     }
     printf("\n");
+    size_t chain_values = 0, chain_both = 0;
+    for (size_t i = 0; i < c->values_cap; ++i) {
+        const struct consts_value *e = &c->values[i];
+        if (e->sites != 0 && e->chain != 0) {
+            chain_values++;
+            chain_both += e->imm64 != 0;
+        }
+    }
+    printf("    MOV then SHL building a 64-bit value: %zu building %zu "
+        "distinct values (%zu also carried as an imm64), %zu adjacent; %"
+        PRIu64 " bytes, against %" PRIu64 " as MOVABS\n", c->chains,
+        chain_values, chain_both, c->chain_adjacent, c->chain_bytes,
+        (uint64_t) c->chains * 10);
 
     if (c->nfuncs == 0) {
         printf("  repeats within a function: not counted (no function "

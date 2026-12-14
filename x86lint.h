@@ -647,7 +647,7 @@ size_t x86lint_regs_cost_bytes(const x86lint_regs *regs);
 // registers"; this answers "which constants", the x86 counterpart of
 // armlint's -c report on MOVZ/MOVK chains.
 //
-// x86 has no chains: a constant is one immediate field, and the field's
+// x86 needs no chains: a constant is one immediate field, and the field's
 // width is what it costs. A value in -128..127 rides in one byte on almost
 // any instruction; a wider one costs four; and a 64-bit value that does not
 // sign-extend from 32 bits costs eight and is carried by MOV alone
@@ -657,6 +657,16 @@ size_t x86lint_regs_cost_bytes(const x86lint_regs *regs);
 // reader can see what the bytes were spent on: the top of the table is a
 // binary's signature constants (hash multipliers, error codes, tag masks,
 // field offsets).
+//
+// GCC builds some 64-bit values in two instructions instead of MOVABS --
+// `mov eax, 0xfffb ; shl rax, 48`, nine bytes against ten -- at -Os, in
+// cold functions, and for some values at -O2; the census keys such a MOV by
+// the 64-bit value the pair builds, not by its immediate. The pair is a MOV of an imm32 into a 32- or
+// 64-bit register and, within eight instructions, a SHL of the 64-bit
+// register by an immediate, with no control transfer, branch target, or
+// other read or write of the register between. A branch target there is a
+// join, where the register can arrive holding another value: clang's switch
+// arms each set ECX and meet at one `shl rcx, 4`.
 //
 // Values are keyed at the effective operand width, as the register would
 // hold them: `mov eax, 0xffffffff` and `mov rax, -1` are two values, while
@@ -697,10 +707,10 @@ void x86lint_consts_set_functions(x86lint_consts *consts,
 void x86lint_consts_scan(x86lint_consts *consts, const uint8_t *inst,
                          size_t len, uint64_t vaddr);
 
-// Print the census: immediates by width, the wide ones by role, the repeat
-// counts, and the twenty values most bytes were spent on, overall and in
-// repeats; verbose adds up to three sites for each value and the function
-// that repeats it most.
+// Print the census: immediates by width, the wide ones by role, the
+// MOV-then-SHL pairs, the repeat counts, and the twenty values most bytes
+// were spent on, overall and in repeats; verbose adds up to three sites
+// for each value and the function that repeats it most.
 void x86lint_consts_print(const x86lint_consts *consts, bool verbose);
 
 size_t x86lint_consts_instructions(const x86lint_consts *consts);
@@ -744,6 +754,16 @@ size_t x86lint_consts_fit_imm8(const x86lint_consts *consts, size_t *mov_reg,
 bool x86lint_consts_lookup(const x86lint_consts *consts, bool is_64bit,
                            uint64_t value, size_t *sites, size_t *imm64,
                            size_t *repeats);
+
+// MOV-then-SHL pairs building a 64-bit value, how many of them were
+// adjacent, and the bytes the pairs took (MOVABS would take ten each).
+size_t x86lint_consts_chains(const x86lint_consts *consts, size_t *adjacent,
+                             uint64_t *bytes);
+
+// The pairs building one 64-bit value: its sites x86lint_consts_lookup
+// counts that a MOV and SHL carry.
+size_t x86lint_consts_chain_sites(const x86lint_consts *consts,
+                                  uint64_t value);
 
 // An inlining census: where the binary's direct calls go, and how many of
 // them go to functions so small that a call is most of what the caller pays

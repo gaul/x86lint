@@ -397,14 +397,15 @@ constant census: 359838 instructions, 0 undecodable bytes skipped
     imm32 fitting a sign-extended imm8: 13004; MOV carries 12935 (8130 into a register, 4805 to memory) and TEST 69, and neither has an imm8 form
     a one-byte form for them would save 39012 bytes (2.55% of the bytes swept); the other 0 are ALU, PUSH and IMUL, which have one
     imm64, which MOVABS alone carries: 532 building 148 distinct values, 4256 bytes (0.28%)
-  repeats within a function: 8811 in 1060 of 3897 functions, 35900 bytes (42.63% of the wide-immediate bytes); 1 wide immediate in no function
-  how often a function carries a value it repeats: twice 1720, 3 times 559, 4 times 236, 5 or more times 545
+    MOV then SHL building a 64-bit value: 2 building 1 distinct values (1 also carried as an imm64), 0 adjacent; 18 bytes, against 20 as MOVABS
+  repeats within a function: 8810 in 1060 of 3897 functions, 35896 bytes (42.62% of the wide-immediate bytes); 1 wide immediate in no function
+  how often a function carries a value it repeats: twice 1721, 3 times 559, 4 times 236, 5 or more times 545
   most bytes spent on one value:
-        bytes    sites      mov    store    imm64  value
-        10620     2655     2161      494        0  32-bit 0x1
-         6436     1609        1     1608        0  64-bit 0x0
-         4844     1211      976      235        0  32-bit 0xffffffff
-         4324     1081      144      937        0  32-bit 0x0
+        bytes    sites      mov    store    imm64    chain  value
+        10620     2655     2161      494        0        0  32-bit 0x1
+         6436     1609        1     1608        0        0  64-bit 0x0
+         4844     1211      976      235        0        0  32-bit 0xffffffff
+         4324     1081      144      937        0        0  32-bit 0x0
     ...
     (1427 more distinct values)
   most bytes spent repeating one value within a function:
@@ -412,12 +413,12 @@ constant census: 359838 instructions, 0 undecodable bytes skipped
          6396     1599       410  32-bit 0x1
          3920      980       324  64-bit 0x0
     ...
-    (421 more distinct values)
+    (422 more distinct values)
   functions: 3897 sized from .symtab
-  code evidence: 9896 function symbols + 3799 .eh_frame FDEs + 0 Go pclntab functions covering 1497314 of 1528109 executable bytes
+  code evidence: 9896 function symbols + 3905 .eh_frame FDEs + 0 Go pclntab functions covering 1497314 of 1528109 executable bytes
 ```
 
-x86 has no constant chains: a constant is one immediate field, and the
+x86 needs no constant chains: a constant is one immediate field, and the
 field's width is what it costs. A value in -128..127 rides in one byte on
 almost any instruction, a wider one costs four, and a 64-bit value that does
 not sign-extend from 32 bits costs eight and is carried by `MOV` alone
@@ -432,6 +433,8 @@ values, while `mov rax, -1` (imm32, sign-extended) and `movabs rax, -1`
 the eight-byte encoding. The `mov` and `store` columns split a value's sites
 into materializations into a register and stores to memory (`MOV mem, imm`
 and `PUSH imm`); the remainder are operations consuming the value in place.
+The `chain` column counts the sites that are GCC's two-instruction spelling
+of a 64-bit value, described below.
 
 Two lines are the reason the census exists:
 
@@ -466,15 +469,35 @@ on AArch64: libLLVM materializes splitmix64's multiplier
 1,218 of them in one function, and libxul's clang build carries
 SpiderMonkey's `UndefinedValue` tag `0xfff9800000000000` 15,046 times and
 the header words of an empty `nsString` and `nsAutoString` 24,390 times
-between them. Fedora's GCC build of the same source has none of the tag in
-its top twenty and 15,209 `mov eax, 0x1fff3` instead: 15,178 of them are
-followed by `shl rax, 47`, GCC's nine-byte spelling of the ten-byte MOVABS,
-and this census keys that pair by its parts -- x86's one chain, and the
-piece of armlint's chain tracking a port turns out to want. GCC emits the
-pair only where it optimizes for size (`-Os`, or code its profile calls
-cold: 13,463 of the Fedora pairs sit in the PGO cold partition, against
-2,059 MOVABS in the hot one) and only into rax-rdi, where `mov r32, imm32`
-has no REX prefix and the pair is actually the shorter spelling.
+between them.
+
+The line after it is x86's one chain. GCC sometimes builds a 64-bit value
+as `mov eax, 0xfffb ; shl rax, 48`, nine bytes against MOVABS's ten, and
+the census keys the MOV by the value the pair builds rather than by its
+32-bit immediate, which nothing in the source means. The pair is a MOV of
+an imm32 into a 32- or 64-bit register and a SHL of the 64-bit register by
+an immediate within eight instructions, with no control transfer, branch
+target, or other read or write of the register between. The branch target
+matters: clang's switch arms each set ECX and meet at one `shl rcx, 4`, a
+join where the register holds a different value on each path, and refusing
+it takes libLLVM's apparent pairs from 212 to 3. The line counts the pairs,
+the distinct values they build and how many of those MOVABS also carries
+elsewhere, the pairs with nothing between, and their bytes against ten
+apiece for MOVABS. Finding joins takes a second decode pass, which makes
+`-c` about half again as slow (27.5 s to 42.4 s on Fedora's libxul).
+
+Fedora's GCC build of Firefox 162 has 68,117 pairs building 1,577 values,
+beside its 100,015 MOVABS. About half build SpiderMonkey's NaN-box tags, all
+multiples of `1 << 48`: the String tag `0xfffb000000000000` is 17,674 sites,
+15,093 of them pairs, and the Object tag `0xfffe000000000000` 14,898, 11,974
+of them pairs. Nearly a third build the header words of an empty `nsString`
+and `nsAutoString`. Without the fold the table listed the String tag as
+`32-bit 0xfffb`. GCC 16.2 emits the pair at `-Os` and in `cold` functions,
+and at plain `-O2` for some values: the String tag comes out as a pair,
+while `0xffffffff00000000` and `1 << 63` come out as MOVABS. The pair is
+shorter only into rax-rdi, where `mov r32, imm32` needs no REX prefix, and
+31,798 of libxul's 31,799 adjacent pairs target one of those. Clang emits
+MOVABS, so its builds have almost no pairs.
 
 `-v` adds each value's first three sites and, for a repeated value, the
 function that carries it most often with its first sites there. Immediates a

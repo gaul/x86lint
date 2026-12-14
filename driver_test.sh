@@ -290,9 +290,9 @@ EOF
 
 # Constant-census fixture for -c: the widths, the two keyings of a value
 # (operand width, and imm32 against imm64 for one 64-bit value), the three
-# roles, repeats within _start, the same value again in a second function
-# (no repeat), and a trailing MOVABS outside both for the unevidenced and
-# in-no-function counts.
+# roles, a MOV and SHL building a 64-bit value, repeats within _start, the
+# same value again in a second function (no repeat), and a trailing MOVABS
+# outside both for the unevidenced and in-no-function counts.
 cat >"$dir/consts.s" <<'EOF'
     .text
     .globl _start
@@ -307,6 +307,8 @@ _start:
     .byte 0x68, 0x78, 0x56, 0x34, 0x12                                 # push 0x12345678
     .byte 0xa9, 0x01, 0x00, 0x00, 0x00                                 # test eax, 1: four bytes for a value that fits one; TEST has no imm8 form
     .byte 0x83, 0xe0, 0x0f                                             # and eax, 0xf: imm8, not wide
+    .byte 0xb8, 0xfb, 0xff, 0x00, 0x00                                 # mov eax, 0xfffb
+    .byte 0x48, 0xc1, 0xe0, 0x30                                       # shl rax, 48: together 0xfffb000000000000
     .byte 0xc3                                                         # ret
     .size _start, . - _start
     .globl second
@@ -2144,24 +2146,27 @@ expect '^register census: 12 instructions, 0 undecodable bytes skipped$'
 # the operand width (the imm32 and imm64 spellings of -1 are one value, in
 # two encodings), roles are split, and repeats are counted within _start
 # alone: second's copy of the hash multiplier is no repeat, and the one
-# outside both functions is unevidenced and in no function.
+# outside both functions is unevidenced and in no function. The MOV and SHL
+# at the end of _start are keyed by the 64-bit value they build together.
 run 0 -c "$dir/consts"
-expect '^constant census: 13 instructions, 0 undecodable bytes skipped$'
-expect '^  immediates by encoded width: imm8 1, imm16 0, imm32 6, imm64 4; 57 bytes, [0-9.]+% of the [0-9]+ bytes swept$'
-expect '^  wide immediates \(imm32 and imm64\): 10 carrying 5 distinct values, 56 bytes \([0-9.]+%\), 1 unevidenced$'
-expect '^    materialized into a register by MOV: 6 \(40 bytes\)$'
+expect '^constant census: 15 instructions, 0 undecodable bytes skipped$'
+expect '^  immediates by encoded width: imm8 2, imm16 0, imm32 7, imm64 4; 62 bytes, [0-9.]+% of the [0-9]+ bytes swept$'
+expect '^  wide immediates \(imm32 and imm64\): 11 carrying 6 distinct values, 60 bytes \([0-9.]+%\), 1 unevidenced$'
+expect '^    materialized into a register by MOV: 7 \(44 bytes\)$'
 expect '^    stored by MOV or PUSH: 2 \(8 bytes\)$'
 expect '^    consumed in place by an operation: 2 \(8 bytes\)$'
 expect '^    imm32 fitting a sign-extended imm8: 2; MOV carries 1 \(1 into a register, 0 to memory\) and TEST 1, and neither has an imm8 form$'
 expect '^    a one-byte form for them would save 6 bytes \([0-9.]+% of the bytes swept\); the other 0 are ALU, PUSH and IMUL, which have one$'
 expect '^    imm64, which MOVABS alone carries: 4 building 2 distinct values, 32 bytes \([0-9.]+%\), 1 unevidenced$'
-expect '^  repeats within a function: 3 in 1 of 2 functions, 16 bytes \(28\.57% of the wide-immediate bytes\); 1 wide immediate in no function$'
+expect '^    MOV then SHL building a 64-bit value: 1 building 1 distinct values \(0 also carried as an imm64\), 1 adjacent; 9 bytes, against 10 as MOVABS$'
+expect '^  repeats within a function: 3 in 1 of 2 functions, 16 bytes \(26\.67% of the wide-immediate bytes\); 1 wide immediate in no function$'
 expect '^  how often a function carries a value it repeats: twice 1, 3 times 1, 4 times 0, 5 or more times 0$'
-expect '^ +24 +3 +3 +0 +3  64-bit 0xbf58476d1ce4e5b9$'
-expect '^ +12 +3 +1 +1 +0  32-bit 0x80004005$'
-expect '^ +12 +2 +2 +0 +1  64-bit 0xffffffffffffffff$'
-expect '^ +4 +1 +0 +0 +0  32-bit 0x1$'
-expect '^ +4 +1 +0 +1 +0  64-bit 0x12345678$'
+expect '^ +24 +3 +3 +0 +3 +0  64-bit 0xbf58476d1ce4e5b9$'
+expect '^ +12 +3 +1 +1 +0 +0  32-bit 0x80004005$'
+expect '^ +12 +2 +2 +0 +1 +0  64-bit 0xffffffffffffffff$'
+expect '^ +4 +1 +0 +0 +0 +0  32-bit 0x1$'
+expect '^ +4 +1 +0 +1 +0 +0  64-bit 0x12345678$'
+expect '^ +4 +1 +1 +0 +0 +1  64-bit 0xfffb000000000000$'
 expect '^ +8 +2 +1  32-bit 0x80004005$'
 expect '^ +8 +1 +1  64-bit 0xffffffffffffffff$'
 expect '^  functions: 2 sized from \.symtab$'
@@ -2182,9 +2187,9 @@ expect '^  repeats within a function: 0 in 0 of 1 functions, 0 bytes'
 expect '^  functions: the 1 named by -f$'
 # The three censuses print from one sweep.
 run 0 -i -r -c "$dir/consts"
-expect '^ISA census: 13 instructions'
-expect '^register census: 13 instructions'
-expect '^constant census: 13 instructions'
+expect '^ISA census: 15 instructions'
+expect '^register census: 15 instructions'
+expect '^constant census: 15 instructions'
 
 # -n places every direct call: seven land on a function start (g three
 # times, h, _start, e, w), one inside h, one in the .plt stub and one on

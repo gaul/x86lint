@@ -12931,6 +12931,92 @@ static void consts_test(void)
     assert(x86lint_consts_repeats(c) == 3);
     x86lint_consts_destroy(c);
 
+    // MOV then SHL builds a 64-bit value, keyed by what it builds: adjacent,
+    // across an instruction that leaves the register alone, from a
+    // sign-extended imm32, from a zero-extended one with its top bit set,
+    // and by the shift-by-1 form. A read or a write of the register
+    // between, a 32-bit SHL, a shift by 0 or by CL, a SHL of memory, a
+    // MOVABS (a value already), a SHL past a jump, and a join at the SHL
+    // (the fall-through sets ECX to 0x22, the backward jump arrives with
+    // anything) build nothing, and their MOVs keep their own values.
+    static const uint8_t chains[] = {
+        0xb8, 0xfb, 0xff, 0x00, 0x00,       // mov eax, 0xfffb
+        0x48, 0xc1, 0xe0, 0x30,             // shl rax, 48
+        0xb9, 0xfe, 0xff, 0x00, 0x00,       // mov ecx, 0xfffe
+        0x31, 0xd2,                         // xor edx, edx
+        0x48, 0xc1, 0xe1, 0x30,             // shl rcx, 48
+        0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff,   // mov rdx, -1
+        0x48, 0xc1, 0xe2, 0x20,             // shl rdx, 32
+        0xb8, 0x01, 0x00, 0x00, 0x80,       // mov eax, 0x80000001
+        0x48, 0xc1, 0xe0, 0x04,             // shl rax, 4
+        0xb8, 0xfb, 0xff, 0x00, 0x00,       // mov eax, 0xfffb
+        0x01, 0xc1,                         // add ecx, eax
+        0x48, 0xc1, 0xe0, 0x30,             // shl rax, 48
+        0xb8, 0xfb, 0xff, 0x00, 0x00,       // mov eax, 0xfffb
+        0x89, 0xc8,                         // mov eax, ecx
+        0x48, 0xc1, 0xe0, 0x30,             // shl rax, 48
+        0xb8, 0xfb, 0xff, 0x00, 0x00,       // mov eax, 0xfffb
+        0xc1, 0xe0, 0x10,                   // shl eax, 16
+        0xb8, 0x05, 0x00, 0x00, 0x00,       // mov eax, 5
+        0x48, 0xc1, 0xe0, 0x00,             // shl rax, 0
+        0xb8, 0x07, 0x00, 0x00, 0x00,       // mov eax, 7
+        0x48, 0xd3, 0xe0,                   // shl rax, cl
+        0xb8, 0x09, 0x00, 0x00, 0x00,       // mov eax, 9
+        0x48, 0xc1, 0x20, 0x04,             // shl qword [rax], 4
+        0xb8, 0x03, 0x00, 0x00, 0x00,       // mov eax, 3
+        0x48, 0xd1, 0xe0,                   // shl rax, 1
+        0x48, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                                            // movabs rax, 0x100000000
+        0x48, 0xc1, 0xe0, 0x04,             // shl rax, 4
+        0xb9, 0x21, 0x00, 0x00, 0x00,       // mov ecx, 0x21
+        0xeb, 0x04,                         // jmp 1f
+        0x48, 0xc1, 0xe1, 0x04,             // shl rcx, 4
+        0xb9, 0x22, 0x00, 0x00, 0x00,       // 1: mov ecx, 0x22
+        0x48, 0xc1, 0xe1, 0x08,             // 2: shl rcx, 8
+        0xc3,                               // ret
+        0xeb, 0xf9,                         // jmp 2b
+    };
+    c = x86lint_consts_create();
+    assert(c != NULL);
+    x86lint_consts_scan(c, chains, sizeof(chains), 0x1000);
+    assert(x86lint_consts_instructions(c) == 34);
+    assert(x86lint_consts_skipped(c) == 0);
+    size_t adjacent;
+    uint64_t chain_bytes;
+    assert(x86lint_consts_chains(c, &adjacent, &chain_bytes) == 5);
+    assert(adjacent == 4 && chain_bytes == 9 + 9 + 11 + 9 + 8);
+    assert(x86lint_consts_values(c) == 12);
+    // XED gives the one-byte-shorter shift by 1 its implied immediate.
+    assert(x86lint_consts_chain_sites(c, 6) == 1);
+    assert(x86lint_consts_lookup(c, true, 0xfffb000000000000ull, &sites,
+        &imm64, &repeats));
+    assert(sites == 1 && imm64 == 0);
+    assert(x86lint_consts_chain_sites(c, 0xfffb000000000000ull) == 1);
+    assert(x86lint_consts_chain_sites(c, 0xfffe000000000000ull) == 1);
+    assert(x86lint_consts_chain_sites(c, 0xffffffff00000000ull) == 1);
+    assert(x86lint_consts_chain_sites(c, 0x800000010ull) == 1);
+    assert(!x86lint_consts_lookup(c, false, 0xfffe, &sites, &imm64,
+        &repeats));
+    assert(x86lint_consts_lookup(c, false, 0xfffb, &sites, &imm64,
+        &repeats));
+    assert(sites == 3);
+    assert(x86lint_consts_chain_sites(c, 0xfffb0000) == 0);
+    assert(x86lint_consts_lookup(c, false, 5, &sites, &imm64, &repeats));
+    assert(x86lint_consts_chain_sites(c, 5) == 0);
+    assert(x86lint_consts_lookup(c, false, 7, &sites, &imm64, &repeats));
+    assert(x86lint_consts_chain_sites(c, 7) == 0);
+    assert(x86lint_consts_lookup(c, false, 9, &sites, &imm64, &repeats));
+    assert(x86lint_consts_chain_sites(c, 0x90) == 0);
+    assert(x86lint_consts_lookup(c, true, 0x100000000ull, &sites, &imm64,
+        &repeats));
+    assert(sites == 1 && imm64 == 1);
+    assert(x86lint_consts_chain_sites(c, 0x1000000000ull) == 0);
+    assert(x86lint_consts_lookup(c, false, 0x21, &sites, &imm64, &repeats));
+    assert(x86lint_consts_chain_sites(c, 0x210) == 0);
+    assert(x86lint_consts_lookup(c, false, 0x22, &sites, &imm64, &repeats));
+    assert(x86lint_consts_chain_sites(c, 0x2200) == 0);
+    x86lint_consts_destroy(c);
+
     // NULL is accepted everywhere.
     x86lint_consts_scan(NULL, code, sizeof(code), 0);
     x86lint_consts_set_evidence(NULL, NULL, 0);
@@ -12944,6 +13030,9 @@ static void consts_test(void)
     assert(x86lint_consts_repeat_bytes(NULL) == 0);
     assert(x86lint_consts_fit_imm8(NULL, &mov_reg, &mov_mem, &test) == 0);
     assert(!x86lint_consts_lookup(NULL, false, 0, &sites, &imm64, &repeats));
+    assert(x86lint_consts_chains(NULL, &adjacent, &chain_bytes) == 0);
+    assert(adjacent == 0 && chain_bytes == 0);
+    assert(x86lint_consts_chain_sites(NULL, 0) == 0);
     x86lint_consts_destroy(NULL);
 }
 

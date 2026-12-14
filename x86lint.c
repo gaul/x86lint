@@ -15916,9 +15916,14 @@ static bool vec_live_after(const uint8_t *inst, size_t len, size_t offset,
 // refuses itself. The result is decoded back and required to be the same
 // operation reading exactly one memory operand, so an encoder that reached a
 // different iform cannot be mistaken for success.
+//
+// With `mem_name` different from `src_name` the two sources are commuted
+// first: memory goes to `mem_name` and the register that was there moves to
+// `src_name`. See load_foldable_into_commuted_vecop.
 static bool vecop_takes_memory_source(const xed_decoded_inst_t *consumer,
                                       const xed_decoded_inst_t *load,
-                                      xed_operand_enum_t src_name)
+                                      xed_operand_enum_t src_name,
+                                      xed_operand_enum_t mem_name)
 {
     xed_state_t dstate;
     dstate.mmode = XED_MACHINE_MODE_LONG_64;
@@ -15937,7 +15942,11 @@ static bool vecop_takes_memory_source(const xed_decoded_inst_t *consumer,
             return false;
         }
         xed_operand_enum_t name = xed_operand_name(op);
-        if (name == src_name) {
+        if (name == src_name && name != mem_name) {
+            ops[nops++] = xed_reg(xed_decoded_inst_get_reg(consumer, mem_name));
+            continue;
+        }
+        if (name == mem_name) {
             xed_int64_t disp =
                 xed_decoded_inst_get_memory_displacement(load, 0);
             xed_reg_enum_t base = xed_decoded_inst_get_base_reg(load, 0);
@@ -17153,11 +17162,83 @@ static bool redundant_zero_extension(const uint8_t *inst, size_t len,
 }
 
 
-static bool load_foldable_into_vecop(const uint8_t *inst, size_t len,
-                                     const uint8_t *branch_targets,
-                                     size_t consumer_offset,
-                                     const xed_decoded_inst_t *load,
-                                     const char **why)
+// A VEX operation whose two sources may trade places without changing a bit
+// of the result. Deliberately a list rather than a property XED could answer,
+// and deliberately without the floating-point adds and multiplies: ADDPS and
+// MULPS are commutative as arithmetic, but given two NaNs they return the
+// first source's payload, so the swapped instruction is not the same function.
+static bool vec_commutative_iclass(xed_iclass_enum_t iclass)
+{
+    switch (iclass) {
+    case XED_ICLASS_VPADDB:
+    case XED_ICLASS_VPADDW:
+    case XED_ICLASS_VPADDD:
+    case XED_ICLASS_VPADDQ:
+    case XED_ICLASS_VPADDSB:
+    case XED_ICLASS_VPADDSW:
+    case XED_ICLASS_VPADDUSB:
+    case XED_ICLASS_VPADDUSW:
+    case XED_ICLASS_VPMULLW:
+    case XED_ICLASS_VPMULLD:
+    case XED_ICLASS_VPMULHW:
+    case XED_ICLASS_VPMULHUW:
+    case XED_ICLASS_VPMULHRSW:
+    case XED_ICLASS_VPMULDQ:
+    case XED_ICLASS_VPMULUDQ:
+    case XED_ICLASS_VPMADDWD:
+    case XED_ICLASS_VPSADBW:
+    case XED_ICLASS_VPAVGB:
+    case XED_ICLASS_VPAVGW:
+    case XED_ICLASS_VPAND:
+    case XED_ICLASS_VPOR:
+    case XED_ICLASS_VPXOR:
+    case XED_ICLASS_VANDPS:
+    case XED_ICLASS_VANDPD:
+    case XED_ICLASS_VORPS:
+    case XED_ICLASS_VORPD:
+    case XED_ICLASS_VXORPS:
+    case XED_ICLASS_VXORPD:
+    case XED_ICLASS_VPCMPEQB:
+    case XED_ICLASS_VPCMPEQW:
+    case XED_ICLASS_VPCMPEQD:
+    case XED_ICLASS_VPCMPEQQ:
+    case XED_ICLASS_VPMINSB:
+    case XED_ICLASS_VPMINSW:
+    case XED_ICLASS_VPMINSD:
+    case XED_ICLASS_VPMINUB:
+    case XED_ICLASS_VPMINUW:
+    case XED_ICLASS_VPMINUD:
+    case XED_ICLASS_VPMAXSB:
+    case XED_ICLASS_VPMAXSW:
+    case XED_ICLASS_VPMAXSD:
+    case XED_ICLASS_VPMAXUB:
+    case XED_ICLASS_VPMAXUW:
+    case XED_ICLASS_VPMAXUD:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The body of load_foldable_into_vecop and of its commuted sibling.
+//
+// `commuted` selects the pair the plain check refuses for having the loaded
+// register in the wrong slot:
+//
+//   vmovdqu xmm4, [rcx+rdx] ; vpmaddwd xmm4, xmm4, xmm7
+//     ->  vpmaddwd xmm4, xmm7, [rcx+rdx]
+//
+// The loaded register is the VEX non-destructive source, which has no memory
+// form, but the operation is commutative, so the other source takes that slot
+// and memory takes the last one. It differs from the plain form in two ways.
+// The consumer must be VEX and in vec_commutative_iclass. And the consumer
+// may write the loaded register, as the pair above does: a VEX destination
+// is written whole and not read, so the result is the same with the load
+// gone and the write is itself what leaves the loaded value dead.
+static bool vecop_fold(const uint8_t *inst, size_t len,
+                       const uint8_t *branch_targets, size_t consumer_offset,
+                       const xed_decoded_inst_t *load, bool commuted,
+                       const char **why)
 {
     if (!vec_load_iclass(xed_decoded_inst_get_iclass(load)) ||
         xed3_operand_get_vexvalid(load) == 2 ||
@@ -17186,6 +17267,11 @@ static bool load_foldable_into_vecop(const uint8_t *inst, size_t len,
         vec_move_iclass(xed_decoded_inst_get_iclass(&consumer))) {
         return false;
     }
+    if (commuted &&
+        (xed3_operand_get_vexvalid(&consumer) != 1 ||
+         !vec_commutative_iclass(xed_decoded_inst_get_iclass(&consumer)))) {
+        return false;
+    }
 
     // The loaded register must appear exactly once in the consumer and be
     // read-only there, which is what makes it the operand memory replaces and
@@ -17195,6 +17281,7 @@ static bool load_foldable_into_vecop(const uint8_t *inst, size_t len,
     xed_reg_enum_t index = xed_decoded_inst_get_index_reg(load, 0);
     xed_operand_enum_t src_name = XED_OPERAND_INVALID;
     unsigned uses = 0;
+    bool overwritten = false;
     const xed_inst_t *xi = xed_decoded_inst_inst(&consumer);
     unsigned nops = xed_inst_noperands(xi);
     for (unsigned i = 0; i < nops; ++i) {
@@ -17205,6 +17292,12 @@ static bool load_foldable_into_vecop(const uint8_t *inst, size_t len,
         }
         xed_reg_enum_t r = xed_decoded_inst_get_reg(&consumer, name);
         if (r == loaded) {
+            if (commuted && name == XED_OPERAND_REG0 &&
+                xed_operand_rw(op) == XED_OPERAND_ACTION_W &&
+                xed_operand_operand_visibility(op) == XED_OPVIS_EXPLICIT) {
+                overwritten = true;
+                continue;
+            }
             if (xed_operand_written(op) ||
                 xed_operand_operand_visibility(op) != XED_OPVIS_EXPLICIT) {
                 return false;
@@ -17225,6 +17318,20 @@ static bool load_foldable_into_vecop(const uint8_t *inst, size_t len,
     if (uses != 1) {
         return false;
     }
+    // Commuted: exactly dst, src1, src2 as registers, the load in src1.
+    xed_operand_enum_t mem_name = src_name;
+    if (commuted) {
+        if (src_name != XED_OPERAND_REG1 ||
+            xed_decoded_inst_get_reg(&consumer, XED_OPERAND_REG2) ==
+                XED_REG_INVALID ||
+            xed_decoded_inst_get_reg(&consumer, XED_OPERAND_REG3) !=
+                XED_REG_INVALID ||
+            xed_operand_values_has_immediate(
+                xed_decoded_inst_operands_const(&consumer))) {
+            return false;
+        }
+        mem_name = XED_OPERAND_REG2;
+    }
 
     // Past this point the pattern has matched and every remaining test is a
     // gate on whether the rewrite is available, which is the split
@@ -17236,7 +17343,7 @@ static bool load_foldable_into_vecop(const uint8_t *inst, size_t len,
         xed3_operand_get_vexvalid(&consumer) != 1) {
         REFUSE("alignment unproven for legacy SSE");
     }
-    if (!vecop_takes_memory_source(&consumer, load, src_name)) {
+    if (!vecop_takes_memory_source(&consumer, load, src_name, mem_name)) {
         REFUSE("no memory form in that operand slot");
     }
 
@@ -17245,12 +17352,35 @@ static bool load_foldable_into_vecop(const uint8_t *inst, size_t len,
     if (branch_target_in(branch_targets, consumer_offset, after)) {
         REFUSE("a branch targets the consumer");
     }
-    if (vec_live_after(inst, len, after,
+    if (!overwritten &&
+        vec_live_after(inst, len, after,
                        xed_get_largest_enclosing_register(loaded),
                        xed_get_register_width_bits64(loaded))) {
         REFUSE("the loaded register is live afterward");
     }
     return true;
+}
+
+static bool load_foldable_into_vecop(const uint8_t *inst, size_t len,
+                                     const uint8_t *branch_targets,
+                                     size_t consumer_offset,
+                                     const xed_decoded_inst_t *load,
+                                     const char **why)
+{
+    return vecop_fold(inst, len, branch_targets, consumer_offset, load, false,
+                      why);
+}
+
+// The same fold through a commutative VEX consumer that reads the loaded
+// register in its first source. See vecop_fold.
+static bool load_foldable_into_commuted_vecop(const uint8_t *inst, size_t len,
+                                              const uint8_t *branch_targets,
+                                              size_t consumer_offset,
+                                              const xed_decoded_inst_t *load,
+                                              const char **why)
+{
+    return vecop_fold(inst, len, branch_targets, consumer_offset, load, true,
+                      why);
 }
 
 // An instruction that moves a general-purpose value into the vector file:
@@ -17397,7 +17527,7 @@ static bool load_foldable_into_vec_transfer(const uint8_t *inst, size_t len,
     }
 
     // Shape matched; the rest are gates (cf. load_foldable_into_vecop).
-    if (!vecop_takes_memory_source(&consumer, load, src_name)) {
+    if (!vecop_takes_memory_source(&consumer, load, src_name, src_name)) {
         REFUSE("no memory form in that operand slot");
     }
     size_t after = consumer_offset + xed_decoded_inst_get_length(&consumer);
@@ -18034,6 +18164,17 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                                      NULL)) {
             emit_finding(&sink, "load foldable into vector op", offset, &xedd,
                 inst + offset);
+            ++errors;
+        }
+
+        // Multi-instruction peephole: the same vector load read by the first
+        // source of a commutative VEX instruction, which takes it from memory
+        // once its sources trade places. Reported against the load. See
+        // load_foldable_into_commuted_vecop.
+        if (load_foldable_into_commuted_vecop(inst, len, branch_targets, next,
+                                              &xedd, NULL)) {
+            emit_finding(&sink, "load foldable into commuted vector op",
+                offset, &xedd, inst + offset);
             ++errors;
         }
 

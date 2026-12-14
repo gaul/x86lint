@@ -5774,6 +5774,106 @@ static void check_vecop_fold_test(void)
     ASSERT_FINDINGS(wrong_operand_slot, "load foldable into vector op", 0);
 }
 
+// Multi-instruction peephole: a vector load read by the first source of a
+// commutative VEX instruction folds into it once the sources trade places.
+// check_instructions reports it against the load when the loaded register is
+// dead after the consumer, which the consumer overwriting it also proves. See
+// load_foldable_into_commuted_vecop.
+static void check_commuted_vecop_fold_test(void)
+{
+    // vmovdqu xmm4, [rcx+rdx] ; vpmaddwd xmm4, xmm4, xmm7 -- the first source has
+    // no memory form, but PMADDWD is commutative and the destination overwrites
+    // the loaded register: vpmaddwd xmm4, xmm7, [rcx+rdx]. V8 emitted this.
+    static const uint8_t overwritten[] = {
+        0xC5, 0xFA, 0x6F, 0x24, 0x11,  // vmovdqu xmm4, [rcx+rdx]
+        0xC5, 0xD9, 0xF5, 0xE7,        // vpmaddwd xmm4, xmm4, xmm7
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(overwritten, "load foldable into commuted vector op", 1);
+
+    // The destination is another register and a later copy kills the loaded one:
+    // vpaddd xmm0, xmm2, [rdi].
+    static const uint8_t killed_after[] = {
+        0xC5, 0xF8, 0x28, 0x0F,  // vmovaps xmm1, [rdi]
+        0xC5, 0xF1, 0xFE, 0xC2,  // vpaddd xmm0, xmm1, xmm2
+        0xC5, 0xF8, 0x28, 0xCB,  // vmovaps xmm1, xmm3 (kills xmm1)
+        0xC3,                    // ret
+    };
+    ASSERT_FINDINGS(killed_after, "load foldable into commuted vector op", 1);
+
+    // The same pair with the loaded register stored afterward: it is live.
+    static const uint8_t live_after[] = {
+        0xC5, 0xF8, 0x28, 0x0F,  // vmovaps xmm1, [rdi]
+        0xC5, 0xF1, 0xFE, 0xC2,  // vpaddd xmm0, xmm1, xmm2
+        0xC5, 0xF8, 0x29, 0x0E,  // vmovaps [rsi], xmm1
+        0xC3,                    // ret
+    };
+    ASSERT_FINDINGS(live_after, "load foldable into commuted vector op", 0);
+
+    // The 256-bit form folds the same way.
+    static const uint8_t wide[] = {
+        0xC5, 0xFE, 0x6F, 0x0F,  // vmovdqu ymm1, [rdi]
+        0xC5, 0xF5, 0xFE, 0xCA,  // vpaddd ymm1, ymm1, ymm2
+        0xC3,                    // ret
+    };
+    ASSERT_FINDINGS(wide, "load foldable into commuted vector op", 1);
+
+    // PSUBD is not commutative.
+    static const uint8_t subtraction[] = {
+        0xC5, 0xFA, 0x6F, 0x27,  // vmovdqu xmm4, [rdi]
+        0xC5, 0xD9, 0xFA, 0xE7,  // vpsubd xmm4, xmm4, xmm7
+        0xC3,                    // ret
+    };
+    ASSERT_FINDINGS(subtraction, "load foldable into commuted vector op", 0);
+
+    // ADDPS returns the first source's payload when both are NaN, so swapping
+    // its sources is not bit-exact.
+    static const uint8_t float_add[] = {
+        0xC5, 0xF8, 0x28, 0x0F,  // vmovaps xmm1, [rdi]
+        0xC5, 0xF0, 0x58, 0xCA,  // vaddps xmm1, xmm1, xmm2
+        0xC3,                    // ret
+    };
+    ASSERT_FINDINGS(float_add, "load foldable into commuted vector op", 0);
+
+    // Both sources read the loaded register, so one use would remain.
+    static const uint8_t both_sources[] = {
+        0xC5, 0xFA, 0x6F, 0x27,  // vmovdqu xmm4, [rdi]
+        0xC5, 0xD9, 0xFE, 0xC4,  // vpaddd xmm0, xmm4, xmm4
+        0xC5, 0xF8, 0x28, 0xE3,  // vmovaps xmm4, xmm3 (kills xmm4)
+        0xC3,                    // ret
+    };
+    ASSERT_FINDINGS(both_sources, "load foldable into commuted vector op", 0);
+
+    // A legacy SSE destination is read as well as written; there is nothing to
+    // commute. (The other finding is the MOVDQA spelling.)
+    static const uint8_t legacy[] = {
+        0x66, 0x0F, 0x6F, 0x17,  // movdqa xmm2, [rdi]
+        0x66, 0x0F, 0xFE, 0xD0,  // paddd xmm2, xmm0
+        0xC3,                    // ret
+    };
+    ASSERT_FINDINGS_AMONG(legacy, "load foldable into commuted vector op", 0,
+                          1);
+
+    // The consumer reads all 256 bits of a register the load wrote 128 of.
+    static const uint8_t wider_consumer[] = {
+        0xC5, 0xFA, 0x6F, 0x27,  // vmovdqu xmm4, [rdi]
+        0xC5, 0xDD, 0xFE, 0xE7,  // vpaddd ymm4, ymm4, ymm7
+        0xC3,                    // ret
+    };
+    ASSERT_FINDINGS(wider_consumer, "load foldable into commuted vector op", 0);
+
+    // The loaded register is already the last source: the plain check's pair.
+    static const uint8_t last_source[] = {
+        0xC5, 0xFA, 0x6F, 0x0F,  // vmovdqu xmm1, [rdi]
+        0xC5, 0xE9, 0xEF, 0xC1,  // vpxor xmm0, xmm2, xmm1
+        0xC5, 0xF8, 0x28, 0xCB,  // vmovaps xmm1, xmm3 (kills xmm1)
+        0xC3,                    // ret
+    };
+    ASSERT_FINDINGS_AMONG(last_source,
+                          "load foldable into commuted vector op", 0, 1);
+    ASSERT_FINDINGS(last_source, "load foldable into vector op", 1);
+}
+
 // Multi-instruction peephole: the scalar sibling of the vector fold -- a
 // general-purpose load whose sole use is a transfer into the vector file,
 // where the register is a removable waypoint. See
@@ -14429,6 +14529,7 @@ int main(int argc, char *argv[])
     check_bitscan_default_test();
     check_branch_to_next_test();
     check_vecop_fold_test();
+    check_commuted_vecop_fold_test();
     check_vec_transfer_fold_test();
     check_cas_fetch_op_test();
     check_lea_fold_test();

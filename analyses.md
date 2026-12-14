@@ -501,6 +501,35 @@ argue for or against each, live in [TODO.md](TODO.md).
   source; DIV/IDIV. One fused-domain uop where the pair was two, and shorter
   by the length of the load, with no macro-fusion at stake
 
+## load foldable into commuted vector op
+
+* `C5FA6F2411 C5D9F5E7` (VMOVDQU XMM4, [RCX+RDX]; VPMADDWD XMM4, XMM4,
+  XMM7) -- the pair [load foldable into vector
+  op](#load-foldable-into-vector-op) refuses for having the loaded register
+  in the wrong slot. A VEX instruction takes memory in its last source only,
+  and here the load is read by the first; but the operation is commutative,
+  so the other source takes the first slot and memory the last: VPMADDWD
+  XMM4, XMM7, [RCX+RDX]. Everything else is that check's argument unchanged
+  -- one read of the same bytes, in the same place relative to the consumer's
+  write, encodability answered by re-encoding through XED
+* **The consumer may overwrite the loaded register**, as it does above, where
+  the plain check requires it read-only. A VEX destination is written whole
+  and never read, so the result is the same with the load gone, and the write
+  is itself the proof that the loaded value is dead. Otherwise the same
+  vector liveness walk decides
+* **Commutative means bit-exact, so the list is short.** The integer adds,
+  saturating adds, multiplies, PMADDWD, PSADBW, averages, min/max, equality
+  compares and the bitwise AND/OR/XOR in both the integer and floating-point
+  spellings. ADDPS/ADDPD/MULPS/MULPD are left out on purpose: given two NaNs
+  they return the first source's payload, so the swapped instruction is a
+  different function on those inputs. A compiler whose language leaves NaN
+  payloads unspecified may still commute them; this check does not say so
+* Found from V8: TurboFan's instruction selector kept WebAssembly SIMD loads
+  in a register ahead of every binary operation, and wasm evaluates the
+  loaded operand first often enough that the commuted form was 0.81% of the
+  instructions JetStream 3 executed in optimized wasm code (23 sites, one
+  PMADDWD loop carrying nearly all of it), against 0.18% for the plain form
+
 ## load foldable into compare
 
 * `8B0E 85C9` (MOV ECX, [RSI]; TEST ECX, ECX) -- a load whose only use is the

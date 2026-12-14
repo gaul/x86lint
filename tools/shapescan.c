@@ -141,6 +141,15 @@ static bool w_vecop(const uint8_t *inst, size_t len, const uint8_t *targets,
     return load_foldable_into_vecop(inst, len, targets, next, d, why);
 }
 
+static bool w_vecop_commuted(const uint8_t *inst, size_t len,
+                             const uint8_t *targets, size_t offset,
+                             size_t next, const xed_decoded_inst_t *d,
+                             const char **why)
+{
+    (void) offset;
+    return load_foldable_into_commuted_vecop(inst, len, targets, next, d, why);
+}
+
 static bool w_vec_transfer(const uint8_t *inst, size_t len,
                            const uint8_t *targets, size_t offset, size_t next,
                            const xed_decoded_inst_t *d, const char **why)
@@ -3627,6 +3636,9 @@ static const struct candidate candidates[] = {
       w_cas, NULL },
     { "load foldable into vector op", "fold the load into the SIMD operand",
       w_vecop, NULL },
+    { "load foldable into commuted vector op",
+      "swap the sources and fold the load",
+      w_vecop_commuted, NULL },
     { "load foldable into vector transfer", "MOVD/CVTSI2SD xmm, [mem]",
       w_vec_transfer, NULL },
     { "adjacent zero-store run (#30)", "one wider store",

@@ -41,6 +41,7 @@ with the corpus populations that argue for or against each, live in
 | [LEA foldable into memory](analyses.md#lea-foldable-into-memory) | fold the address into the consumer's memory operand |
 | [length-changing prefix stall](analyses.md#length-changing-prefix-stall) | 32-bit operands; advisory, and the imm8 narrowing removes it by itself |
 | [load foldable into ALU](analyses.md#load-foldable-into-alu) | `ADD reg, [mem]` and the rest of the two-operand forms |
+| [load foldable into commuted vector op](analyses.md#load-foldable-into-commuted-vector-op) | swap the commutative VEX instruction's sources and fold the load into the second |
 | [load foldable into compare](analyses.md#load-foldable-into-compare) | `CMP [mem], imm` / `TEST` |
 | [load foldable into extend](analyses.md#load-foldable-into-extend) | `MOVZX`/`MOVSX reg, byte [mem]` |
 | [load foldable into vector op](analyses.md#load-foldable-into-vector-op) | fold the load into the SIMD instruction's source operand |

@@ -5670,6 +5670,34 @@ static bool rw_load_vecop(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// The commuted sibling: a VEX consumer reading the load in its first source,
+// whose sources trade places so that memory lands in the second.
+static bool rw_load_vecop_commuted(const struct view *v, int i,
+                                   struct prog *out, char *why, size_t whylen)
+{
+    struct ins in;
+    ins_parse(itext(v, i), &in);
+    int x, y;
+    struct mem m;
+    if (!xmm_parse(in.op[0], &x) || !mem_parse(in.op[1], &m)) {
+        FAIL("not a vector load");
+    }
+    int j = next_insn(v, i);
+    if (j < 0) {
+        FAIL("no consumer");
+    }
+    struct ins c;
+    ins_parse(itext(v, j), &c);
+    if (c.nop != 3 || c.mn[0] != 'v' || strcmp(c.op[1], in.op[0]) != 0 ||
+        strcmp(c.op[2], in.op[0]) == 0 || !xmm_parse(c.op[2], &y)) {
+        FAIL("`%s` does not read the loaded register in its first source "
+             "alone", itext(v, j));
+    }
+    item_set(&out->it[j], "%s %s, %s, %s", c.mn, c.op[0], c.op[2], in.op[1]);
+    delete_item(out, i);
+    return true;
+}
+
 static bool rw_shift_pair(const struct view *v, int i, struct prog *out,
                           char *why, size_t whylen)
 {
@@ -6311,6 +6339,8 @@ static const struct kind KINDS[] = {
     {"load foldable into compare", rw_load_cmp, MODE_FOLD},
     {"load foldable into extend", rw_load_ext, MODE_FOLD},
     {"load foldable into vector op", rw_load_vecop, MODE_FOLD},
+    {"load foldable into commuted vector op", rw_load_vecop_commuted,
+     MODE_FOLD},
     {"load foldable into vector transfer", rw_load_vec_transfer, MODE_FOLD},
     {"merging narrow move", rw_narrow_move, MODE_FOLD},
     {"MOVZX/MOVSX to 16-bit register", rw_extend_r16, MODE_FOLD},

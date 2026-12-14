@@ -12113,7 +12113,11 @@ static bool mov_and_test_foldable(const uint8_t *inst, size_t len,
     if (xed_decode(&and, inst + and_offset, len - and_offset) !=
             XED_ERROR_NONE ||
         xed_decoded_inst_get_iclass(&and) != XED_ICLASS_AND ||
+        xed_operand_name(xed_inst_operand(xed_decoded_inst_inst(&and), 0)) !=
+            XED_OPERAND_REG0 ||
         xed_decoded_inst_get_reg(&and, XED_OPERAND_REG0) != a) {
+        // REG0 is the first register operand, which for `and [m], a` is the
+        // source: the destination must be operand 0 and a register.
         return false;
     }
     unsigned width = xed_decoded_inst_get_operand_width(&and);

@@ -8300,6 +8300,17 @@ static void check_mov_and_test_test(void)
         0xC3,
     };
     ASSERT_FINDINGS(edge, "MOV+AND foldable to TEST", 0);
+
+    // The AND writes memory and only reads the copy: no finding. XED's REG0
+    // is the copy here, the source. The dead copy is MOV copy foldable.
+    static const uint8_t mem_dest[] = {
+        0x89, 0xEA,                          // 0: mov edx, ebp
+        0x21, 0x54, 0x24, 0x08,              // 2: and [rsp+8], edx
+        0x0F, 0x95, 0xC0,                    // 6: setne al
+        0xBA, 0x05, 0x00, 0x00, 0x00,        // 9: mov edx, 5
+        0xC3,
+    };
+    ASSERT_FINDINGS_AMONG(mem_dest, "MOV+AND foldable to TEST", 0, 1);
 }
 
 // Multi-instruction peephole: add a, X ; ... ; cmp a, X reads the carry the

@@ -33,7 +33,8 @@ argue for or against each, live in [TODO.md](TODO.md).
   of size, uops and latency: the reported shape is `LEA rD, [rX*s]` plus
   `ADD rD, rT`, which becomes a one-cycle two-component LEA where the pair
   took two.
-* The gate is `TARGET_SLOW_LEA3`, so `-t icelake` and `-t zen` lift it:
+* The gate is `TARGET_SLOW_LEA3`, so `-t icelake`, `-t sapphirerapids` and
+  `-t zen` lift it:
   Agner Fog's tables give Ice Lake and Tiger Lake no separate row for the
   three-component form -- their "with index" form is 1 cycle on p15, the same
   as two components -- and Zen 3 through Zen 5 two cycles as two ops, which
@@ -42,6 +43,12 @@ argue for or against each, live in [TODO.md](TODO.md).
   the conservative default and reported for a core that does not pay. TODO.md
   had recorded that residue as 37,037 from a measurement that did not apply
   every gate; the figure here is the check's own
+* Measured since (tools/ubench, `lea3` groups, on EC2, 2026-12-14): the
+  folded LEA's latency over the pair's is 1.50 on Haswell, Broadwell and
+  Cascade Lake, 0.50 on Ice Lake, 1.00 on Sapphire, Emerald and Granite
+  Rapids, 0.67 on Zen 1 and Zen 2 and 1.00 on Zen 3 through Zen 5. The gate
+  is right on every core measured: where the fold is reported it never
+  costs latency, and it always saves a uop and three or four bytes
 
 ## ADD foldable into memory
 
@@ -1521,13 +1528,18 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   Reading the raw immediate for both makes them compare equal, which reported
   glibc's `__isoc23_strtoul` clamp as a redundant move of a value the
   register does not hold. A fixture pins it
-* Target-gated on move elimination, so `-t skylake` and `-t zen` only. The
+* Target-gated on move elimination, so `-t skylake`, `-t sapphirerapids` and
+  `-t zen` only. The
   rewrite replaces an independent immediate with a dependent copy:
   `mov r10d, 2 ; mov edi, 2` is two one-cycle instructions free to issue
   together, and the copy serializes them. Agner Fog's tables give `MOV r,r`
   latency 0 by renaming on Zen 1 through Zen 5 and 0-1 on Ivy Bridge through
   Coffee Lake, against a full cycle with no elimination on Sandy Bridge, Ice
-  Lake and Tiger Lake. Zero defers to "suboptimal MOV zero", whose XOR is two
+  Lake and Tiger Lake. Measured with tools/ubench (`moveelim`, an ADD chain
+  with a copy spliced in, over the bare chain): 1.00 on Sapphire, Emerald and
+  Granite Rapids and on Zen 1 through Zen 5, 1.16 on Haswell, Broadwell and
+  Cascade Lake, and 1.20 on an Ice Lake-SP, where `-t icelake` keeps the
+  tables' answer. Zero defers to "suboptimal MOV zero", whose XOR is two
   bytes rather than three and breaks the dependency the copy would create
 * **Unusually for this tool the conditions cost almost nothing**: 33,218
   findings of a 33,456 shape, 99%, where the CAS loop went 614 to 19 and the
@@ -2037,12 +2049,18 @@ stays in the default scan.*
   attaches to moving the "wrong" type to or from memory (Agner Fog,
   *microarchitecture.pdf*) -- and those are the bulk of the findings here,
   88-92% on the larger binaries in the measurement corpus. The
-  register-to-register forms carry a caveat on cores that separate the
-  integer and FP domains: from Nehalem, MOVAPS/MOVAPD issue on port 5 alone
-  where MOVDQA reaches the integer units, so the shorter encoding can cost
-  bypass latency in a dependency chain, and throughput besides -- one move
-  per clock against three. Move elimination on later cores erases the
-  distinction, so this is recorded as a caveat rather than a gate
+  register-to-register forms -- 54,791 of libxul's 192,472 -- carried a
+  caveat on cores that separate the integer and FP domains: from Nehalem,
+  MOVAPS/MOVAPD issue on port 5 alone where MOVDQA reaches the integer
+  units, so the shorter encoding could cost bypass latency in a dependency
+  chain, and throughput besides. Measured with tools/ubench (`ssemov`
+  groups, 2026-12-14), it costs nothing on any core EC2 has: MOVAPS against
+  MOVDQA in a PADDD chain, and against MOVAPD in an ADDPD chain, is 1.000 in
+  latency and throughput on Haswell, Broadwell, Cascade Lake, Ice Lake,
+  Sapphire, Emerald and Granite Rapids and Zen 1 through Zen 5. A copy
+  costs something on Intel (dropping it is 14-17% faster in the chain) but
+  the same whichever opcode spells it. So no target withholds these;
+  Nehalem and Sandy Bridge, which EC2 no longer offers, are unmeasured
 
 ## suboptimal SSE zero idiom
 

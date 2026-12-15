@@ -3410,7 +3410,8 @@ static const struct option_spec options[] = {
     {OPT_ASSUME, "-m", "--assume", "EXT",
      "the target has EXT: bmi1, bmi2, movbe, apx, avx512 or v8"},
     {OPT_TUNE, "-t", "--tune", "TARGET",
-     "generic, sandybridge, skylake, icelake, zen or silvermont"},
+     "generic, sandybridge, skylake, icelake, sapphirerapids, zen or "
+     "silvermont"},
     {OPT_ENABLE, "-a", "--enable", "KIND",
      "also report advisory, security, correctness or all findings"},
     {OPT_HELP, "-h", "--help", NULL,
@@ -6078,8 +6079,8 @@ int main(int argc, char **argv)
             // pays on every core.
             if (!x86lint_target_parse(value, &target)) {
                 fprintf(stderr, "%s: unknown --tune target '%s' (known: "
-                    "generic, sandybridge, skylake, icelake, zen, "
-                    "silvermont)\n", argv[0], value);
+                    "generic, sandybridge, skylake, icelake, "
+                    "sapphirerapids, zen, silvermont)\n", argv[0], value);
                 return 2;
             }
             break;

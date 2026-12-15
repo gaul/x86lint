@@ -22,7 +22,8 @@
  *   rax       1
  *   rsi, r8-r12, rbx, rbp
  *             0, free for scalar chains (rbx, rbp and r12 are saved)
- *   xmm0-15   initialized from the buffer when flags has UB_AVX
+ *   xmm0-15   initialized from the buffer, as packed words or as small
+ *             normal doubles, never denormals or NaNs
  *   rdi       the loop counter: the body must not touch it
  * Everything else is scratch. ubench runs a copy of every kernel with its
  * loop at each offset in a 64-byte line (-a), since where a loop's branch
@@ -58,24 +59,25 @@ ub_\group\()_\name:
 	push rbp
 	push r12
 	mov rcx, rsi
-.if (\flags) & (UB_AVX | UB_AVX2 | UB_AVX512)
-	vmovdqu xmm0, [rsi+512]
-	vmovdqu xmm1, [rsi+528]
-	vmovdqu xmm2, [rsi+544]
-	vmovdqu xmm3, [rsi+560]
-	vmovdqu xmm4, [rsi+576]
-	vmovdqu xmm5, [rsi+592]
-	vmovdqu xmm6, [rsi+608]
-	vmovdqu xmm7, [rsi+624]
-	vmovdqu xmm8, [rsi+640]
-	vmovdqu xmm9, [rsi+656]
-	vmovdqu xmm10, [rsi+672]
-	vmovdqu xmm11, [rsi+688]
-	vmovdqu xmm12, [rsi+704]
-	vmovdqu xmm13, [rsi+720]
-	vmovdqu xmm14, [rsi+736]
-	vmovdqu xmm15, [rsi+752]
-.endif
+	/* Legacy SSE, which every x86-64 core has: the upper halves are clean
+	 * on entry (every AVX kernel ends in VZEROUPPER), so this costs a
+	 * VEX body nothing. */
+	movdqu xmm0, [rsi+512]
+	movdqu xmm1, [rsi+528]
+	movdqu xmm2, [rsi+544]
+	movdqu xmm3, [rsi+560]
+	movdqu xmm4, [rsi+576]
+	movdqu xmm5, [rsi+592]
+	movdqu xmm6, [rsi+608]
+	movdqu xmm7, [rsi+624]
+	movdqu xmm8, [rsi+640]
+	movdqu xmm9, [rsi+656]
+	movdqu xmm10, [rsi+672]
+	movdqu xmm11, [rsi+688]
+	movdqu xmm12, [rsi+704]
+	movdqu xmm13, [rsi+720]
+	movdqu xmm14, [rsi+736]
+	movdqu xmm15, [rsi+752]
 	mov edx, 64
 	mov eax, 1
 	xor esi, esi
@@ -403,5 +405,139 @@ KERNEL vexfold_bert_idx, folded, 128, UB_AVX, bert, folded, 1
 KERNEL vexfold_bert_idx, lea, 128, UB_AVX, bert, folded, 2
 KERNEL vexfold_bert_ptr, unfolded, 128, UB_AVX, bert, unfolded, 0
 KERNEL vexfold_bert_ptr, folded, 128, UB_AVX, bert, folded, 0
+
+/*
+ * Per-core gates on -t (x86lint.c target_properties). Each group times the
+ * premise of one property rather than a whole check, so the answer carries
+ * to every check gated on it.
+ *
+ * lea3: "ADD foldable into LEA" under TARGET_SLOW_LEA3. A two-component
+ * LEA and an ADD, against the three-component LEA the fold makes, as a
+ * dependency chain through the base (_lat: the pair is two cycles, the slow
+ * LEA three) and as independent copies (_tp: the slow LEA has one port).
+ */
+.macro lea3_lat form
+.rept 32
+  .ifc \form, pair
+	lea rax, [rax+rdx*4]
+	add rax, 8
+  .else
+	lea rax, [rax+rdx*4+8]
+  .endif
+.endr
+.endm
+
+.macro lea3_one form, d
+  .ifc \form, pair
+	lea \d, [rsi+rdx*4]
+	add \d, 8
+  .else
+	lea \d, [rsi+rdx*4+8]
+  .endif
+.endm
+.macro lea3_tp form
+.rept 4
+.irp d, r8, r9, r10, r11, rbx, rbp, r12, rax
+	lea3_one \form, \d
+.endr
+.endr
+.endm
+
+KERNEL lea3_lat, pair, 32, 0, lea3_lat, pair
+KERNEL lea3_lat, folded, 32, 0, lea3_lat, folded
+KERNEL lea3_tp, pair, 32, 0, lea3_tp, pair
+KERNEL lea3_tp, folded, 32, 0, lea3_tp, folded
+
+/*
+ * moveelim: "rematerialized constant" under TARGET_MOVE_ELIM, whose rewrite
+ * puts a register copy where an immediate was. Whether MOV r, r costs a
+ * cycle: an ADD chain with a copy spliced between each pair of ADDs, against
+ * the same ADDs without it. A ratio of 1 is full elimination, 2 none.
+ */
+.macro moveelim form
+.rept 16
+  .ifc \form, none
+	add rax, rdx
+	add rax, rdx
+  .else
+    .ifc \form, mov64
+	add rax, rdx
+	mov rcx, rax
+	add rcx, rdx
+	mov rax, rcx
+    .else
+	add eax, edx
+	mov ecx, eax
+	add ecx, edx
+	mov eax, ecx
+    .endif
+  .endif
+.endr
+.endm
+
+KERNEL moveelim, none, 32, 0, moveelim, none
+KERNEL moveelim, mov64, 32, 0, moveelim, mov64
+KERNEL moveelim, mov32, 32, 0, moveelim, mov32
+
+/*
+ * ssemov: the register-to-register forms of "suboptimal SSE MOV opcode",
+ * which shorten MOVDQA and MOVAPD to MOVAPS. Legacy SSE, as the findings
+ * are. The integer case crosses from the integer to the FP domain where a
+ * core separates them:
+ *
+ *   ssemov_int_lat  a PADDD chain through a copy, as in moveelim; "none"
+ *                   drops the copies, to show what a copy costs at all
+ *   ssemov_int_tp   each PADDD of four chains copied out, the copies off
+ *                   the chains, so only their ports and issue slots count
+ *   ssemov_fp_lat   the ADDPD chain through MOVAPD against MOVAPS, the
+ *                   same domain either way
+ */
+.macro ssemov_int_lat form
+.rept 16
+	paddd xmm0, xmm1
+  .ifnc \form, none
+	\form xmm2, xmm0
+	paddd xmm2, xmm1
+	\form xmm0, xmm2
+  .else
+	paddd xmm0, xmm1
+  .endif
+.endr
+.endm
+
+.macro ssemov_int_tp form
+.rept 8
+	paddd xmm0, xmm15
+	\form xmm4, xmm0
+	paddd xmm1, xmm15
+	\form xmm5, xmm1
+	paddd xmm2, xmm15
+	\form xmm6, xmm2
+	paddd xmm3, xmm15
+	\form xmm7, xmm3
+.endr
+.endm
+
+.macro ssemov_fp_lat form
+.rept 16
+	addpd xmm0, xmm1
+  .ifnc \form, none
+	\form xmm2, xmm0
+	addpd xmm2, xmm1
+	\form xmm0, xmm2
+  .else
+	addpd xmm0, xmm1
+  .endif
+.endr
+.endm
+
+KERNEL ssemov_int_lat, movdqa, 32, 0, ssemov_int_lat, movdqa
+KERNEL ssemov_int_lat, movaps, 32, 0, ssemov_int_lat, movaps
+KERNEL ssemov_int_lat, none, 32, 0, ssemov_int_lat, none
+KERNEL ssemov_int_tp, movdqa, 32, 0, ssemov_int_tp, movdqa
+KERNEL ssemov_int_tp, movaps, 32, 0, ssemov_int_tp, movaps
+KERNEL ssemov_fp_lat, movapd, 32, 0, ssemov_fp_lat, movapd
+KERNEL ssemov_fp_lat, movaps, 32, 0, ssemov_fp_lat, movaps
+KERNEL ssemov_fp_lat, none, 32, 0, ssemov_fp_lat, none
 
 	.section .note.GNU-stack,"",@progbits

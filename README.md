@@ -263,7 +263,7 @@ with `=` (`--function=main`).
 | `-p`, `--properties` | a build-property audit |
 | `--json` | the findings and verdicts as JSON on stdout |
 | `-m EXT`, `--assume EXT` | the target has EXT: `bmi1`, `bmi2`, `movbe`, `apx` or `avx512`; `v8` asserts V8's register conventions |
-| `-t TARGET`, `--tune TARGET` | `generic`, `sandybridge`, `skylake`, `icelake`, `zen` or `silvermont` |
+| `-t TARGET`, `--tune TARGET` | `generic`, `sandybridge`, `skylake`, `icelake`, `sapphirerapids`, `zen` or `silvermont` |
 | `-a KIND`, `--enable KIND` | also report the `advisory`, `security` or `all` finding classes |
 | `-h`, `--help` | print this table |
 
@@ -356,7 +356,7 @@ unsound for arbitrary code and stays silent without it. Pass it when
 scanning V8's JIT output or its embedded builtins; never for an ordinary
 binary.
 
-Pass `-t generic|sandybridge|skylake|icelake|zen|silvermont` (`--tune`) to name
+Pass `-t generic|sandybridge|skylake|icelake|sapphirerapids|zen|silvermont` (`--tune`) to name
 the microarchitecture the code is tuned for. This is a different axis from
 `-m`: that says whether an encoding *exists* on the target, where `-t` says
 whether a rewrite is *worth making* there, and several of x86lint's are not

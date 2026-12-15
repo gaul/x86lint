@@ -13,7 +13,7 @@ usage: x86lint [OPTION]... <ELF_FILE>...
   -p, --properties       a build-property audit
       --json             the findings and verdicts as JSON on stdout
   -m, --assume EXT       the target has EXT: bmi1, bmi2, movbe, apx, avx512 or v8
-  -t, --tune TARGET      generic, sandybridge, skylake, icelake, zen or silvermont
+  -t, --tune TARGET      generic, sandybridge, skylake, icelake, sapphirerapids, zen or silvermont
   -a, --enable KIND      also report advisory, security, correctness or all findings
   -h, --help             print this help
 exit status: 2

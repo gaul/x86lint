@@ -234,6 +234,30 @@ not, at every offset and on two hosts; what makes that shape pathological
 there is not yet known. Ratios repeated within 0.004 across hosts, and
 Skylake-SP 8124M and Cascade Lake 8275CL hosts agreed.
 
+The `lea3`, `moveelim` and `ssemov` groups time the premises of the `-t`
+gates ([design.md](design.md#tuning-targets--t)), each a property rather
+than a whole check, on twelve EC2 types (2026-12-14). Median across 16
+offsets; every range across offsets was within ±0.01 except the Broadwell
+host's, which was noisy:
+
+| Core (instance) | LEA3 fold, latency | LEA3 fold, throughput | copy in ADD chain | MOVAPS / MOVDQA |
+| --- | --- | --- | --- | --- |
+| Haswell (c4), Broadwell (r4), Cascade Lake (c5) | 1.50 | 1.80 | 1.16 | 1.000 |
+| Ice Lake 8375C (c6i) | 0.50 | 0.88 | 1.20 | 1.001 |
+| Sapphire Rapids (c7i), Emerald Rapids (i7i), Granite Rapids (c8i) | 1.00 | 1.00 | 1.00 | 1.000 |
+| Zen 1 (m5a), Zen 2 (c5a) | 0.67 | 0.79-0.83 | 1.00 | 1.000 |
+| Zen 3 (c6a), Zen 4 (c7a), Zen 5 (c8a) | 1.00 | 0.94-0.96 | 1.00 | 1.000 |
+
+The LEA3 columns are the three-component LEA over the LEA-and-ADD pair it
+replaces, so `TARGET_SLOW_LEA3` is right on every core measured. The copy
+column is an ADD chain with a `MOV r, r` spliced between each pair of
+ADDs over the bare chain: 1 when every copy is eliminated, 2 when none is.
+It is why `sapphirerapids` is a target of its own: those cores eliminate
+every copy, where Agner Fog's tables give Ice Lake none and `icelake` keeps
+that answer (the Ice Lake-SP here measured like Skylake). The last column
+is the register-to-register case of "suboptimal SSE MOV opcode", which
+needs no gate.
+
 ## JIT output
 
 A JIT has no object file: its code lives in an anonymous mapping that

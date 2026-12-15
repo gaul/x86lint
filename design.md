@@ -287,7 +287,7 @@ them worth checking. armlint excludes the same family, adding Mach-O's
 
 ## Tuning targets (`-t`)
 
-Four behaviours move with it, and they move in both directions:
+These behaviours move with it, and they move in both directions:
 
 * A **three-component LEA** costs 3 cycles on port 1 alone from Sandy Bridge
   through Cascade Lake, where each two-component form is 1 cycle on two
@@ -312,11 +312,26 @@ Four behaviours move with it, and they move in both directions:
   everywhere except the low-power line, where "SUB, SBB and CMP instructions
   are not recognized in this way" (Agner Fog). The rewrite to XOR therefore
   fires under `generic` and `silvermont` and nowhere else.
+* **A register copy is eliminated at rename** on Zen and from Ivy Bridge
+  on, which is what lets "rematerialized constant" replace an immediate with
+  a copy at no cost; it fires under `skylake`, `sapphirerapids` and `zen`.
+  Agner Fog's tables give Ice Lake no elimination, and `icelake` keeps that
+  answer although an Ice Lake-SP measured like Skylake (below).
 
-`sandybridge` and `skylake` currently differ in no gated behaviour and are
-named separately because they differ on an axis no check reads yet: the
-bit-scan false dependency ends at Broadwell where POPCNT's runs to Cascade
-Lake. An unknown name is a usage error rather than a silent fallback to the
+Two more gates arrived later: the bit-scan false dependency ends at
+Broadwell where POPCNT's runs to Cascade Lake, which is what separates
+`sandybridge` from `skylake` ("redundant bit-scan default"), and the move
+elimination above.
+
+`sapphirerapids` (Sapphire, Emerald and Granite Rapids) was added on
+2026-12-14 from measurements rather than tables: tools/ubench on EC2 found
+the three-component LEA at two cycles there, what the LEA-and-ADD pair it
+replaces costs, so the fold is reported; and every register copy
+eliminated, against most of them on Haswell through Cascade Lake and on
+Ice Lake-SP. On libxul it reports what `icelake` does plus 14,961
+"rematerialized constant" findings. [tools.md](tools.md#microbenchmarks)
+has the numbers. An
+unknown name is a usage error rather than a silent fallback to the
 default, since a typo that quietly changed which findings appear would be
 worse than a refusal.
 

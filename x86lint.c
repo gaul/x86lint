@@ -8028,6 +8028,13 @@ enum {
     // and Tiger Lake no separate row for the three-component form, and Zen 3
     // through Zen 5 two cycles as two ops, which is what the pair it
     // replaces already costs.
+    //
+    // Measured 2026-12-14 with tools/ubench (lea3 groups) on EC2, the fold's
+    // latency over the pair's: 1.50 on Haswell, Broadwell and Cascade Lake
+    // (3 cycles against 2), 0.50 on Ice Lake (one cycle), 1.00 on Sapphire,
+    // Emerald and Granite Rapids (two against two), 0.67 on Zen 1 and Zen 2
+    // (whose scaled two-component LEA is itself 2 cycles) and 1.00 on Zen 3
+    // through Zen 5.
     TARGET_SLOW_LEA3 = 1u << 0,
     // POPCNT's destination is a phantom input, so an unrelated writer
     // serializes the count behind it. Sandy Bridge through Cascade Lake,
@@ -8065,8 +8072,16 @@ enum {
     //
     // SANDYBRIDGE spans cores that disagree here, Sandy Bridge lacking the
     // elimination that Ivy Bridge onward has, and takes the conservative
-    // member. The tables have no Alder Lake section, so Golden Cove and later
-    // are unverified and no target claims them.
+    // member.
+    //
+    // Measured 2026-12-14 with tools/ubench (moveelim group) on EC2: an ADD
+    // chain with a copy spliced between each pair of ADDs, over the bare
+    // chain, is 1.00 on Sapphire, Emerald and Granite Rapids and on Zen 1
+    // through Zen 5 (every copy free) and 1.16 on Haswell, Broadwell and
+    // Cascade Lake (most of them). Ice Lake-SP measured 1.20, like Skylake,
+    // against Agner's "no elimination"; ICELAKE keeps the tables' answer,
+    // which may describe the client parts EC2 does not have, and the
+    // measured server cores from Sapphire Rapids on have their own target.
     TARGET_MOVE_ELIM = 1u << 5,
 };
 
@@ -8084,6 +8099,13 @@ static uint32_t target_properties(enum x86lint_target target)
         return TARGET_LCP_ON_MOV | TARGET_BITSCAN_DEP_FIXED;
     case X86LINT_TARGET_ZEN:
         return TARGET_BITSCAN_DEP_FIXED | TARGET_MOVE_ELIM;
+    case X86LINT_TARGET_SAPPHIRERAPIDS:
+        // Ice Lake's row with move elimination, which these cores were
+        // measured to have. The three-component LEA is two cycles here,
+        // what the pair it replaces costs, so the fold is not withheld. The
+        // MOV LCP stall is unmeasured and kept as Ice Lake has it.
+        return TARGET_LCP_ON_MOV | TARGET_BITSCAN_DEP_FIXED |
+               TARGET_MOVE_ELIM;
     case X86LINT_TARGET_SILVERMONT:
         // No LCP stall at all, and the one core where the SUB zeroing idiom
         // is worth rewriting. The LEA row is left set: Agner's tables give
@@ -8108,6 +8130,7 @@ static const struct {
     {"icelake",     X86LINT_TARGET_ICELAKE},
     {"zen",         X86LINT_TARGET_ZEN},
     {"silvermont",  X86LINT_TARGET_SILVERMONT},
+    {"sapphirerapids", X86LINT_TARGET_SAPPHIRERAPIDS},
 };
 
 static const struct {

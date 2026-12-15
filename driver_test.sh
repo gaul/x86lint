@@ -2035,6 +2035,9 @@ expect '^ +1 +ADD foldable into LEA$' "slow-LEA fold on a core without the penal
 reject 'suboptimal SUB reg, reg' "SUB rewrite on a big core"
 run 1 -t skylake "$dir/target"
 reject 'ADD foldable into LEA' "slow-LEA fold on a core with the penalty"
+run 1 -t sapphirerapids "$dir/target"
+expect '^ +1 +ADD foldable into LEA$' "slow-LEA fold where it costs what the pair did"
+reject 'suboptimal SUB reg, reg' "SUB rewrite on a big core"
 run 1 -t silvermont "$dir/target"
 expect '^ +1 +suboptimal SUB reg, reg$' "SUB rewrite on the low-power line"
 # An unknown target is a usage error, not a silent default.

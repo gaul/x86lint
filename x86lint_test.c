@@ -5381,6 +5381,8 @@ static void check_const_remat_test(void)
                            X86LINT_TARGET_SKYLAKE);
     ASSERT_FINDINGS_TARGET(remat, "rematerialized constant", 1,
                            X86LINT_TARGET_ZEN);
+    ASSERT_FINDINGS_TARGET(remat, "rematerialized constant", 1,
+                           X86LINT_TARGET_SAPPHIRERAPIDS);
     // Without elimination the copy serializes two independent instructions,
     // trading a cycle for two bytes.
     ASSERT_FINDINGS_TARGET(remat, "rematerialized constant", 0,
@@ -5550,6 +5552,8 @@ static void check_bitscan_default_test(void)
                            X86LINT_TARGET_SKYLAKE);
     ASSERT_FINDINGS_TARGET(tzcnt_default, "redundant bit-scan default", 1,
                            X86LINT_TARGET_ZEN);
+    ASSERT_FINDINGS_TARGET(tzcnt_default, "redundant bit-scan default", 1,
+                           X86LINT_TARGET_SAPPHIRERAPIDS);
     // Through Broadwell the MOV is the mitigation, not dead code, and the
     // conservative default assumes as much.
     ASSERT_FINDINGS_TARGET(tzcnt_default, "redundant bit-scan default", 0,
@@ -5623,6 +5627,8 @@ static void check_bitscan_default_test(void)
                            X86LINT_TARGET_SKYLAKE);
     ASSERT_FINDINGS_TARGET(popcnt_bare, "missing POPCNT dependency break", 0,
                            X86LINT_TARGET_ICELAKE);
+    ASSERT_FINDINGS_TARGET(popcnt_bare, "missing POPCNT dependency break", 0,
+                           X86LINT_TARGET_SAPPHIRERAPIDS);
     // The same check covers TZCNT, whose erratum ends earlier: on Skylake it
     // must no longer advise an XOR it would also call dead.
     static const uint8_t tzcnt_bare[] = {
@@ -14344,6 +14350,7 @@ static void jcc_test(void)
     assert(x86lint_jcc_findings(jcc, X86LINT_TARGET_GENERIC) == 0);
     assert(x86lint_jcc_findings(jcc, X86LINT_TARGET_SANDYBRIDGE) == 0);
     assert(x86lint_jcc_findings(jcc, X86LINT_TARGET_ICELAKE) == 0);
+    assert(x86lint_jcc_findings(jcc, X86LINT_TARGET_SAPPHIRERAPIDS) == 0);
     assert(x86lint_jcc_findings(jcc, X86LINT_TARGET_ZEN) == 0);
     assert(x86lint_jcc_findings(jcc, X86LINT_TARGET_SILVERMONT) == 0);
     x86lint_jcc_destroy(jcc);

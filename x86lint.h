@@ -947,13 +947,18 @@ enum x86lint_extensions {
 // A three-component LEA costs 3 cycles on port 1 alone from Sandy Bridge
 // through Cascade Lake, where each two-component form is 1 cycle on two
 // ports, so folding a fast LEA and an ADD into a slow one trades a cycle for
-// three or four bytes. Ice Lake and later drop the penalty and Zen never had
-// it, and on those the same fold wins on size, uops and latency at once.
+// three or four bytes. Ice Lake drops the penalty to a single cycle,
+// Sapphire Rapids and later run it in the two cycles the pair took, and Zen
+// never had it, so on those the fold never loses latency and saves a uop
+// and the bytes.
 // POPCNT treats its destination as a phantom input from Sandy Bridge through
 // Cascade Lake and not after. The length-changing prefix stall applies to MOV
 // on the Pentium 4 through Nehalem, not on Sandy Bridge through Skylake, and
 // again from Ice Lake -- non-monotonic, which is why this is a set of named
-// cores rather than a version number. And SUB r, r is recognized as a
+// cores rather than a version number. A register copy is eliminated at
+// rename on Zen and from Ivy Bridge on, Ice Lake aside by Agner Fog's tables,
+// which is what makes replacing an immediate with a copy free. And SUB r, r
+// is recognized as a
 // zeroing idiom independent of its input everywhere except the low-power
 // line, so the rewrite to XOR buys nothing on a big core.
 //
@@ -964,9 +969,12 @@ enum x86lint_target {
     X86LINT_TARGET_GENERIC = 0,
     X86LINT_TARGET_SANDYBRIDGE,   // Sandy Bridge, Ivy Bridge, Haswell, Broadwell
     X86LINT_TARGET_SKYLAKE,       // Skylake, Cascade Lake
-    X86LINT_TARGET_ICELAKE,       // Ice Lake, Tiger Lake and later
+    X86LINT_TARGET_ICELAKE,       // Ice Lake, Tiger Lake
     X86LINT_TARGET_ZEN,           // Zen 1 through Zen 5
     X86LINT_TARGET_SILVERMONT,    // the low-power line
+    // Sapphire, Emerald and Granite Rapids (Golden, Raptor and Redwood
+    // Cove). Last so the values above keep their numbers.
+    X86LINT_TARGET_SAPPHIRERAPIDS,
 };
 
 // What kind of thing a finding is, which decides whether it is reported at

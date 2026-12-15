@@ -69,6 +69,16 @@ tools/defuse: tools/defuse.c tools/corpus.c tools/corpus.h
 	$(CC) $(CFLAGS) -I ${XED_PATH}/kits/xed-install/include/ \
 		tools/defuse.c tools/corpus.c $(TOOL_LIBS) -o $@
 
+# ubench times microbenchmark kernels (tools/ubench_kernels.S) in core
+# cycles, and tools/ec2bench.sh runs it on EC2 instance types; see tools.md.
+# Static, so one binary runs on any x86-64 Linux, which needs glibc-static;
+# UBENCH_LDFLAGS= builds a dynamic one for local use. Needs no XED, and is
+# not part of `tools`.
+UBENCH_LDFLAGS = -static
+tools/ubench: tools/ubench.c tools/ubench.h tools/ubench_kernels.S
+	$(CC) -O2 -g -Wall -Wextra -Itools tools/ubench.c tools/ubench_kernels.S \
+		$(UBENCH_LDFLAGS) -o $@
+
 # Run the unit suite, the ELF-driver smoke test, the JIT-converter tests and
 # the tests of the CET-attribution, flag-census and profile-weighting tools.
 check: all
@@ -103,6 +113,7 @@ clean:
 		tools/shapescan \
 		tools/framescan \
 		tools/rwfuzz \
+		tools/ubench \
 		*.o
 
 # None of these name a file that is built; `tools` and `snapshots` are also

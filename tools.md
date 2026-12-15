@@ -135,6 +135,105 @@ dataflow -- the prior value survives a not-taken move -- so the tools
 add a conditional writer's destination to its read set, the same
 correction `reg_kill_iclass` embodies in `x86lint.c`.
 
+## Microbenchmarks
+
+A finding is a rewrite the linter can prove equivalent, not one it can prove
+faster; whether it pays depends on the core. `tools/ubench` times a
+rewrite's before and after, and `tools/ec2bench.sh` runs it on cores no
+local machine has.
+
+`tools/ubench` (`make tools/ubench`; static, so it needs glibc-static, or
+`UBENCH_LDFLAGS=` for a dynamic build) runs the kernels in
+`tools/ubench_kernels.S`. A kernel is a loop whose body is the code under
+test, unrolled to 32 or so operations; the kernels of one *group* are the
+variants of one rewrite, and the first is the baseline -- the code a
+compiler emits today. The file's header says how to add a group: a body
+macro and one `KERNEL` line per variant, which also registers it, so
+nothing else changes. Each repetition times every variant of a group once,
+in a fresh random order, and the report gives each variant's cycles per
+operation and the median over repetitions of its ratio to the baseline *in
+the same repetition*. Pairing is what makes a cloud instance usable: its
+clock moves with what the neighbours on the socket do, but within one
+repetition every variant sees the same clock.
+
+Every kernel also runs at 16 loop offsets within a 64-byte line (`-a`),
+from copies placed in an executable buffer, and the report gives the ratio
+at each offset and its median and range across them. One alignment is not
+an answer: on the Zen 5 here the same loop of 32 split pairs runs at
+anywhere from 0.505 to 0.686 cycles per pair depending on where it sits, and
+the first version of the harness, which ran everything at one alignment,
+had put every loop's `DEC`/`JNZ` across a 32-byte boundary -- the case the
+JCC-erratum microcode penalizes on Skylake-derived cores.
+
+Cycles come from the TSC, converted to core cycles by a calibration kernel,
+a chain of dependent register `ADD`s at one cycle each, timed before and
+after every group in every repetition. That needs no performance counters,
+which is the point: `c5.large` and `c6i.large` expose none
+(`perf_event_open` fails with ENOENT), and AWS's own runbook says only the
+newest families' small sizes get even a basic set. Where the PMU is
+available ubench reads user-mode cycles and instructions too, as a check:
+on the Zen 5 here the calibrated cycles match the counted ones to three
+digits, and the calibration chain counts 1.000 cycles per `ADD`. The
+latency kernel is a second check that needs no counters: `VPMADDWD` reads
+3.0 cycles on Zen 5 and 5.0 on Skylake-SP and Ice Lake, its documented
+latencies.
+
+`tools/ec2bench.sh BINARY TYPE... [-- ARGS]` launches one instance per
+type, copies the binary over SSH, runs it under `nice -n -20`, and saves
+`<n>-<type>.txt` (the output) and `<n>-<type>.info` (instance, zone, AMI,
+`/proc/cpuinfo`, `lscpu`). It creates its own key pair and a security group
+that admits SSH from the caller's address only, and deletes both on exit.
+Nothing outlives it: each instance schedules its own power-off (`-m`
+minutes, default 30) and is launched to terminate on power-off, the script
+terminates each instance when its run ends, and `-k` terminates anything
+tagged `ec2bench` that an interrupted run left. It needs a default VPC;
+`-r` picks the region. A run of two `.large` instances takes about a
+minute end to end and costs well under a cent, since EC2 bills per second
+with a one-minute minimum.
+
+An instance type names a family, not a CPU: two `c5.large` runs landed on a
+Skylake-SP 8124M and a Cascade Lake 8275CL. Read the `# cpu:` line, not the
+type. The `# core clock` line is the calibrated clock's median and range
+over the run; on those hosts it held within 1%.
+
+The first groups measure "load foldable into commuted vector op"
+(8b26a02) two ways. The `vexfold_bert` groups are the loop the check came
+from: the hot loop of JetStream 3's transformersjs-bert-wasm as V8 emits
+it, eight load-`VPMADDWD` pairs accumulated by `VPADDD`, with V8's
+`[r8+r9+d]` addresses (`_idx`), with the address sum hoisted into one `LEA`
+so the folded operands are not indexed (`lea`), and with a bumped pointer
+(`_ptr`). The synthetic groups take the pair alone, `vmovdqu xmm, [m] ;
+vpmaddwd xmm, xmm, xmm7` against `vpmaddwd xmm, xmm7, [m]`, with base and
+indexed addresses, in three loops: the pair alone (`tp`), the pair beside
+two independent scalar `ADD`s so the loop is issue-bound (`alu`), and a
+chain through the register source (`lat`). Folded over unfolded, the median
+across 16 offsets of the median over paired repetitions:
+
+| Group | Zen 5 | Skylake-SP | Ice Lake |
+| --- | --- | --- | --- |
+| `bert_idx` folded | 1.004 | **1.025** | 1.004 |
+| `bert_idx` lea | 1.004 | 0.907 | 1.006 |
+| `bert_ptr` folded | 1.005 | 0.841 | 1.007 |
+| `tp_base` | 1.000 | 0.965 | 1.002 |
+| `tp_index` | 1.000 | 0.982 | 1.003 |
+| `alu_base` | 0.800 | 0.752 | 0.955 |
+| `alu_index` | 0.889 | 1.001 | **1.241** |
+| `lat` | 1.000 | 0.999 | 1.001 |
+
+In the loop that matters, the indexed fold costs Skylake 2.5% at every
+offset (1.012-1.029) and is neutral on Ice Lake and Zen 5, while the same
+fold with a non-indexed address saves Skylake 16%. That agrees with
+separate measurements on local machines made with perf counters and a copy
+of the same loop -- Coffee Lake +8.0% indexed and -13.3% non-indexed,
+Alder Lake's P-core and Zen 5 within 1% -- whose counters show the
+mechanism: on Skylake-derived cores an indexed three-operand VEX load-op is
+un-laminated, so the fold issues as many µops as before and leaves about
+three issue slots per iteration empty besides. The synthetic `alu_index`
+loop shows a different, Ice Lake-only cost of 24% that the real loop does
+not, at every offset and on two hosts; what makes that shape pathological
+there is not yet known. Ratios repeated within 0.004 across hosts, and
+Skylake-SP 8124M and Cascade Lake 8275CL hosts agreed.
+
 ## JIT output
 
 A JIT has no object file: its code lives in an anonymous mapping that

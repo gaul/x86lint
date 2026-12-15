@@ -445,6 +445,7 @@ distribution surveys, built with `XED_PATH=/path/to/xed make tools`.
 | `cohere` | measured whether per-instruction signals tell real instructions from decoded data; they do not |
 | `framescan` | bounds what a frequency-aware stack-slot order would save in displacement bytes |
 | `rwfuzz` | runs each finding's rewrite natively against the original (`make rwfuzz-test`) |
+| `ubench`, `ec2bench.sh` | time a rewrite's before and after in core cycles, locally or on EC2 instance types |
 | `cetblame.py` | names the compilation units that cost a binary its IBT or SHSTK marker |
 | `flagcensus.py` | counts compilation units by the hardening flags GCC recorded for them |
 | `split.py` | splits a mixed C++/Rust binary's findings by language |

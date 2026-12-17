@@ -72,6 +72,24 @@ built separately with `XED_PATH=/path/to/xed make tools` (which also builds
   `-D` and `-U` options that name `_FORTIFY_SOURCE` and no others. An LTO
   unit records none at all, so its FORTIFY setting reads `?`; the C units
   it was built from carry theirs.
+* `tools/asmcc` and `tools/asmscan.py` tell a C program's inline assembly
+  apart from the compiler's code. `asmcc` is a compiler wrapper
+  (`make CC=tools/asmcc`, or `CC="tools/asmcc clang"`). It compiles each `.c`
+  with `-S` and puts a pair of local labels around each asm statement. GCC
+  writes `#APP` only once for a run of adjacent statements, so asmcc splits
+  on GCC's per-statement `# LINE "FILE" 1` markers instead; clang only has
+  `#APP`. It then assembles the result and writes `OUT.o.asmmap`, which names
+  each statement's own FILE:LINE, even inside an inlined helper or a header
+  macro. Labels emit no bytes: on an x86_64 defconfig kernel, 300 sampled
+  objects matched plain `gcc -c` in every section and relocation.
+  `asmscan.py DIR` runs `x86lint --json` over the marked objects and prints
+  each check's findings inside asm and outside it. It also prints each asm
+  statement with a finding, and in how many of its expansions the check
+  fired. A template fix must be sound in every expansion, and a finding is
+  anchored on one instruction, so a fold into the compiler's next
+  instruction shows up as an asm finding but is not a template fix. Read
+  each statement before drafting a patch. The kernel run (2026-12-17) found
+  the `mask_user_address` CMOVA as its one actionable finding.
 * `tools/split.py` splits a mixed C++/Rust binary's findings by language.
   It takes `x86lint -v` or `tools/shapescan` output and attributes each
   finding to the function containing it, and the function to C++ or Rust by

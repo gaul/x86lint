@@ -1,0 +1,129 @@
+#!/bin/bash
+# asmcc: a C compiler wrapper that marks where inline assembly lands in the
+# object, so x86lint's findings there can be told from the compiler's own code
+# (tools/asmscan.py does the telling).
+#
+#   make CC="tools/asmcc gcc" ...       # or ASMCC_CC=clang
+#
+# GCC and clang bracket inline assembly in their -S output with #APP / #NO_APP
+# comment lines; GCC writes them once for a run of adjacent asm statements and
+# brackets each statement in # LINE "FILE" 1 ... # 0 "" 2 within. For a
+# compile of one .c to one .o, asmcc runs the compiler with -S, puts a pair of
+# local labels around each statement (__x86lint_asm_N_J /
+# __x86lint_asmend_N_J), assembles the result with the same -m and -Wa flags,
+# and writes OUT.asmmap: one line "N FILE LINE" per statement ("N ? 0" where
+# the compiler gave no line, as clang doesn't). FILE:LINE is the asm
+# statement's own location, even when it came from an inlined helper or a
+# header macro. Labels emit no bytes, so the code is what -c would have built.
+#
+# J numbers the section stretches of one region. A template that switches
+# section (.pushsection .altinstr_replacement, .section __ex_table) gets the
+# pair closed before the switch and reopened after it, so every pair lies
+# within one section. No label goes inside a .macro/.rept/.irp body, where it
+# would be defined once per expansion.
+#
+# Anything else -- preprocessing, .S files, link steps, the build system's
+# cc-option probes, -flto -- goes to the compiler untouched.
+set -u
+cc=${ASMCC_CC:-gcc}
+if [ $# -gt 0 ] && [ "${1#-}" = "$1" ] && ! [[ $1 == *.c ]] &&
+   command -v "$1" > /dev/null 2>&1; then
+    cc=$1
+    shift
+fi
+
+compile=0 out= src= nsrc=0 other=0
+prev=
+for a in "$@"; do
+    case $prev in
+    -o) out=$a; prev=; continue ;;
+    -MF|-MT|-MQ|-include|-imacros|-isystem|-idirafter|-iquote|-I|-D|-U|\
+    -Xassembler|-Xpreprocessor|-Xlinker|--param|-aux-info)
+        prev=; continue ;;
+    esac
+    case $a in
+    -c) compile=1 ;;
+    -S|-E|-M|-MM|-x|-x*|-flto|-flto=*|-save-temps*|-pipe) other=1 ;;
+    -o) ;;
+    -o*) out=${a#-o} ;;
+    -*) ;;
+    *.c) src=$a; nsrc=$((nsrc + 1)) ;;
+    *) other=1 ;;
+    esac
+    prev=$a
+done
+if [ $compile = 0 ] || [ $other = 1 ] || [ $nsrc != 1 ] ||
+   [ -z "$out" ] || [ "$out" = - ] || [ "$src" = /dev/null ]; then
+    exec "$cc" "$@"
+fi
+
+s=$out.asmcc.s
+m=$out.asmcc.m.s
+trap 'rm -f "$s" "$m"' EXIT
+
+# Compile: the same arguments with -c -> -S and the output redirected.
+args=() asargs=()
+prev=
+for a in "$@"; do
+    if [ "$prev" = -o ]; then
+        args+=("$s"); prev=; continue
+    fi
+    case $a in
+    -c) args+=(-S) ;;
+    -o) args+=(-o) ;;
+    -o*) args+=("-o$s") ;;
+    *) args+=("$a") ;;
+    esac
+    case $a in
+    -m*|-Wa,*) asargs+=("$a") ;;
+    esac
+    prev=$a
+done
+"$cc" "${args[@]}" || exit
+
+perl -e '
+    my ($in, $out, $map) = @ARGV;
+    open my $I, "<", $in or die "$in: $!";
+    open my $O, ">", $out or die "$out: $!";
+    open my $M, ">", $map or die "$map: $!";
+    # $cur: inside statement $n; $named: its FILE LINE is in the map.
+    my ($n, $j, $inapp, $depth, $open, $cur, $named) = (0) x 7;
+    sub close_ { if ($open) { print $O "__x86lint_asmend_${n}_$j:\n"; $open = 0 } }
+    sub open_ { return if $depth; $j++; print $O "__x86lint_asm_${n}_$j:\n"; $open = 1 }
+    sub stop { close_(); print $M "$n ? 0\n" if $cur && !$named; $cur = 0 }
+    sub start { stop(); $n++; $j = 0; $cur = 1; $named = 0; open_() }
+    while (<$I>) {
+        if (/^\s*#APP\b/) {
+            print $O $_; $inapp = 1; $depth = 0; start(); next;
+        }
+        if (/^\s*#NO_APP\b/) {
+            stop(); $inapp = 0; print $O $_; next;
+        }
+        # GCC writes #APP once for a run of adjacent asm statements, but
+        # brackets each one in # LINE "FILE" 1 ... # 0 "" 2.
+        if ($inapp && /^# (\d+) "([^"]*)" 1$/) {
+            start() if !$cur || $named;
+            print $M "$n $2 $1\n"; $named = 1;
+            print $O $_; next;
+        }
+        if ($inapp && /^# 0 "" 2$/) {
+            print $O $_; stop(); next;
+        }
+        if ($inapp && $cur) {
+            # Directives split on ";" are rare in templates but legal.
+            my $sw = 0;
+            for my $st (split /;/) {
+                $depth++ if $st =~ /^\s*\.(macro|rept|irpc?|irp)\b/;
+                $depth-- if $st =~ /^\s*\.(endm|endr)\b/ && $depth > 0;
+                $sw = 1 if $st =~ /^\s*\.(pushsection|popsection|section|previous|text|data|bss)\b/;
+            }
+            if ($sw && $depth == 0) {
+                close_(); print $O $_; open_(); next;
+            }
+        }
+        print $O $_;
+    }
+    close $M or die;
+' "$s" "$m" "$out.asmmap" || exit
+
+"$cc" "${asargs[@]}" -c -o "$out" "$m"

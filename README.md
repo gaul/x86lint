@@ -449,6 +449,7 @@ distribution surveys, built with `XED_PATH=/path/to/xed make tools`.
 | `cetblame.py` | names the compilation units that cost a binary its IBT or SHSTK marker |
 | `flagcensus.py` | counts compilation units by the hardening flags GCC recorded for them |
 | `split.py` | splits a mixed C++/Rust binary's findings by language |
+| `asmcc`, `asmscan.py` | mark where a C build's inline asm lands, and split x86lint's findings into asm and compiler code |
 | `v8dump2elf.py`, `jitdump2elf.py` | turn a JIT's code dumps into an ELF object the driver scans |
 | `jitdumpstats.py`, `jitperf.py` | tabulate JIT findings, and weight findings, JIT or ahead-of-time, by a `perf` profile |
 

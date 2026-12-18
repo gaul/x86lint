@@ -5987,6 +5987,750 @@ void x86lint_consts_print(const x86lint_consts *c, bool verbose)
     }
 }
 
+// ==== the offset census ==============================================
+//
+// See the block comment on x86lint_offsets in the header for what is
+// counted, what an epoch is, and what the two bias bounds assume.
+
+#define OFFS_GPRS 32
+#define OFFS_TOP 20
+#define OFFS_SAMPLES 3
+
+// Where a displacement beyond a disp8 falls.
+enum offs_range {
+    ORANGE_NEGATIVE,    // -129 and below
+    ORANGE_128,         // 128-255
+    ORANGE_256,         // 256-511
+    ORANGE_512,         // 512-4095
+    ORANGE_4096,        // 4096 and above
+    ORANGE_RANGES,
+};
+
+struct offs_value {
+    int64_t value;
+    size_t sites;               // 0 marks a free slot
+    uint64_t at[OFFS_SAMPLES];  // its first sites
+};
+
+// The displacements one register's current value has been addressed with.
+struct offs_epoch {
+    int64_t *disp;
+    size_t n;
+    size_t cap;
+    bool dirty;     // read other than as a base: the basic-block bound refuses
+};
+
+struct offs_bound {
+    uint64_t bytes;
+    size_t epochs;
+    size_t leas;
+    size_t shortened;
+};
+
+struct x86lint_offsets {
+    size_t instructions;
+    size_t skipped;
+    uint64_t swept;
+
+    size_t count[X86LINT_DISP_WIDTHS];
+    size_t excluded[X86LINT_OFFSET_EXCLUDED];
+    size_t beyond;
+    size_t beyond_unevidenced;
+    size_t range[ORANGE_RANGES];
+    size_t by_base[OFFS_GPRS];
+
+    struct offs_value *values;  // kept under half full
+    size_t nvalues;
+    size_t values_cap;          // a power of two, or 0
+    bool oom;                   // the table or an epoch failed to grow
+
+    struct offs_epoch epoch[X86LINT_BIASES][OFFS_GPRS];
+    struct offs_bound bound[X86LINT_BIASES];
+
+    const x86lint_evidence_range *evidence;
+    size_t nevidence;
+};
+
+x86lint_offsets *x86lint_offsets_create(void)
+{
+    return calloc(1, sizeof(x86lint_offsets));
+}
+
+void x86lint_offsets_destroy(x86lint_offsets *o)
+{
+    if (o == NULL) {
+        return;
+    }
+    for (int t = 0; t < X86LINT_BIASES; ++t) {
+        for (int r = 0; r < OFFS_GPRS; ++r) {
+            free(o->epoch[t][r].disp);
+        }
+    }
+    free(o->values);
+    free(o);
+}
+
+void x86lint_offsets_set_evidence(x86lint_offsets *o,
+                                  const x86lint_evidence_range *ranges,
+                                  size_t count)
+{
+    if (o == NULL) {
+        return;
+    }
+    o->evidence = ranges;
+    o->nevidence = count;
+}
+
+size_t x86lint_offsets_instructions(const x86lint_offsets *o)
+{
+    return o == NULL ? 0 : o->instructions;
+}
+
+size_t x86lint_offsets_skipped(const x86lint_offsets *o)
+{
+    return o == NULL ? 0 : o->skipped;
+}
+
+size_t x86lint_offsets_count(const x86lint_offsets *o,
+                             enum x86lint_disp_width width)
+{
+    if (o == NULL || width >= X86LINT_DISP_WIDTHS) {
+        return 0;
+    }
+    return o->count[width];
+}
+
+size_t x86lint_offsets_excluded(const x86lint_offsets *o,
+                                enum x86lint_offset_excluded kind)
+{
+    if (o == NULL || kind >= X86LINT_OFFSET_EXCLUDED) {
+        return 0;
+    }
+    return o->excluded[kind];
+}
+
+size_t x86lint_offsets_beyond(const x86lint_offsets *o, size_t *values)
+{
+    *values = 0;
+    if (o == NULL) {
+        return 0;
+    }
+    *values = o->nvalues;
+    return o->beyond;
+}
+
+uint64_t x86lint_offsets_bias(const x86lint_offsets *o,
+                              enum x86lint_offset_bias bias, size_t *epochs,
+                              size_t *leas, size_t *shortened)
+{
+    *epochs = 0;
+    *leas = 0;
+    *shortened = 0;
+    if (o == NULL || bias >= X86LINT_BIASES) {
+        return 0;
+    }
+    *epochs = o->bound[bias].epochs;
+    *leas = o->bound[bias].leas;
+    *shortened = o->bound[bias].shortened;
+    return o->bound[bias].bytes;
+}
+
+static struct offs_value *offs_value_slot(struct offs_value *table, size_t cap,
+                                          int64_t value)
+{
+    size_t j = consts_hash((uint64_t) value, false) & (cap - 1);
+    for (;;) {
+        struct offs_value *e = &table[j];
+        if (e->sites == 0 || e->value == value) {
+            return e;
+        }
+        j = (j + 1) & (cap - 1);
+    }
+}
+
+static bool offs_values_grow(x86lint_offsets *o)
+{
+    size_t cap = o->values_cap == 0 ? 1024 : o->values_cap * 2;
+    struct offs_value *table = calloc(cap, sizeof(*table));
+    if (table == NULL) {
+        return false;
+    }
+    for (size_t i = 0; i < o->values_cap; ++i) {
+        if (o->values[i].sites != 0) {
+            *offs_value_slot(table, cap, o->values[i].value) = o->values[i];
+        }
+    }
+    free(o->values);
+    o->values = table;
+    o->values_cap = cap;
+    return true;
+}
+
+size_t x86lint_offsets_lookup(const x86lint_offsets *o, int64_t value)
+{
+    if (o == NULL || o->values_cap == 0) {
+        return 0;
+    }
+    return offs_value_slot(o->values, o->values_cap, value)->sites;
+}
+
+// The general register numbered as encoded (RAX 0 ... R31 31), or -1.
+static int offs_gpr(xed_reg_enum_t r)
+{
+    if (r == XED_REG_INVALID || xed_reg_class(r) != XED_REG_CLASS_GPR) {
+        return -1;
+    }
+    xed_reg_enum_t big = xed_get_largest_enclosing_register(r);
+    if (big < XED_REG_RAX || big > XED_REG_R31) {
+        return -1;
+    }
+    return (int) (big - XED_REG_RAX);
+}
+
+// Displacement bytes for `d` off base register `base`: R13 (like RBP) has
+// no form without one.
+static unsigned offs_disp_bytes(int64_t d, int base)
+{
+    if (d == 0 && base != 13) {
+        return 0;
+    }
+    return d >= INT8_MIN && d <= INT8_MAX ? 1 : 4;
+}
+
+// `lea r64, [r64 + b]`: REX.W, opcode, ModRM and the displacement.
+static unsigned offs_lea_bytes(int64_t b)
+{
+    return b >= INT8_MIN && b <= INT8_MAX ? 4 : 7;
+}
+
+static int offs_cmp(const void *a, const void *b)
+{
+    int64_t x = *(const int64_t *) a, y = *(const int64_t *) b;
+    return (x > y) - (x < y);
+}
+
+// The first index of sorted `d` holding a value >= v.
+static size_t offs_lower(const int64_t *d, size_t n, int64_t v)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (d[mid] < v) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Displacements of sorted `d` in [lo, hi].
+static size_t offs_between(const int64_t *d, size_t n, int64_t lo, int64_t hi)
+{
+    return lo > hi ? 0 : offs_lower(d, n, hi + 1) - offs_lower(d, n, lo);
+}
+
+static void offs_access(x86lint_offsets *o, int reg, int64_t d)
+{
+    for (int t = 0; t < X86LINT_BIASES; ++t) {
+        struct offs_epoch *e = &o->epoch[t][reg];
+        if (e->n == e->cap) {
+            size_t cap = e->cap == 0 ? 16 : e->cap * 2;
+            int64_t *grown = realloc(e->disp, cap * sizeof(*grown));
+            if (grown == NULL) {
+                // Too long an epoch to keep: it is forgotten, which only
+                // costs the bounds a gain.
+                o->oom = true;
+                e->n = 0;
+                e->dirty = true;
+                continue;
+            }
+            e->disp = grown;
+            e->cap = cap;
+        }
+        e->disp[e->n++] = d;
+    }
+}
+
+static void offs_dirty(x86lint_offsets *o, int reg)
+{
+    if (reg >= 0) {
+        for (int t = 0; t < X86LINT_BIASES; ++t) {
+            o->epoch[t][reg].dirty = true;
+        }
+    }
+}
+
+// Close register `reg`'s epoch under bound `t`, crediting the best bias. A
+// `killed` epoch ends in a write that reads nothing of the old value, so the
+// basic-block bound need not restore it.
+static void offs_end(x86lint_offsets *o, int t, int reg, bool killed)
+{
+    struct offs_epoch *e = &o->epoch[t][reg];
+    size_t n = e->n;
+    bool dirty = e->dirty;
+    e->n = 0;
+    e->dirty = false;
+    // One access never pays for a LEA: three bytes saved at most, or four
+    // when B lands on it exactly, against a LEA of four or seven.
+    if (n < 2 || (t == X86LINT_BIAS_BLOCK && dirty)) {
+        return;
+    }
+    int64_t *d = e->disp;
+    qsort(d, n, sizeof(*d), offs_cmp);
+    if (d[0] >= INT8_MIN && d[n - 1] <= INT8_MAX) {
+        return;
+    }
+    bool restore = t == X86LINT_BIAS_BLOCK && !killed;
+    uint64_t cur = 0;
+    for (size_t i = 0; i < n; ++i) {
+        cur += offs_disp_bytes(d[i], reg);
+    }
+    // The bytes after a bias of b are 4n - 3W - Z, with W the displacements
+    // in b-128..b+127 and Z those equal to b. W is greatest with the window
+    // flush against a displacement at one end, Z needs b on one, and the
+    // LEA is cheapest at the ends of the disp8 range; those are all the
+    // candidates there are.
+    int64_t best = 0, best_b = 0;
+    size_t best_w = 0;
+    for (size_t i = 0; i < 3 * n + 2; ++i) {
+        int64_t b = i == 3 * n ? INT8_MAX
+            : i == 3 * n + 1 ? INT8_MIN
+            : i % 3 == 0 ? d[i / 3] + 128
+            : i % 3 == 1 ? d[i / 3] - 127 : d[i / 3];
+        if (b == 0 || b > INT32_MAX || b < INT32_MIN) {
+            continue;
+        }
+        size_t w = offs_between(d, n, b - 128, b + 127);
+        size_t z = reg == 13 ? 0 : offs_between(d, n, b, b);
+        uint64_t after = 4 * (uint64_t) n - 3 * (uint64_t) w - z;
+        int64_t gain = (int64_t) cur - (int64_t) after -
+            offs_lea_bytes(b) - (restore ? offs_lea_bytes(-b) : 0);
+        if (gain > best) {
+            best = gain;
+            best_b = b;
+            best_w = w;
+        }
+    }
+    if (best <= 0) {
+        return;
+    }
+    struct offs_bound *bd = &o->bound[t];
+    bd->bytes += (uint64_t) best;
+    bd->epochs++;
+    bd->leas += restore ? 2 : 1;
+    // The window's sites less those that were short already.
+    int64_t lo = best_b - 128 > INT8_MIN ? best_b - 128 : INT8_MIN;
+    int64_t hi = best_b + 127 < INT8_MAX ? best_b + 127 : INT8_MAX;
+    bd->shortened += best_w - offs_between(d, n, lo, hi);
+}
+
+static void offs_end_all(x86lint_offsets *o, int t, bool killed)
+{
+    for (int r = 0; r < OFFS_GPRS; ++r) {
+        offs_end(o, t, r, killed);
+    }
+}
+
+static void offs_end_everything(x86lint_offsets *o)
+{
+    for (int t = 0; t < X86LINT_BIASES; ++t) {
+        offs_end_all(o, t, false);
+    }
+}
+
+static void offs_tally(x86lint_offsets *o, int reg, int64_t d,
+                       unsigned width_bits, uint64_t at)
+{
+    o->count[width_bits == 0 ? X86LINT_DISP_NONE
+             : width_bits == 8 ? X86LINT_DISP8 : X86LINT_DISP32]++;
+    offs_access(o, reg, d);
+    if (width_bits != 32 || (d >= INT8_MIN && d <= INT8_MAX)) {
+        return;
+    }
+    o->beyond++;
+    o->by_base[reg]++;
+    o->beyond_unevidenced += o->nevidence != 0 &&
+        !ranges_contain(o->evidence, o->nevidence, at);
+    o->range[d < 0 ? ORANGE_NEGATIVE : d < 256 ? ORANGE_128
+             : d < 512 ? ORANGE_256 : d < 4096 ? ORANGE_512 : ORANGE_4096]++;
+    if (o->oom) {
+        return;
+    }
+    if (o->nvalues * 2 >= o->values_cap && !offs_values_grow(o)) {
+        o->oom = true;
+        return;
+    }
+    struct offs_value *e = offs_value_slot(o->values, o->values_cap, d);
+    if (e->sites == 0) {
+        e->value = d;
+        o->nvalues++;
+    }
+    if (e->sites < OFFS_SAMPLES) {
+        e->at[e->sites] = at;
+    }
+    e->sites++;
+}
+
+// The SysV registers: arguments, and those a call does not preserve.
+static bool offs_arg(int r)
+{
+    return r == 7 || r == 6 || r == 2 || r == 1 || r == 8 || r == 9;
+}
+
+static bool offs_caller_saved(int r)
+{
+    return r == 0 || r == 1 || r == 2 || r == 6 || r == 7 ||
+        (r >= 8 && r <= 11) || r >= 16;
+}
+
+// Whether memory operand `m` is encoded rather than implied: PUSH, POP,
+// CALL and RET address the stack and the string instructions RSI and RDI
+// with no displacement to choose.
+static bool offs_mem_encoded(const xed_decoded_inst_t *xedd, int m)
+{
+    const xed_inst_t *xi = xed_decoded_inst_inst(xedd);
+    unsigned nops = xed_inst_noperands(xi);
+    for (unsigned i = 0; i < nops; ++i) {
+        const xed_operand_t *op = xed_inst_operand(xi, i);
+        xed_operand_enum_t name = xed_operand_name(op);
+        if ((m == 0 && (name == XED_OPERAND_MEM0 ||
+                        name == XED_OPERAND_AGEN)) ||
+            (m == 1 && name == XED_OPERAND_MEM1)) {
+            return xed_operand_operand_visibility(op) != XED_OPVIS_SUPPRESSED;
+        }
+    }
+    return false;
+}
+
+static void offs_step(x86lint_offsets *o, const xed_decoded_inst_t *xedd,
+                      uint64_t at)
+{
+    int nmem = xed_decoded_inst_number_of_memory_operands(xedd);
+    bool evex = xed3_operand_get_vexvalid(xedd) == 2;
+    for (int m = 0; m < nmem; ++m) {
+        if (!offs_mem_encoded(xedd, m)) {
+            // Its registers are read all the same (MOVS reads RSI).
+            offs_dirty(o, offs_gpr(xed_decoded_inst_get_base_reg(xedd,
+                (unsigned) m)));
+            continue;
+        }
+        xed_reg_enum_t base = xed_decoded_inst_get_base_reg(xedd, (unsigned) m);
+        xed_reg_enum_t seg = xed_decoded_inst_get_seg_reg(xedd, (unsigned) m);
+        int b = offs_gpr(base);
+        int x = offs_gpr(xed_decoded_inst_get_index_reg(xedd, (unsigned) m));
+        offs_dirty(o, x);
+        enum x86lint_offset_excluded why = X86LINT_OFFSET_EXCLUDED;
+        if (base == XED_REG_RIP || base == XED_REG_EIP) {
+            why = X86LINT_OFFSET_RIP;
+        } else if (b < 0) {
+            why = X86LINT_OFFSET_NO_BASE;
+        } else if (xed_get_register_width_bits64(base) != 64) {
+            why = X86LINT_OFFSET_ADDR32;
+        } else if (seg == XED_REG_FS || seg == XED_REG_GS) {
+            why = X86LINT_OFFSET_SEGMENT;
+        } else if (b == 4 || b == 5) {
+            why = X86LINT_OFFSET_FRAME;
+        } else if (evex) {
+            why = X86LINT_OFFSET_EVEX;
+        }
+        if (why != X86LINT_OFFSET_EXCLUDED) {
+            o->excluded[why]++;
+            offs_dirty(o, b);
+            continue;
+        }
+        if (x == b) {
+            offs_dirty(o, b);
+        }
+        offs_tally(o, b, xed_decoded_inst_get_memory_displacement(xedd,
+                (unsigned) m),
+            xed_decoded_inst_get_memory_displacement_width_bits(xedd,
+                (unsigned) m), at);
+    }
+
+    // Register operands, shown or not: a read is a use other than as a
+    // base, and a write ends the value. A write of 32 or 64 bits that reads
+    // nothing of the register replaces it whole; anything else modifies it.
+    bool read[OFFS_GPRS] = {false}, full[OFFS_GPRS] = {false},
+        part[OFFS_GPRS] = {false};
+    const xed_inst_t *xi = xed_decoded_inst_inst(xedd);
+    unsigned nops = xed_inst_noperands(xi);
+    for (unsigned i = 0; i < nops; ++i) {
+        const xed_operand_t *op = xed_inst_operand(xi, i);
+        xed_operand_enum_t name = xed_operand_name(op);
+        if (!xed_operand_is_register(name)) {
+            continue;
+        }
+        xed_reg_enum_t reg = xed_decoded_inst_get_reg(xedd, name);
+        int r = offs_gpr(reg);
+        if (r < 0) {
+            continue;
+        }
+        if (xed_operand_read(op)) {
+            read[r] = true;
+        }
+        if (xed_operand_written(op)) {
+            if (xed_get_register_width_bits64(reg) >= 32 &&
+                !xed_operand_conditional_write(op)) {
+                full[r] = true;
+            } else {
+                part[r] = true;
+            }
+        }
+    }
+    for (int r = 0; r < OFFS_GPRS; ++r) {
+        if (read[r]) {
+            offs_dirty(o, r);
+        }
+        if (full[r] || part[r]) {
+            bool killed = full[r] && !part[r] && !read[r];
+            for (int t = 0; t < X86LINT_BIASES; ++t) {
+                offs_end(o, t, r, killed);
+            }
+        }
+    }
+
+    switch (xed_decoded_inst_get_category(xedd)) {
+    case XED_CATEGORY_CALL:
+        // The callee reads the arguments; the call ends what it clobbers.
+        for (int r = 0; r < OFFS_GPRS; ++r) {
+            if (offs_arg(r)) {
+                offs_dirty(o, r);
+            }
+            if (offs_caller_saved(r)) {
+                for (int t = 0; t < X86LINT_BIASES; ++t) {
+                    offs_end(o, t, r, true);
+                }
+            }
+        }
+        break;
+    case XED_CATEGORY_RET:
+        // RAX and RDX may be returned and the callee-saved registers are
+        // the caller's, so those are restored; the rest are dead.
+        for (int r = 0; r < OFFS_GPRS; ++r) {
+            bool dead = offs_caller_saved(r) && r != 0 && r != 2;
+            for (int t = 0; t < X86LINT_BIASES; ++t) {
+                offs_end(o, t, r, dead);
+            }
+        }
+        break;
+    case XED_CATEGORY_UNCOND_BR:
+        offs_end_everything(o);
+        break;
+    case XED_CATEGORY_COND_BR:
+        offs_end_all(o, X86LINT_BIAS_BLOCK, false);
+        break;
+    case XED_CATEGORY_INTERRUPT:
+    case XED_CATEGORY_SYSCALL:
+    case XED_CATEGORY_SYSRET:
+        // The kernel reads registers XED does not list.
+        for (int r = 0; r < OFFS_GPRS; ++r) {
+            offs_dirty(o, r);
+        }
+        offs_end_everything(o);
+        break;
+    default:
+        break;
+    }
+}
+
+void x86lint_offsets_scan(x86lint_offsets *o, const uint8_t *inst,
+                          size_t len, uint64_t vaddr)
+{
+    if (o == NULL) {
+        return;
+    }
+    o->swept += len;
+    // NULL on allocation failure, which branch_target_in reads as every
+    // offset targeted: every epoch one instruction long, so no bias.
+    uint8_t *backward = NULL;
+    uint8_t *targets = collect_branch_targets(inst, len, &backward, NULL);
+    free(backward);
+    for (size_t i = 0; i < len; ) {
+        if (branch_target_in(targets, i, i + 1)) {
+            offs_end_everything(o);
+        }
+        xed_decoded_inst_t xedd;
+        decode_init(&xedd);
+        if (xed_decode(&xedd, inst + i, len - i) != XED_ERROR_NONE) {
+            for (int r = 0; r < OFFS_GPRS; ++r) {
+                offs_dirty(o, r);
+            }
+            offs_end_everything(o);
+            ++i;
+            ++o->skipped;
+            continue;
+        }
+        o->instructions++;
+        xed_iclass_enum_t iclass = xed_decoded_inst_get_iclass(&xedd);
+        if (iclass < XED_ICLASS_NOP || iclass > XED_ICLASS_NOP9) {
+            offs_step(o, &xedd, vaddr + i);
+        }
+        i += xed_decoded_inst_get_length(&xedd);
+    }
+    free(targets);
+    offs_end_everything(o);
+}
+
+static void offs_print_value(int64_t v)
+{
+    if (v < 0) {
+        printf("-0x%" PRIx64, (uint64_t) 0 - (uint64_t) v);
+    } else {
+        printf("0x%" PRIx64, (uint64_t) v);
+    }
+}
+
+static int offs_cmp_sites_desc(const void *a, const void *b)
+{
+    size_t x = *(const size_t *) a, y = *(const size_t *) b;
+    return (x < y) - (x > y);
+}
+
+static const char *const offs_gpr_names[16] = {
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+};
+
+void x86lint_offsets_print(const x86lint_offsets *o, bool verbose)
+{
+    if (o == NULL) {
+        return;
+    }
+    printf("offset census: %zu instructions, %zu undecodable bytes "
+        "skipped\n", o->instructions, o->skipped);
+    size_t counted = o->count[X86LINT_DISP_NONE] + o->count[X86LINT_DISP8] +
+        o->count[X86LINT_DISP32];
+    printf("  memory operands based on a general register: %zu; "
+        "displacement none %zu, disp8 %zu, disp32 %zu\n", counted,
+        o->count[X86LINT_DISP_NONE], o->count[X86LINT_DISP8],
+        o->count[X86LINT_DISP32]);
+    printf("  not counted: RSP or RBP base %zu, RIP-relative %zu, no base "
+        "%zu, FS or GS %zu, 32-bit addressing %zu, EVEX %zu\n",
+        o->excluded[X86LINT_OFFSET_FRAME], o->excluded[X86LINT_OFFSET_RIP],
+        o->excluded[X86LINT_OFFSET_NO_BASE],
+        o->excluded[X86LINT_OFFSET_SEGMENT],
+        o->excluded[X86LINT_OFFSET_ADDR32], o->excluded[X86LINT_OFFSET_EVEX]);
+    uint64_t over = 3 * (uint64_t) o->beyond;
+    printf("  disp32 beyond a disp8: %zu sites carrying %zu distinct values, "
+        "%" PRIu64 " bytes over a disp8 (%.2f%% of the %" PRIu64 " bytes "
+        "swept)", o->beyond, o->nvalues, over, consts_pct(over, o->swept),
+        o->swept);
+    if (o->beyond_unevidenced != 0) {
+        printf(", %zu unevidenced", o->beyond_unevidenced);
+    }
+    printf("\n");
+    printf("    by value: -129 and below %zu, 128-255 %zu, 256-511 %zu, "
+        "512-4095 %zu, 4096 and above %zu\n", o->range[ORANGE_NEGATIVE],
+        o->range[ORANGE_128], o->range[ORANGE_256], o->range[ORANGE_512],
+        o->range[ORANGE_4096]);
+    if (o->beyond != 0) {
+        printf("    by base register:");
+        const char *sep = " ";
+        for (int r = 0; r < OFFS_GPRS; ++r) {
+            if (o->by_base[r] == 0) {
+                continue;
+            }
+            if (r < 16) {
+                printf("%s%s %zu", sep, offs_gpr_names[r], o->by_base[r]);
+            } else {
+                printf("%sr%d %zu", sep, r, o->by_base[r]);
+            }
+            sep = ", ";
+        }
+        printf("\n");
+    }
+
+    // How concentrated the values are: a few hot offsets is a layout to
+    // change, thousands of cold ones is the instruction set's cost.
+    size_t *sites = o->nvalues == 0 ? NULL
+        : malloc(o->nvalues * sizeof(*sites));
+    if (sites != NULL) {
+        size_t k = 0;
+        for (size_t i = 0; i < o->values_cap; ++i) {
+            if (o->values[i].sites != 0) {
+                sites[k++] = o->values[i].sites;
+            }
+        }
+        qsort(sites, k, sizeof(*sites), offs_cmp_sites_desc);
+        size_t top20 = 0, top100 = 0;
+        for (size_t i = 0; i < k && i < 100; ++i) {
+            top100 += sites[i];
+            if (i < 20) {
+                top20 += sites[i];
+            }
+        }
+        printf("    the 20 most frequent values carry %.2f%% of the sites, "
+            "the 100 most frequent %.2f%%\n", consts_pct(top20, o->beyond),
+            consts_pct(top100, o->beyond));
+        free(sites);
+    }
+
+    printf("  pointer bias, the base register pointed B bytes in so that "
+        "offsets B-128..B+127 take a disp8:\n");
+    static const char *const bound_names[X86LINT_BIASES] = {
+        "within an extended block, other uses ignored",
+        "within a basic block, base use only, restored at its end",
+    };
+    for (int t = 0; t < X86LINT_BIASES; ++t) {
+        const struct offs_bound *bd = &o->bound[t];
+        printf("    %s: %" PRIu64 " bytes (%.2f%%), %zu sites shortened in "
+            "%zu epochs, %zu LEAs\n", bound_names[t], bd->bytes,
+            consts_pct(bd->bytes, o->swept), bd->shortened, bd->epochs,
+            bd->leas);
+    }
+    if (o->oom) {
+        printf("  (a table failed to grow, so the values and bounds are "
+            "incomplete)\n");
+    }
+
+    if (o->nvalues == 0) {
+        return;
+    }
+    size_t top[OFFS_TOP];
+    size_t ntop = 0;
+    for (size_t i = 0; i < o->values_cap; ++i) {
+        const struct offs_value *e = &o->values[i];
+        if (e->sites == 0) {
+            continue;
+        }
+        size_t at = ntop;
+        while (at > 0) {
+            const struct offs_value *p = &o->values[top[at - 1]];
+            if (e->sites > p->sites ||
+                (e->sites == p->sites && e->value < p->value)) {
+                at--;
+            } else {
+                break;
+            }
+        }
+        if (at == OFFS_TOP) {
+            continue;
+        }
+        if (ntop < OFFS_TOP) {
+            ntop++;
+        }
+        memmove(&top[at + 1], &top[at], (ntop - 1 - at) * sizeof(top[0]));
+        top[at] = i;
+    }
+    printf("  most sites at one displacement:\n");
+    printf("    %9s %9s  %s\n", "sites", "bytes", "value");
+    for (size_t i = 0; i < ntop; ++i) {
+        const struct offs_value *e = &o->values[top[i]];
+        printf("    %9zu %9" PRIu64 "  ", e->sites, 3 * (uint64_t) e->sites);
+        offs_print_value(e->value);
+        if (verbose) {
+            printf("  at");
+            consts_print_sites(e->at, e->sites < OFFS_SAMPLES
+                ? e->sites : OFFS_SAMPLES, e->sites);
+        }
+        printf("\n");
+    }
+    if (o->nvalues > ntop) {
+        printf("    (%zu more distinct values)\n", o->nvalues - ntop);
+    }
+}
+
 // ==== the inlining census ============================================
 //
 // See the block comment on x86lint_inline in the header for what is placed

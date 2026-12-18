@@ -156,6 +156,7 @@ beside it; [modes.md](modes.md) describes them.
 | [`-i`, `--isa`](modes.md#isa-census--i---isa) | instructions by ISA extension and x86-64 psABI level, against the binary's GNU property ISA note |
 | [`-r`, `--registers`](modes.md#register-census--r---registers) | which registers the code names, in what role and at what width, and what the register numbers cost in encoding bytes |
 | [`-c`, `--constants`](modes.md#constant-census--c---constants) | the immediates the code carries, their encoding cost, and which a function carries more than once |
+| [`-o`, `--offsets`](modes.md#offset-census--o---offsets) | the field offsets memory operands carry, their encoding cost, and what pointing the base register into the object would recover |
 | [`-n`, `--inlining`](modes.md#inlining-census--n---inlining) | where direct calls go, and how many reach functions so small that the call is most of the cost |
 | [`-j`, `--jcc`](modes.md#jcc-erratum-audit--j---jcc) | whether the binary was built with the assembler padding that avoids Skylake's JCC erratum |
 | [`-z`, `--zext`](modes.md#zero-extension-audit--z---zext) | 64-bit values read both as 32 and as 64 bits: a heuristic for zero-extensions a JIT elided wrongly |
@@ -258,6 +259,7 @@ with `=` (`--function=main`).
 | `-i`, `--isa` | an ISA census in place of the lint scan |
 | `-r`, `--registers` | a register census |
 | `-c`, `--constants` | a constant census |
+| `-o`, `--offsets` | an offset census |
 | `-n`, `--inlining` | an inlining census |
 | `-j`, `--jcc` | a JCC-erratum audit |
 | `-z`, `--zext` | a zero-extension audit (heuristic) |

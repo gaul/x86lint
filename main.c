@@ -3366,6 +3366,7 @@ enum option_id {
     OPT_ISA,
     OPT_REGISTERS,
     OPT_CONSTANTS,
+    OPT_OFFSETS,
     OPT_INLINING,
     OPT_JCC,
     OPT_ZEXT,
@@ -3403,6 +3404,8 @@ static const struct option_spec options[] = {
      "a register census"},
     {OPT_CONSTANTS, "-c", "--constants", NULL,
      "a constant census"},
+    {OPT_OFFSETS, "-o", "--offsets", NULL,
+     "an offset census"},
     {OPT_INLINING, "-n", "--inlining", NULL,
      "an inlining census"},
     {OPT_JCC, "-j", "--jcc", NULL,
@@ -4229,6 +4232,7 @@ static bool endbr = false;
 static bool isa_census = false;
 static bool reg_census = false;
 static bool const_census = false;
+static bool offset_census = false;
 static bool inline_census = false;
 static bool jcc_audit = false;
 static bool zext_audit = false;
@@ -4239,9 +4243,9 @@ static uint32_t extensions = 0;
 static enum x86lint_target target = X86LINT_TARGET_GENERIC;
 static uint32_t classes = X86LINT_CLASS_REWRITE;
 static const char *fname = NULL;
-// The ISA (-i), register (-r), constant (-c) and inlining (-n) censuses
-// describe the same sweep of every executable byte, so one flag drives that
-// sweep and the four only decide which tallies it feeds and which reports
+// The ISA (-i), register (-r), constant (-c), offset (-o) and inlining (-n)
+// censuses describe the same sweep of every executable byte, so one flag
+// drives that sweep and the five only decide which tallies it feeds and which reports
 // print.
 static bool census = false;
 // Across files: the findings by type, their count, and how many JSON
@@ -4268,6 +4272,7 @@ static int lint_file(const char *path)
     x86lint_census *census_data = NULL;
     x86lint_regs *regs_data = NULL;
     x86lint_consts *consts_data = NULL;
+    x86lint_offsets *offsets_data = NULL;
     x86lint_inline *inline_data = NULL;
     x86lint_func_range *callees = NULL;  // every function, for -n's targets
     size_t ncallees = 0;
@@ -5009,6 +5014,14 @@ static int lint_file(const char *path)
             }
             x86lint_consts_set_functions(consts_data, attr, nattr);
         }
+        if (offset_census) {
+            offsets_data = x86lint_offsets_create();
+            if (offsets_data == NULL) {
+                fprintf(stderr, "%s: failed to allocate the offset "
+                    "census\n", path);
+                goto out;
+            }
+        }
         if (inline_census) {
             inline_data = x86lint_inline_create();
             if (inline_data == NULL) {
@@ -5127,6 +5140,8 @@ static int lint_file(const char *path)
                 evidence.n);
             x86lint_regs_set_evidence(regs_data, evidence.r, evidence.n);
             x86lint_consts_set_evidence(consts_data, evidence.r,
+                evidence.n);
+            x86lint_offsets_set_evidence(offsets_data, evidence.r,
                 evidence.n);
             x86lint_inline_set_evidence(inline_data, evidence.r,
                 evidence.n);
@@ -5443,14 +5458,16 @@ static int lint_file(const char *path)
             // The constant census reads immediates, and an immediate a
             // relocation will rewrite is a placeholder, not a constant:
             // every `mov r64, imm32` of a kernel module's addresses reads
-            // as the value 0. It sweeps a copy with those instructions
-            // masked out, as the lint scan does, while the ISA, register
-            // and inlining censuses keep the bytes as emitted (a relocated
-            // call is still a call; where its target goes is the
-            // relocation's business, and ET_REL places no function anyway).
+            // as the value 0. The offset census reads displacements, where
+            // the same holds of `mov rax, [rbx + sym]`. Both sweep a copy
+            // with those instructions masked out, as the lint scan does,
+            // while the ISA, register and inlining censuses keep the bytes
+            // as emitted (a relocated call is still a call; where its
+            // target goes is the relocation's business, and ET_REL places
+            // no function anyway).
             uint8_t *kbuf = buf;
             uint8_t *kcopy = NULL;
-            if (consts_data != NULL) {
+            if (consts_data != NULL || offsets_data != NULL) {
                 size_t sec_relocs = 0;
                 bool reloc_oom = false;
                 uint8_t *reloc_map = relocated_field_starts(f, shdrs, &rela,
@@ -5494,6 +5511,8 @@ static int lint_file(const char *path)
                         funcs[s].value);
                     x86lint_consts_scan(consts_data, kbuf + off, len,
                         funcs[s].value);
+                    x86lint_offsets_scan(offsets_data, kbuf + off, len,
+                        funcs[s].value);
                     x86lint_inline_scan(inline_data, buf + off, len,
                         funcs[s].value);
                     exec_bytes += len;
@@ -5504,6 +5523,8 @@ static int lint_file(const char *path)
                 x86lint_regs_scan(regs_data, buf, shdr.sh_size,
                     shdr.sh_addr);
                 x86lint_consts_scan(consts_data, kbuf, shdr.sh_size,
+                    shdr.sh_addr);
+                x86lint_offsets_scan(offsets_data, kbuf, shdr.sh_size,
                     shdr.sh_addr);
                 x86lint_inline_scan(inline_data, buf, shdr.sh_size,
                     shdr.sh_addr);
@@ -5660,6 +5681,11 @@ static int lint_file(const char *path)
                     "stripped, so the code in no function goes without a "
                     "repeat count)\n", nattr);
             }
+            print_code_evidence(evidence.n, evidence_funcs, evidence_fdes,
+                evidence_gofuncs, evidence_covered, exec_bytes);
+        }
+        if (offset_census) {
+            x86lint_offsets_print(offsets_data, verbose);
             print_code_evidence(evidence.n, evidence_funcs, evidence_fdes,
                 evidence_gofuncs, evidence_covered, exec_bytes);
         }
@@ -5954,6 +5980,7 @@ out:
     x86lint_census_destroy(census_data);
     x86lint_regs_destroy(regs_data);
     x86lint_consts_destroy(consts_data);
+    x86lint_offsets_destroy(offsets_data);
     x86lint_inline_destroy(inline_data);
     if (callees_owned) {
         free(callees);
@@ -6041,6 +6068,9 @@ int main(int argc, char **argv)
         case OPT_CONSTANTS:
             const_census = true;
             break;
+        case OPT_OFFSETS:
+            offset_census = true;
+            break;
         case OPT_INLINING:
             inline_census = true;
             break;
@@ -6125,10 +6155,11 @@ int main(int argc, char **argv)
             "exclusive\n", argv[0]);
         return 2;
     }
-    census = isa_census || reg_census || const_census || inline_census;
+    census = isa_census || reg_census || const_census || offset_census ||
+        inline_census;
     // --json describes the peephole scan and the verdict reports -- -i, -e,
     // -j, -s and -p each add an object of their own -- but not -v, which
-    // would interleave prose with the document, nor the -r, -c and -n
+    // would interleave prose with the document, nor the -r, -c, -o and -n
     // censuses, whose tables this schema does not describe. Refused rather
     // than resolved, since either choice would surprise half the callers.
     if (json && zext_audit) {
@@ -6136,11 +6167,12 @@ int main(int argc, char **argv)
             argv[0]);
         return 2;
     }
-    if (json && (verbose || reg_census || const_census || inline_census)) {
+    if (json && (verbose || reg_census || const_census || offset_census ||
+                 inline_census)) {
         fprintf(stderr,
             "%s: --json cannot be combined with --verbose or the register, "
-            "constant and inlining censuses (--registers, --constants, "
-            "--inlining)\n", argv[0]);
+            "constant, offset and inlining censuses (--registers, "
+            "--constants, --offsets, --inlining)\n", argv[0]);
         return 2;
     }
 

@@ -506,6 +506,88 @@ kernel module's `mov r64, imm32` placeholders do not count as the value 0.
 imm8 and imm16 are counted and costed but not keyed by value. The
 measurements and their reading are in TODO.md ("Constant census").
 
+## Offset census (`-o`, `--offsets`)
+
+`x86lint -o` replaces the lint scan with a census of displacements: the
+field offsets the code's memory operands carry, what they cost in encoding
+bytes, and how much of that a compiler could recover by pointing the base
+register into the object. It sweeps the same bytes as `-i`, `-r` and `-c`,
+carries the same evidence labels, and combines with them and with `-f`.
+
+```console
+$ ./x86lint -o /usr/lib64/firefox/libxul.so
+offset census: 26630219 instructions, 0 undecodable bytes skipped
+  memory operands based on a general register: 4478381; displacement none 1297322, disp8 2476274, disp32 704785
+  not counted: RSP or RBP base 5096883, RIP-relative 1202287, no base 190218, FS or GS 11899, 32-bit addressing 22, EVEX 13481
+  disp32 beyond a disp8: 704764 sites carrying 11301 distinct values, 2114292 bytes over a disp8 (1.83% of the 115594050 bytes swept), 7544 unevidenced
+    by value: -129 and below 18365, 128-255 285646, 256-511 141847, 512-4095 204873, 4096 and above 54033
+    by base register: rax 125248, rcx 22451, rdx 27348, rbx 228214, rsi 19464, rdi 73907, r8 11202, r9 6996, r10 9810, r11 2855, r12 38617, r13 41183, r14 46070, r15 51399
+    the 20 most frequent values carry 40.19% of the sites, the 100 most frequent 66.26%
+  pointer bias, the base register pointed B bytes in so that offsets B-128..B+127 take a disp8:
+    within an extended block, other uses ignored: 520741 bytes (0.45%), 295486 sites shortened in 79674 epochs, 79674 LEAs
+    within a basic block, base use only, restored at its end: 158758 bytes (0.14%), 103231 sites shortened in 18539 epochs, 32426 LEAs
+  most sites at one displacement:
+        sites     bytes  value
+        32419     97257  0x98
+        26294     78882  0x80
+        24882     74646  0x88
+    ...
+         9057     27171  0x5f0
+    ...
+    (11281 more distinct values)
+  code evidence: 2 function symbols + 315184 .eh_frame FDEs + 0 Go pclntab functions covering 113605684 of 115594050 executable bytes
+```
+
+A displacement takes one byte in -128..127 and four otherwise, so a field
+more than 127 bytes from where its pointer points costs three bytes at every
+access. That is a property of the structure's layout, and a layout change
+recovers it: SpiderMonkey's `ICScript` kept the warm-up counter that Baseline
+code increments at every function entry and loop head behind a `LifoAlloc`,
+and moving the `LifoAlloc` to the end of the header saved 1.3% of Baseline
+code over JetStream 3 (bug 2106219). The census counts memory and LEA
+operands based on a 64-bit general register other than RSP and RBP, and keys
+each disp32 outside -128..127 by its value, so a binary that repeats a few
+hot offsets -- a JIT's runtime structures above all -- shows them at the top
+of the table. The second line says what was left out and why: frame slots are
+`tools/framescan`'s, RIP-relative and base-less operands have no one-byte
+form, an FS or GS override addresses thread-local storage, and an EVEX
+instruction's one-byte displacement is scaled by its operand size. Under a
+frame pointer RBP is the frame's, which is why it is excluded; code that uses
+RBP as a general register has those accesses undercounted. Operands an
+instruction implies (PUSH's stack slot, MOVS's RSI) and multi-byte NOPs are
+not memory accesses the compiler chose and are not counted at all.
+
+The pointer-bias lines measure a compiler fix that needs no source change:
+holding `p + B` in place of `p`, after one `lea r, [r + B]`, puts every field
+in B-128..B+127 within a disp8 and the one at B within no displacement.
+Neither GCC nor LLVM does it. Each value of a register is an epoch, given the
+B that saves the most net of its LEA (four bytes when B fits a disp8, seven
+otherwise):
+
+* **extended block**: the epoch runs until a branch target, a JMP or RET, a
+  CALL that clobbers the register, or a write; a Jcc does not end it, and
+  other uses of the pointer are ignored, as a compiler that tracked the bias
+  could. An estimate rather than a ceiling, since a compiler could share one
+  LEA across blocks.
+* **basic block**: a Jcc ends the epoch too, the register must be used only
+  as a base inside it, and unless a write replaces it before the block ends,
+  a second LEA restores it. That is a rewrite of the block in place, sound
+  but for the branch targets a linear sweep cannot see.
+
+On Fedora's libxul (Firefox 162, GCC) the two bounds recover about a quarter
+and under a tenth of the 1.83% the four-byte displacements cost, and each
+LEA is an instruction added: 6.5 bytes saved per LEA under the first bound
+and 4.9 under the second. The values are spread thin: the most frequent
+are offsets just past 127 that thousands of unrelated types share, which no
+one layout change moves. The exception is `0x5f0`, 9,057 sites clustered
+in the last few megabytes of `.text` in a load, subtract and store-back
+shape -- likely the stack-pointer global of an RLBox wasm2c sandbox's
+instance, and the kind of layout the census is for.
+
+`-v` adds each value's first three sites. Displacements a relocation will
+rewrite are masked out as the lint scan masks them, so a kernel module's
+`mov rax, [rbx + sym]` is not counted as the value 0.
+
 ## Inlining census (`-n`, `--inlining`)
 
 `x86lint -n` replaces the lint scan with a census of what the compiler left

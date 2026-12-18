@@ -3107,7 +3107,7 @@ with the sizing each got from an objdump pass. The sizings are upper
 bounds from one binary each; recalibrate on the corpus before quoting one
 in a section above. Built so far: `tools/framescan` ("Frame layout"),
 `-c` ("Constant census") and `-n` ("Inlining census"), each in its own
-section; the rest are recorded here so they are not re-proposed and so
+section, and `-o` (described in modes.md); the rest are recorded here so they are not re-proposed and so
 the next one can be picked by size.
 
 | analysis | what it measures | sizing so far | status |
@@ -3122,6 +3122,7 @@ the next one can be picked by size.
 | `jmp` to a `ret` | A tail jump that lands on a bare `ret`, where a `ret` would do | libLLVM 3,950, Go 342, GCC 0 | Small and clang-only; probably not worth a check |
 | GCC frame-pointer layout | Whether aggregates nearest RBP (spills behind) is GCC's frame-pointer path specifically | Two-line reproduction in `framescan`'s calibration | Open question from "Frame layout" |
 | PLT self-calls | Of the calls into the PLT, those whose entry resolves to a function this object defines: GCC's semantic-interposition cost, which the inlining controls show hides in that bucket rather than as direct calls | one-TU `-fPIC` control: 7 of 8 calls; libzstd 651 of 651, libstdc++ 14,651 of 14,667, libLLVM 0 of 325,713 | **Done 2026-11-28** as a `-p` row over the call resolver, PLT and GOT alike; data references through the GOT are not counted |
+| Offset census | Memory operands' field displacements: bytes spent on disp32 beyond -128..127, keyed by value, and what a compiler could recover by holding `p + B` in the base register (one LEA) so that offsets B-128..B+127 take a disp8 | Fedora libxul (Firefox 162): 704,764 sites, 2.11 MB (1.83%); 11,301 values, the top 100 carry 66%; bias bounds 521 KB (extended block, 79,674 LEAs) and 159 KB (basic block, sound but for jump tables, 32,426 LEAs) | **Done 2026-12-18** as `x86lint -o`. Prompted by bug 2106219 (ICScript warm-up fields moved below offset 128, Baseline code -1.3%): the value ranking is the row that finds such layouts, and in AOT code it is mostly offsets just past 127 shared by unrelated types. Lead: `0x5f0`, 9,057 sites at the end of libxul's `.text`, likely an RLBox wasm2c instance's stack-pointer global, unconfirmed. Not yet run on the JIT corpora |
 
 ## Investigated and closed (2026-08 sweep)
 

@@ -13038,6 +13038,106 @@ static void census_test(void)
     x86lint_census_destroy(NULL);
 }
 
+static void offsets_test(void)
+{
+    // Three blocks, each ending in RET.
+    //
+    // RDI: fields at 0xc8, 0xd0 and 0xd8 beside 0x10 and 0, 13 bytes of
+    // displacement. A bias in 89..127 brings all five within a disp8, five
+    // bytes, for a four-byte LEA: 4 saved, three disp32 shortened. RDI is
+    // dead at the RET, so the basic-block bound restores nothing.
+    //
+    // RBX: six fields at 0x100..0x128, 24 bytes. A bias of 0x100 makes
+    // them 0 + 5 bytes for a seven-byte LEA: 12 saved. RBX is callee-saved,
+    // so the basic-block bound restores it at the RET with a second LEA: 5.
+    //
+    // RSI: three fields at 0x200..0x210, 12 bytes, 2 after a bias of 0x200
+    // and a seven-byte LEA: 3 saved. MOV RDI, RSI reads the pointer, so the
+    // basic-block bound refuses it. The RSP, RIP and FS operands between
+    // are not counted, and neither is the stack operand RET implies.
+    static const uint8_t code[] = {
+        0x48, 0x8b, 0x87, 0xc8, 0x00, 0x00, 0x00,   // mov rax, [rdi+0xc8]
+        0x48, 0x03, 0x87, 0xd0, 0x00, 0x00, 0x00,   // add rax, [rdi+0xd0]
+        0x48, 0x89, 0x87, 0xd8, 0x00, 0x00, 0x00,   // mov [rdi+0xd8], rax
+        0x8b, 0x4f, 0x10,                           // mov ecx, [rdi+0x10]
+        0x8b, 0x17,                                 // mov edx, [rdi]
+        0xc3,                                       // ret
+        0x48, 0x8b, 0x83, 0x00, 0x01, 0x00, 0x00,   // mov rax, [rbx+0x100]
+        0x48, 0x8b, 0x8b, 0x08, 0x01, 0x00, 0x00,   // mov rcx, [rbx+0x108]
+        0x48, 0x8b, 0x93, 0x10, 0x01, 0x00, 0x00,   // mov rdx, [rbx+0x110]
+        0x48, 0x8b, 0xb3, 0x18, 0x01, 0x00, 0x00,   // mov rsi, [rbx+0x118]
+        0x48, 0x8b, 0xbb, 0x20, 0x01, 0x00, 0x00,   // mov rdi, [rbx+0x120]
+        0x48, 0x8b, 0xab, 0x28, 0x01, 0x00, 0x00,   // mov rbp, [rbx+0x128]
+        0xc3,                                       // ret
+        0x48, 0x8b, 0x86, 0x00, 0x02, 0x00, 0x00,   // mov rax, [rsi+0x200]
+        0x48, 0x8b, 0x8e, 0x08, 0x02, 0x00, 0x00,   // mov rcx, [rsi+0x208]
+        0x48, 0x8b, 0x96, 0x10, 0x02, 0x00, 0x00,   // mov rdx, [rsi+0x210]
+        0x48, 0x8b, 0x84, 0x24, 0x00, 0x02, 0x00, 0x00, // mov rax, [rsp+0x200]
+        0x48, 0x8b, 0x05, 0x00, 0x10, 0x00, 0x00,   // mov rax, [rip+0x1000]
+        0x64, 0x48, 0x8b, 0x83, 0x00, 0x02, 0x00, 0x00, // mov rax, fs:[rbx+0x200]
+        0x48, 0x89, 0xf7,                           // mov rdi, rsi
+        0xc3,                                       // ret
+    };
+    x86lint_offsets *o = x86lint_offsets_create();
+    assert(o != NULL);
+    x86lint_offsets_scan(o, code, sizeof(code), 0x1000);
+    assert(x86lint_offsets_instructions(o) == 21);
+    assert(x86lint_offsets_skipped(o) == 0);
+    assert(x86lint_offsets_count(o, X86LINT_DISP_NONE) == 1);
+    assert(x86lint_offsets_count(o, X86LINT_DISP8) == 1);
+    assert(x86lint_offsets_count(o, X86LINT_DISP32) == 12);
+    assert(x86lint_offsets_excluded(o, X86LINT_OFFSET_FRAME) == 1);
+    assert(x86lint_offsets_excluded(o, X86LINT_OFFSET_RIP) == 1);
+    assert(x86lint_offsets_excluded(o, X86LINT_OFFSET_SEGMENT) == 1);
+    assert(x86lint_offsets_excluded(o, X86LINT_OFFSET_NO_BASE) == 0);
+    size_t values = 0;
+    assert(x86lint_offsets_beyond(o, &values) == 12);
+    assert(values == 12);
+    assert(x86lint_offsets_lookup(o, 0xc8) == 1);
+    assert(x86lint_offsets_lookup(o, 0x10) == 0);
+    size_t epochs, leas, shortened;
+    assert(x86lint_offsets_bias(o, X86LINT_BIAS_EXTENDED, &epochs, &leas,
+        &shortened) == 4 + 12 + 3);
+    assert(epochs == 3 && leas == 3 && shortened == 3 + 6 + 3);
+    assert(x86lint_offsets_bias(o, X86LINT_BIAS_BLOCK, &epochs, &leas,
+        &shortened) == 4 + 5);
+    assert(epochs == 2 && leas == 1 + 2 && shortened == 3 + 6);
+    x86lint_offsets_destroy(o);
+
+    // A conditional branch splits the basic-block bound's epochs but not
+    // the extended block's: two fields on each side of a JNZ whose target
+    // is the RET. Neither side ends in a write of RDI, so the basic-block
+    // bound pays a restoring LEA on each.
+    static const uint8_t split[] = {
+        0x48, 0x8b, 0x87, 0x00, 0x01, 0x00, 0x00,   // mov rax, [rdi+0x100]
+        0x48, 0x03, 0x87, 0x08, 0x01, 0x00, 0x00,   // add rax, [rdi+0x108]
+        0x75, 0x0e,                                 // jnz ret
+        0x48, 0x03, 0x87, 0x10, 0x01, 0x00, 0x00,   // add rax, [rdi+0x110]
+        0x48, 0x03, 0x87, 0x18, 0x01, 0x00, 0x00,   // add rax, [rdi+0x118]
+        0xc3,                                       // ret
+    };
+    o = x86lint_offsets_create();
+    assert(o != NULL);
+    x86lint_offsets_scan(o, split, sizeof(split), 0x2000);
+    // 16 bytes, after a bias of 0x100: 0 + 3 bytes and a seven-byte LEA.
+    assert(x86lint_offsets_bias(o, X86LINT_BIAS_EXTENDED, &epochs, &leas,
+        &shortened) == 6);
+    assert(epochs == 1 && shortened == 4);
+    // 8 bytes, after a bias of 0x100 (or 0x110): 1 byte and a seven-byte
+    // LEA, nothing saved even before the restoring LEA.
+    assert(x86lint_offsets_bias(o, X86LINT_BIAS_BLOCK, &epochs, &leas,
+        &shortened) == 0);
+    assert(epochs == 0);
+    x86lint_offsets_destroy(o);
+
+    // NULL is accepted everywhere.
+    x86lint_offsets_scan(NULL, code, sizeof(code), 0);
+    x86lint_offsets_print(NULL, false);
+    x86lint_offsets_destroy(NULL);
+    assert(x86lint_offsets_instructions(NULL) == 0);
+    assert(x86lint_offsets_lookup(NULL, 0xc8) == 0);
+}
+
 static void inline_test(void)
 {
     // Six functions. f calls g twice, h, itself, the middle of h, a stub,
@@ -14841,6 +14941,7 @@ int main(int argc, char *argv[])
     census_test();
     regs_test();
     consts_test();
+    offsets_test();
     inline_test();
     mask_relocated_test();
     mask_jump_tables_test();

@@ -337,6 +337,42 @@ second:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# Offset-census fixture for -o: three blocks, each ending in RET. RDI's
+# fields at 0xc8..0xd8 beside 0x10 and 0 save 4 bytes under a bias in
+# 89..127, RBX's six at 0x100..0x128 save 12 under a bias of 0x100 (5 once
+# the basic-block bound restores callee-saved RBX), and RSI's three at
+# 0x200..0x210 save 3, which the basic-block bound refuses because MOV RDI,
+# RSI reads the pointer. The RSP, RIP and FS operands are not counted.
+cat >"$dir/offsets.s" <<'EOF'
+    .text
+    .globl _start
+    .type _start, @function
+_start:
+    .byte 0x48, 0x8b, 0x87, 0xc8, 0x00, 0x00, 0x00         # mov rax, [rdi+0xc8]
+    .byte 0x48, 0x03, 0x87, 0xd0, 0x00, 0x00, 0x00         # add rax, [rdi+0xd0]
+    .byte 0x48, 0x89, 0x87, 0xd8, 0x00, 0x00, 0x00         # mov [rdi+0xd8], rax
+    .byte 0x8b, 0x4f, 0x10                                 # mov ecx, [rdi+0x10]
+    .byte 0x8b, 0x17                                       # mov edx, [rdi]
+    .byte 0xc3                                             # ret
+    .byte 0x48, 0x8b, 0x83, 0x00, 0x01, 0x00, 0x00         # mov rax, [rbx+0x100]
+    .byte 0x48, 0x8b, 0x8b, 0x08, 0x01, 0x00, 0x00         # mov rcx, [rbx+0x108]
+    .byte 0x48, 0x8b, 0x93, 0x10, 0x01, 0x00, 0x00         # mov rdx, [rbx+0x110]
+    .byte 0x48, 0x8b, 0xb3, 0x18, 0x01, 0x00, 0x00         # mov rsi, [rbx+0x118]
+    .byte 0x48, 0x8b, 0xbb, 0x20, 0x01, 0x00, 0x00         # mov rdi, [rbx+0x120]
+    .byte 0x48, 0x8b, 0xab, 0x28, 0x01, 0x00, 0x00         # mov rbp, [rbx+0x128]
+    .byte 0xc3                                             # ret
+    .byte 0x48, 0x8b, 0x86, 0x00, 0x02, 0x00, 0x00         # mov rax, [rsi+0x200]
+    .byte 0x48, 0x8b, 0x8e, 0x08, 0x02, 0x00, 0x00         # mov rcx, [rsi+0x208]
+    .byte 0x48, 0x8b, 0x96, 0x10, 0x02, 0x00, 0x00         # mov rdx, [rsi+0x210]
+    .byte 0x48, 0x8b, 0x84, 0x24, 0x00, 0x02, 0x00, 0x00   # mov rax, [rsp+0x200]
+    .byte 0x48, 0x8b, 0x05, 0x00, 0x10, 0x00, 0x00         # mov rax, [rip+0x1000]
+    .byte 0x64, 0x48, 0x8b, 0x83, 0x00, 0x02, 0x00, 0x00   # mov rax, fs:[rbx+0x200]
+    .byte 0x48, 0x89, 0xf7                                 # mov rdi, rsi
+    .byte 0xc3                                             # ret
+    .size _start, . - _start
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 # Inlining-census fixture for -n: _start calls g twice (a two-byte body:
 # ENDBR64 + XOR + RET), h once (twenty bytes of MOV), itself once, into the
 # middle of h once, into a PLT-shaped stub section once, an unsized label
@@ -1683,7 +1719,7 @@ EOF
 
 for f in finding clean bmi notrack census isanote perfunc target advisory \
          jccpad jccraw jccmixed canary canarysetup frameptr deadcmp regs \
-         consts inline fingerprint stackclash goframe undefflag \
+         consts offsets inline fingerprint stackclash goframe undefflag \
          unwind align window; do
     if ! cc -nostdlib -static -Wl,--build-id=none \
             -o "$dir/$f" "$dir/$f.s"; then
@@ -2220,6 +2256,31 @@ run 0 -i -r -c "$dir/consts"
 expect '^ISA census: 15 instructions'
 expect '^register census: 15 instructions'
 expect '^constant census: 15 instructions'
+
+# -o replaces the lint scan with the offset census.
+run 0 -o "$dir/offsets"
+expect '^offset census: 21 instructions, 0 undecodable bytes skipped$'
+expect '^  memory operands based on a general register: 14; displacement none 1, disp8 1, disp32 12$'
+expect '^  not counted: RSP or RBP base 1, RIP-relative 1, no base 0, FS or GS 1, 32-bit addressing 0, EVEX 0$'
+expect '^  disp32 beyond a disp8: 12 sites carrying 12 distinct values, 36 bytes over a disp8 '
+expect '^    by value: -129 and below 0, 128-255 3, 256-511 6, 512-4095 3, 4096 and above 0$'
+expect '^    by base register: rbx 6, rsi 3, rdi 3$'
+expect '^    within an extended block, other uses ignored: 19 bytes \([0-9.]+%\), 12 sites shortened in 3 epochs, 3 LEAs$'
+expect '^    within a basic block, base use only, restored at its end: 9 bytes \([0-9.]+%\), 9 sites shortened in 2 epochs, 3 LEAs$'
+expect '^ +1 +3  0xc8$'
+expect '^  code evidence: 1 function symbols '
+reject 'optimization opportunities' "lint tail in offset-census mode"
+reject 'constant census' "constant census without -c"
+# -v adds each value's first sites.
+run 0 -o -v "$dir/offsets"
+expect '^ +1 +3  0xc8  at 0x[0-9a-f]+$' "-v offset sample line"
+# The censuses print from one sweep.
+run 0 -c -o "$dir/offsets"
+expect '^constant census: 21 instructions'
+expect '^offset census: 21 instructions'
+# --json describes none of the census tables.
+run 2 --json -o "$dir/offsets"
+expect 'cannot be combined'
 
 # -n places every direct call: seven land on a function start (g three
 # times, h, _start, e, w), one inside h, one in the .plt stub and one on
@@ -2770,6 +2831,8 @@ snapshot regs -r "$dir/regs"
 snapshot regs-verbose -r -v "$dir/regs"
 snapshot consts -c "$dir/consts"
 snapshot consts-verbose -c -v "$dir/consts"
+snapshot offsets -o "$dir/offsets"
+snapshot offsets-verbose -o -v "$dir/offsets"
 snapshot inline -n "$dir/inline"
 snapshot inline-verbose -n -v "$dir/inline"
 snapshot endbr-missing -e "$dir/cetbad"

@@ -6,6 +6,7 @@ usage: x86lint [OPTION]... <ELF_FILE>...
   -i, --isa              an ISA census in place of the lint scan
   -r, --registers        a register census
   -c, --constants        a constant census
+  -o, --offsets          an offset census
   -n, --inlining         an inlining census
   -j, --jcc              a JCC-erratum audit
   -z, --zext             a zero-extension audit (heuristic)

@@ -765,6 +765,125 @@ size_t x86lint_consts_chains(const x86lint_consts *consts, size_t *adjacent,
 size_t x86lint_consts_chain_sites(const x86lint_consts *consts,
                                   uint64_t value);
 
+// An offset census: the displacements the code's memory operands carry, what
+// they cost in encoding bytes, and how much of that a compiler could get back
+// by pointing the base register into the object. The register census asks
+// what register numbers cost and the constant census what immediates cost;
+// this asks what field offsets cost.
+//
+// x86 encodes a displacement in one byte when it is in -128..127 and in four
+// otherwise, so a structure field more than 127 bytes from where its pointer
+// points costs three bytes at every access. That is a property of the layout,
+// not of the code: SpiderMonkey's ICScript kept its warm-up counter behind a
+// LifoAlloc, and moving the LifoAlloc to the end saved 1.3% of Baseline JIT
+// code (bug 2106219). The census keys every four-byte displacement beyond
+// that range by its value, so a binary that repeats a few hot offsets shows
+// them at the top of the table, the way the constant census shows hash
+// multipliers.
+//
+// Counted: memory and LEA operands whose base is a 64-bit general register
+// other than RSP and RBP. Frame slots are tools/framescan's business, and
+// the rest have no choice of displacement or carry a different one: RIP-
+// relative and base-less operands always take four bytes, an FS or GS
+// override addresses thread-local storage, 32-bit addressing is rare, and an
+// EVEX instruction's disp8 is scaled by its operand size (see
+// check_oversized_displacement). Those are tallied, by kind, as excluded.
+// Multi-byte NOPs are not memory accesses and are not counted at all.
+//
+// The bias bounds. A compiler holding `p` could hold `p + B` instead, after
+// one `lea r, [r + B]`, and address every field at `d - B`: the fields at
+// B-128..B+127 then take a disp8, and the one at B none. Nothing in GCC or
+// LLVM does this. Each value of one register -- from where it is written to
+// where it is next written, or the sweep loses track of it -- is an epoch,
+// and each epoch is given the B that saves the most bytes after paying for
+// the LEA (four bytes for a B that fits a disp8, seven otherwise). Two
+// bounds are computed:
+//
+//   extended block: the epoch ends at a branch target, a JMP or RET, a
+//     CALL for a caller-saved register, or a write; a Jcc does not end it.
+//     Other uses of the register are ignored, as a compiler that tracked
+//     the bias (or held it in a spare register) could. An estimate, not a
+//     ceiling: a compiler could share one LEA across blocks.
+//   basic block: a Jcc ends it too, the register is used only as a base
+//     inside it, and unless it is overwritten before the block ends a
+//     second LEA restores it. A rewrite of the block in place, sound but for
+//     the branch targets a linear sweep cannot see (jump tables).
+//
+// Same linear sweep and evidence labeling as the other censuses. Opaque;
+// NULL is accepted everywhere.
+typedef struct x86lint_offsets x86lint_offsets;
+
+x86lint_offsets *x86lint_offsets_create(void);
+void x86lint_offsets_destroy(x86lint_offsets *offsets);
+
+// Install borrowed, sorted, non-overlapping code-evidence ranges, as for
+// the ISA census.
+void x86lint_offsets_set_evidence(x86lint_offsets *offsets,
+                                  const x86lint_evidence_range *ranges,
+                                  size_t count);
+
+// Linear-sweep decode of `len` bytes at virtual address `vaddr`. No epoch
+// spans two calls.
+void x86lint_offsets_scan(x86lint_offsets *offsets, const uint8_t *inst,
+                          size_t len, uint64_t vaddr);
+
+// Print the census: the operands by displacement width, the excluded kinds,
+// the cost of the displacements beyond a disp8 by value range and by base
+// register, the two bias bounds, and the twenty values with the most sites;
+// verbose adds each value's first three sites.
+void x86lint_offsets_print(const x86lint_offsets *offsets, bool verbose);
+
+size_t x86lint_offsets_instructions(const x86lint_offsets *offsets);
+size_t x86lint_offsets_skipped(const x86lint_offsets *offsets);
+
+// Encoded displacement widths of the counted operands.
+enum x86lint_disp_width {
+    X86LINT_DISP_NONE,
+    X86LINT_DISP8,
+    X86LINT_DISP32,
+    X86LINT_DISP_WIDTHS,
+};
+
+size_t x86lint_offsets_count(const x86lint_offsets *offsets,
+                             enum x86lint_disp_width width);
+
+// Memory operands the census does not count, by why.
+enum x86lint_offset_excluded {
+    X86LINT_OFFSET_FRAME,   // based on RSP or RBP
+    X86LINT_OFFSET_RIP,     // RIP-relative
+    X86LINT_OFFSET_NO_BASE, // an absolute address or an index alone
+    X86LINT_OFFSET_SEGMENT, // an FS or GS override
+    X86LINT_OFFSET_ADDR32,  // 32-bit addressing
+    X86LINT_OFFSET_EVEX,    // an EVEX instruction's scaled disp8
+    X86LINT_OFFSET_EXCLUDED,
+};
+
+size_t x86lint_offsets_excluded(const x86lint_offsets *offsets,
+                                enum x86lint_offset_excluded kind);
+
+// Counted operands carrying a disp32 whose value is outside -128..127: the
+// sites a one-byte displacement would save three bytes at. (A disp32 whose
+// value fits is the oversized-displacement check's.) Also the number of
+// distinct values among them.
+size_t x86lint_offsets_beyond(const x86lint_offsets *offsets,
+                              size_t *values);
+
+// The sites carrying one displacement beyond a disp8; 0 when never seen.
+size_t x86lint_offsets_lookup(const x86lint_offsets *offsets, int64_t value);
+
+enum x86lint_offset_bias {
+    X86LINT_BIAS_EXTENDED,  // extended block, other uses ignored
+    X86LINT_BIAS_BLOCK,     // basic block, base use only
+    X86LINT_BIASES,
+};
+
+// One bias bound: the bytes it saves net of its LEAs, the epochs it biases
+// (one LEA each, or two for a basic-block epoch restored at its end), and
+// the disp32 sites it shortens.
+uint64_t x86lint_offsets_bias(const x86lint_offsets *offsets,
+                              enum x86lint_offset_bias bias, size_t *epochs,
+                              size_t *leas, size_t *shortened);
+
 // An inlining census: where the binary's direct calls go, and how many of
 // them go to functions so small that a call is most of what the caller pays
 // for. The other censuses ask what the code is made of; this asks what the

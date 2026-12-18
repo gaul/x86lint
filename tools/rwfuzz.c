@@ -22,7 +22,10 @@
 // the check's proofs, and running the rewrite is what tests them. A
 // rewriter that cannot find the shape its row describes reports the finding
 // "not applied", which fails the run too: a finding a reader could not act
-// on is a bug of its own.
+// on is a bug of its own. So does a rewrite that edits an instruction the
+// finding's partners do not name ("outside the window"; see
+// outside_window): the rewriter's reading of the row and x86lint's own
+// account of the window must agree.
 //
 // Programs are assembly text. Each is a fixed prologue that saves the
 // callee-saved registers, opens a 1032-byte frame under RBP (`mov rbp, rsp`,
@@ -6374,6 +6377,7 @@ struct stat_row {
     const char *name;
     long findings, run, mismatches, not_applied, harness, unmapped;
     long control_tried, control_changed;
+    long outside;       // rewrites that edit outside the reported window
 };
 
 #define MAXNAMES 160
@@ -6652,6 +6656,8 @@ static const char *state_diff(const struct rstate *a, const struct rstate *b,
 struct finding_rec {
     const char *name;
     uint64_t off;
+    int npartners;
+    uint64_t partners[X86LINT_MAX_PARTNERS];
 };
 
 struct finding_list {
@@ -6660,7 +6666,8 @@ struct finding_list {
 };
 
 static void on_finding(void *ctx, const char *name, uint64_t vaddr,
-                       const xed_decoded_inst_t *xedd, const uint8_t *bytes)
+                       const xed_decoded_inst_t *xedd, const uint8_t *bytes,
+                       const uint64_t *partners, size_t npartners)
 {
     (void) xedd;
     (void) bytes;
@@ -6668,8 +6675,76 @@ static void on_finding(void *ctx, const char *name, uint64_t vaddr,
     if (l->n < (int) (sizeof(l->f) / sizeof(l->f[0]))) {
         l->f[l->n].name = name;
         l->f[l->n].off = vaddr;
+        l->f[l->n].npartners = (int) npartners;
+        memcpy(l->f[l->n].partners, partners,
+               npartners * sizeof(partners[0]));
         ++l->n;
     }
+}
+
+// The window check: every instruction of p that the rewrite q deletes or
+// re-spells must be the finding's own (at `at`) or one of its partners --
+// x86lint's claim about which instructions its row names, held against the
+// rewriter's reading of the same row. A longest common subsequence of the
+// two item lists, by text, says which of p's items survive unchanged; an
+// item the rewrite merely moves (the split compare/branch pair's) shows as
+// deleted and inserted, and so is held to the window too. Where identical
+// lines make the alignment ambiguous -- `mov rax, 0` twice, one re-spelled
+// -- an item counts as edited only if no longest alignment keeps it.
+// Returns the first offending item, or -1.
+static int outside_window(const struct prog *p, const struct code *c,
+                          const struct prog *q, const struct finding_rec *f)
+{
+    // fw[i][j]: the LCS of p's first i items and q's first j; bw[i][j]: of
+    // p from i and q from j.
+    static short fw[MAXITEMS + 1][MAXITEMS + 1];
+    static short bw[MAXITEMS + 1][MAXITEMS + 1];
+    for (int i = 0; i <= p->n; ++i) {
+        for (int j = 0; j <= q->n; ++j) {
+            if (i == 0 || j == 0) {
+                fw[i][j] = 0;
+            } else if (strcmp(p->it[i - 1].text, q->it[j - 1].text) == 0) {
+                fw[i][j] = (short) (fw[i - 1][j - 1] + 1);
+            } else {
+                fw[i][j] = fw[i - 1][j] > fw[i][j - 1] ? fw[i - 1][j]
+                                                       : fw[i][j - 1];
+            }
+        }
+    }
+    for (int i = p->n; i >= 0; --i) {
+        for (int j = q->n; j >= 0; --j) {
+            if (i == p->n || j == q->n) {
+                bw[i][j] = 0;
+            } else if (strcmp(p->it[i].text, q->it[j].text) == 0) {
+                bw[i][j] = (short) (bw[i + 1][j + 1] + 1);
+            } else {
+                bw[i][j] = bw[i + 1][j] > bw[i][j + 1] ? bw[i + 1][j]
+                                                       : bw[i][j + 1];
+            }
+        }
+    }
+    int total = bw[0][0];
+    for (int i = 0; i < p->n; ++i) {
+        if (c->len[i] == 0) {
+            continue;
+        }
+        bool kept = false;
+        for (int j = 0; j < q->n && !kept; ++j) {
+            kept = strcmp(p->it[i].text, q->it[j].text) == 0 &&
+                fw[i][j] + 1 + bw[i + 1][j + 1] == total;
+        }
+        if (kept) {
+            continue;
+        }
+        bool named = c->off[i] == f->off;
+        for (int k = 0; k < f->npartners && !named; ++k) {
+            named = c->off[i] == f->partners[k];
+        }
+        if (!named) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 struct variant {
@@ -6788,9 +6863,10 @@ static void end_batch(const char *topdir, long b)
             tot.skipped_progs, tot.undefined_progs, tot.total_runs);
     for (int k = 0; k < nstats; ++k) {
         const struct stat_row *r = &stats[k];
-        fprintf(f, "S %ld %ld %ld %ld %ld %ld %ld %ld %s\n", r->findings,
+        fprintf(f, "S %ld %ld %ld %ld %ld %ld %ld %ld %ld %s\n", r->findings,
                 r->run, r->mismatches, r->not_applied, r->harness,
-                r->unmapped, r->control_tried, r->control_changed, r->name);
+                r->unmapped, r->control_tried, r->control_changed,
+                r->outside, r->name);
     }
     fclose(f);
 }
@@ -6808,6 +6884,7 @@ static void merge_batch(const char *topdir, long b, struct totals *all,
     while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
         if (strncmp(line, "MISMATCH ", 9) == 0 ||
             strncmp(line, "NOT APPLIED ", 12) == 0 ||
+            strncmp(line, "OUTSIDE WINDOW ", 15) == 0 ||
             strncmp(line, "rwfuzz: ", 8) == 0) {
             printing = *printed < REPORT_CAP;
             if (printing) {
@@ -6839,11 +6916,11 @@ static void merge_batch(const char *topdir, long b, struct totals *all,
             all->skipped_progs += t.skipped_progs;
             all->undefined_progs += t.undefined_progs;
             all->total_runs += t.total_runs;
-        } else if (sscanf(line, "S %ld %ld %ld %ld %ld %ld %ld %ld %n",
+        } else if (sscanf(line, "S %ld %ld %ld %ld %ld %ld %ld %ld %ld %n",
                           &r.findings, &r.run, &r.mismatches,
                           &r.not_applied, &r.harness, &r.unmapped,
-                          &r.control_tried, &r.control_changed,
-                          &name_at) == 8 && name_at > 0) {
+                          &r.control_tried, &r.control_changed, &r.outside,
+                          &name_at) == 9 && name_at > 0) {
             line[strcspn(line, "\n")] = '\0';
             struct stat_row *row = stat_for(strdup(line + name_at));
             row->findings += r.findings;
@@ -6854,6 +6931,7 @@ static void merge_batch(const char *topdir, long b, struct totals *all,
             row->unmapped += r.unmapped;
             row->control_tried += r.control_tried;
             row->control_changed += r.control_changed;
+            row->outside += r.outside;
         }
     }
     fclose(f);
@@ -6995,6 +7073,19 @@ static void run_batches(long *next_batch, long nbatches, long nprogs,
                     ++st->harness;
                     free(q);
                     continue;
+                }
+                int stray = outside_window(&progs[k], &codes[k], q,
+                                           &fl.f[f]);
+                if (stray >= 0) {
+                    ++st->outside;
+                    if (printed < 20) {
+                        fprintf(rep, "OUTSIDE WINDOW %s (program %ld, item "
+                                "%d): the rewrite edits item %d, which the "
+                                "finding does not name\n", name, base + k,
+                                item, stray);
+                        print_prog(&progs[k], item, q);
+                        ++printed;
+                    }
                 }
                 if (nv < cap) {
                     vars[nv++] = (struct variant){k, item, kind, name, false,
@@ -7347,7 +7438,7 @@ int main(int argc, char **argv)
     long undefined_progs = tot.undefined_progs, total_runs = tot.total_runs;
     snprintf(workdir, sizeof(workdir), "%s", topdir);
     // Report.
-    long mism = 0, notap = 0, kinds_run = 0, run_total = 0;
+    long mism = 0, notap = 0, outside = 0, kinds_run = 0, run_total = 0;
     printf("rwfuzz %s: %ld programs, seed %" PRIu64 ", %ld runs\n",
            MODE_NAMES[mode], programs, seed, total_runs);
     for (int k = 0; k < nstats; ++k) {
@@ -7381,6 +7472,9 @@ int main(int argc, char **argv)
         if (s->unmapped) {
             printf(", %ld unmapped", s->unmapped);
         }
+        if (s->outside) {
+            printf(", %ld OUTSIDE THE WINDOW", s->outside);
+        }
         if (s->control_tried) {
             printf("; control %ld/%ld changed", s->control_changed,
                    s->control_tried);
@@ -7388,6 +7482,7 @@ int main(int argc, char **argv)
         printf("\n");
         mism += s->mismatches;
         notap += s->not_applied;
+        outside += s->outside;
         run_total += s->run;
         tried += s->control_tried;
         chg += s->control_changed;
@@ -7395,8 +7490,9 @@ int main(int argc, char **argv)
             ++kinds_run;
         }
     }
-    printf("  %ld findings run, %ld kinds; %ld mismatched, %ld not applied\n",
-           run_total, kinds_run, mism, notap);
+    printf("  %ld findings run, %ld kinds; %ld mismatched, %ld not applied, "
+           "%ld outside the window\n", run_total, kinds_run, mism, notap,
+           outside);
     printf("  control: %ld refused rewrites run, %ld changed the result\n",
            tried, chg);
     printf("  %ld programs read a flag left undefined and were skipped",
@@ -7417,7 +7513,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "rwfuzz: nothing was tested\n");
         return 1;
     }
-    if (mism || notap || skipped_progs) {
+    if (mism || notap || outside || skipped_progs) {
         return 1;
     }
     if (min_kinds > 0 && kinds_run < min_kinds) {

@@ -224,7 +224,9 @@ to baseline x86-64.
 The optional `on_finding` callback is called once per opportunity, with `ctx`
 as its first argument, the finding's name, the absolute address of the
 offending instruction (the `vaddr` argument plus the finding's offset), and
-that instruction's decoded form and raw encoding. Where the summary answers
+that instruction's decoded form and raw encoding, and the absolute
+addresses of the rest of a multi-instruction finding's window (none for a
+single instruction). Where the summary answers
 "how many of each kind", the callback answers "which instruction, at what
 address" -- the form needed to join findings against anything else keyed by
 address, such as an execution profile that weights each opportunity by how

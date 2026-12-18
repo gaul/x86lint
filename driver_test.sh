@@ -119,6 +119,22 @@ _start:
     .section .note.GNU-stack, "", @progbits
 EOF
 
+# A two-instruction finding and a one-instruction one, for --json's
+# "partners": the LEA folds into the load after it, and the XCHG stands
+# alone.
+cat >"$dir/window.s" <<'EOF'
+    .text
+    .globl _start
+    .type _start, @function
+_start:
+    .byte 0x48, 0x8d, 0x04, 0xb7        # 0x0: lea rax, [rdi+rsi*4]
+    .byte 0x48, 0x8b, 0x00              # 0x4: mov rax, [rax]
+    .byte 0x87, 0xc8                    # 0x7: xchg eax, ecx
+    .byte 0x0f, 0x05                    # 0x9: syscall
+    .size _start, . - _start
+    .section .note.GNU-stack, "", @progbits
+EOF
+
 cat >"$dir/clean.s" <<'EOF'
     .text
     .globl _start
@@ -1668,7 +1684,7 @@ EOF
 for f in finding clean bmi notrack census isanote perfunc target advisory \
          jccpad jccraw jccmixed canary canarysetup frameptr deadcmp regs \
          consts inline fingerprint stackclash goframe undefflag \
-         unwind align; do
+         unwind align window; do
     if ! cc -nostdlib -static -Wl,--build-id=none \
             -o "$dir/$f" "$dir/$f.s"; then
         echo "driver_test.sh: fixture build failed" >&2
@@ -1892,6 +1908,17 @@ for f in d["findings"]:
     assert f["check"] == "oversized XCHG encoding", f
     assert f["length"] == 2 and f["bytes"] == "87c8", f
     assert f["section"] == ".text", f
+PYEOF
+    # A multi-instruction finding names the rest of its window, as
+    # absolute addresses; a single-instruction one has no partners key.
+    "$X86LINT" --json "$dir/window" >"$dir/window.json" 2>/dev/null
+    python3 - "$dir/window.json" <<'PYEOF' || fail "--json partners"
+import json, sys
+d = json.load(open(sys.argv[1]))
+by = {f["check"]: f for f in d["findings"]}
+lea = by["LEA foldable into memory"]
+assert lea["partners"] == [lea["vaddr"] + 4], lea
+assert "partners" not in by["oversized XCHG encoding"], by
 PYEOF
 else
     echo "driver_test.sh: no python3, skipping --json structural check" >&2

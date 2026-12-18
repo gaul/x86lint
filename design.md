@@ -404,6 +404,20 @@ narrowed the scan -- `{"symbols": N}` by default, `{"function": ..., "sites":
 N, "bytes": N}` under `-f`, and absent under `-A` -- so that a partial scan
 is not read as a clean sweep of the whole file.
 
+A multi-instruction finding names one instruction of its window, the one
+its rewrite removes, and lists the rest as `partners`: the absolute
+addresses of the other instructions its row names -- the ones the rewrite
+deletes, moves or re-spells, and the ones whose result it rests on, such as
+the store a redundant reload repeats or the ADD whose carry makes a CMP
+redundant. The key is absent for a single-instruction finding. The
+instructions a liveness proof only walks past are not partners, so the list
+answers a question about the window's shape: does it lie inside one region
+of the code? `tools/asmscan.py` asks it of each inline asm statement's
+expansion, to tell a fix the template can make alone from a fold across the
+statement's edge. `tools/rwfuzz` holds the list to its rewriters, which find
+a window's partners their own way: an instruction a rewrite edits that the
+finding does not name fails the run.
+
 Findings are written as they are found rather than collected first, so a
 large binary streams instead of accumulating tens of thousands of objects in
 memory; the totals close the document because the scan only knows them then.
@@ -461,8 +475,11 @@ nothing the check had to prove. Each rewrite is assembled from its own text
 and run natively against the original from the same random registers, flags
 and memory; a difference in the general registers, `xmm0`-`xmm7`, the
 defined flags or the scratch memory is a soundness bug, and so is a rewrite
-the rewriter or the assembler cannot apply. A control arm applies the same
-rewrites where x86lint refused to and must see some of them change a result.
+the rewriter or the assembler cannot apply, or one that edits an instruction
+the finding's `partners` do not name (an item counts as edited when no
+longest alignment of the two programs' text keeps it). A control arm applies
+the same rewrites where x86lint refused to and must see some of them change
+a result.
 81 of the rewriting rows run; [TODO.md](TODO.md), "rwfuzz coverage", lists
 the rest and why. `RWFUZZ_PROGRAMS` (10000) and `RWFUZZ_SEED` size and vary
 the run, `RWFUZZ_JOBS` splits it across worker processes without changing

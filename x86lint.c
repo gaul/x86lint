@@ -7999,20 +7999,103 @@ struct finding_sink {
     uint64_t vaddr;
 };
 
+// The rest of a multi-instruction finding's window, as buffer offsets: the
+// instructions its row names besides the reported one (see
+// x86lint_finding_fn). A matcher that finds its partners at a distance
+// adds them to one of these as it goes; what it holds means something only
+// when the matcher returns true, so each report site passes a fresh one. A
+// window of fixed shape is spelled at its report site instead. Adding past the capacity sets `overflow`,
+// and the finding is then reported with no partners rather than a partial
+// list a consumer would take for the whole window.
+struct partners {
+    size_t n;
+    bool overflow;
+    size_t off[X86LINT_MAX_PARTNERS];
+};
+
+static void partners_add(struct partners *p, size_t off)
+{
+    if (p == NULL) {
+        return;
+    }
+    if (p->n < X86LINT_MAX_PARTNERS) {
+        p->off[p->n++] = off;
+    } else {
+        p->overflow = true;
+    }
+}
+
+// Add the `count` instructions laid end to end from `at`: a window whose
+// shape is a fixed run of adjacent instructions. Stops at a decode error,
+// which the matcher that accepted the window has already ruled out.
+static void partners_run(struct partners *p, const uint8_t *inst, size_t len,
+                         size_t at, int count)
+{
+    for (int k = 0; k < count && at < len; ++k) {
+        xed_decoded_inst_t d;
+        decode_init(&d);
+        if (xed_decode(&d, inst + at, len - at) != XED_ERROR_NONE) {
+            return;
+        }
+        partners_add(p, at);
+        at += xed_decoded_inst_get_length(&d);
+    }
+}
+
+// A one-partner list, for the report sites whose window is a pair.
+static struct partners partners_one(size_t off)
+{
+    struct partners p = {.n = 1, .overflow = false, .off = {off}};
+    return p;
+}
+
 // Report one finding: tally it, print it under verbose, and hand it to the
 // caller's callback. name and offset identify the offending instruction --
 // for a multi-instruction peephole, the one of the matched window that the
 // rewrite removes -- and xedd and bytes are that instruction's decoded form
-// and raw encoding.
+// and raw encoding. `with` is the rest of the window, NULL for a
+// single-instruction finding; it is handed on sorted, without duplicates
+// or the reported offset, as absolute addresses.
+static void emit_finding_with(const struct finding_sink *sink,
+                              const char *name, size_t offset,
+                              const xed_decoded_inst_t *xedd,
+                              const uint8_t *bytes,
+                              const struct partners *with)
+{
+    summary_add(sink->summary, name, offset);
+    report_finding(sink->summary, name, offset, sink->verbose, xedd, bytes);
+    if (sink->on_finding == NULL) {
+        return;
+    }
+    uint64_t addr[X86LINT_MAX_PARTNERS];
+    size_t n = 0;
+    if (with != NULL && !with->overflow) {
+        for (size_t k = 0; k < with->n; ++k) {
+            size_t off = with->off[k];
+            if (off == offset) {
+                continue;
+            }
+            size_t at = n;
+            while (at > 0 && addr[at - 1] > sink->vaddr + off) {
+                --at;
+            }
+            if (at > 0 && addr[at - 1] == sink->vaddr + off) {
+                continue;
+            }
+            memmove(&addr[at + 1], &addr[at], (n - at) * sizeof(addr[0]));
+            addr[at] = sink->vaddr + off;
+            ++n;
+        }
+    }
+    sink->on_finding(sink->ctx, name, sink->vaddr + offset, xedd, bytes,
+                     addr, n);
+}
+
 static void emit_finding(const struct finding_sink *sink, const char *name,
                          size_t offset, const xed_decoded_inst_t *xedd,
                          const uint8_t *bytes)
 {
-    summary_add(sink->summary, name, offset);
-    report_finding(sink->summary, name, offset, sink->verbose, xedd, bytes);
-    if (sink->on_finding != NULL) {
-        sink->on_finding(sink->ctx, name, sink->vaddr + offset, xedd, bytes);
-    }
+    emit_finding_with(sink, name, offset, xedd, bytes, NULL);
 }
 
 // What a target costs, one bit per rewrite whose worth is per-core. A check
@@ -9379,7 +9462,8 @@ static bool jcc_decided(xed_iclass_enum_t ic, uint32_t flags, bool *taken)
 static bool constant_condition_consumed(const uint8_t *inst, size_t len,
                                         const uint8_t *branch_targets,
                                         size_t after_producer,
-                                        size_t after_compare, uint32_t flags)
+                                        size_t after_compare, uint32_t flags,
+                                        struct partners *with)
 {
     size_t consumer = after_compare;
     for (int step = 0; step < APX_NDD_WINDOW - 1; ++step) {
@@ -9407,6 +9491,7 @@ static bool constant_condition_consumed(const uint8_t *inst, size_t len,
         xed_category_enum_t category = xed_decoded_inst_get_category(&user);
 
         if (read != 0) {
+            partners_add(with, consumer);
             // Only the three condition-consuming families are rewritten by a
             // decided condition. Others that read a flag (ADC and SBB read CF,
             // which is likewise constant here) would need their own rewrite
@@ -9580,7 +9665,8 @@ static bool zeroed_test_condition_constant(const uint8_t *inst, size_t len,
                                            size_t after_producer,
                                            const xed_decoded_inst_t *producer,
                                            xed_decoded_inst_t *test_out,
-                                           size_t *test_offset_out)
+                                           size_t *test_offset_out,
+                                           struct partners *with)
 {
     switch (xed_decoded_inst_get_iclass(producer)) {
     case XED_ICLASS_XOR:
@@ -9642,7 +9728,8 @@ static bool zeroed_test_condition_constant(const uint8_t *inst, size_t len,
 
         if (!constant_condition_consumed(inst, len, branch_targets,
                                          after_producer, after,
-                                         known_compare_flags(test_out, 0))) {
+                                         known_compare_flags(test_out, 0),
+                                         with)) {
             return false;
         }
         *test_offset_out = cur;
@@ -9698,7 +9785,8 @@ static bool movimm_condition_constant(const uint8_t *inst, size_t len,
                                       size_t after_producer,
                                       const xed_decoded_inst_t *producer,
                                       xed_decoded_inst_t *cmp_out,
-                                      size_t *cmp_offset_out)
+                                      size_t *cmp_offset_out,
+                                      struct partners *with)
 {
     if (xed_decoded_inst_get_iclass(producer) != XED_ICLASS_MOV ||
         xed_decoded_inst_number_of_memory_operands(producer) > 0 ||
@@ -9776,7 +9864,8 @@ static bool movimm_condition_constant(const uint8_t *inst, size_t len,
         if (!constant_condition_consumed(inst, len, branch_targets,
                 after_producer, after,
                 known_compare_flags(cmp_out,
-                                    loaded_value >> (read_lo - known_lo)))) {
+                                    loaded_value >> (read_lo - known_lo)),
+                with)) {
             return false;
         }
         *cmp_offset_out = cur;
@@ -9984,7 +10073,7 @@ static bool shr_sar_walk(const uint8_t *inst, size_t len,
                          xed_reg_enum_t reg64, unsigned shift_width,
                          unsigned field_bits, uint32_t strict,
                          uint32_t relaxed, bool rewriting, int depth,
-                         int *steps, int *gains)
+                         int *steps, int *gains, struct partners *with)
 {
     const uint32_t same = FLAG_CF | FLAG_ZF;
     const uint32_t all =
@@ -10041,6 +10130,7 @@ static bool shr_sar_walk(const uint8_t *inst, size_t len,
                     ++*gains;
                 }
                 recoded = true;
+                partners_add(with, offset);
             }
         }
         if (recoded) {
@@ -10088,7 +10178,8 @@ static bool shr_sar_walk(const uint8_t *inst, size_t len,
             if (depth == 0 ||
                 !shr_sar_walk(inst, len, branch_targets, (size_t) target,
                               reg64, shift_width, field_bits, strict,
-                              relaxed, false, depth - 1, steps, gains)) {
+                              relaxed, false, depth - 1, steps, gains,
+                              with)) {
                 return false;
             }
             break;
@@ -10134,7 +10225,8 @@ static bool shr_sar_walk(const uint8_t *inst, size_t len,
 // `after_shr`.
 static bool shr_compare_sar(const uint8_t *inst, size_t len,
                             const uint8_t *branch_targets, size_t after_shr,
-                            const xed_decoded_inst_t *shr)
+                            const xed_decoded_inst_t *shr,
+                            struct partners *with)
 {
     if (xed_decoded_inst_get_iform_enum(shr) != XED_IFORM_SHR_GPRv_IMMb) {
         return false;
@@ -10155,7 +10247,8 @@ static bool shr_compare_sar(const uint8_t *inst, size_t len,
         FLAG_CF | FLAG_PF | FLAG_ZF | FLAG_SF | FLAG_OF;
     return shr_sar_walk(inst, len, branch_targets, after_shr,
                         xed_get_largest_enclosing_register(reg), width,
-                        width - count, all, 0, true, 3, &steps, &gains) &&
+                        width - count, all, 0, true, 3, &steps, &gains,
+                        with) &&
            gains > 0;
 }
 
@@ -11377,7 +11470,8 @@ static bool apx_ndd_gap_independent(const xed_decoded_inst_t *gap,
 static bool mov_add_foldable_to_lea(const uint8_t *inst, size_t len,
                                     const uint8_t *branch_targets,
                                     size_t add_offset,
-                                    const xed_decoded_inst_t *mov_rr)
+                                    const xed_decoded_inst_t *mov_rr,
+                                    struct partners *with)
 {
     // Producer: mov dest, srcA -- register to register.
     if (xed_decoded_inst_get_iclass(mov_rr) != XED_ICLASS_MOV ||
@@ -11506,6 +11600,7 @@ static bool mov_add_foldable_to_lea(const uint8_t *inst, size_t len,
 
         // lea writes no flags; suppress while any flag the consumer sets
         // diverges -- i.e. may be read before being overwritten.
+        partners_add(with, cur);
         return !flags_live_after(inst, len, after, divergent);
     }
     return false;
@@ -11559,7 +11654,8 @@ static bool mov_add_foldable_to_lea(const uint8_t *inst, size_t len,
 static bool mov_copy_foldable(const uint8_t *inst, size_t len,
                               const uint8_t *branch_targets,
                               size_t next_offset,
-                              const xed_decoded_inst_t *mov_rr)
+                              const xed_decoded_inst_t *mov_rr,
+                              struct partners *with)
 {
     // The copy: mov B, A -- register to register, 32 or 64 bits.
     if (xed_decoded_inst_get_iclass(mov_rr) != XED_ICLASS_MOV ||
@@ -11671,6 +11767,7 @@ static bool mov_copy_foldable(const uint8_t *inst, size_t len,
         }
         if (reads_b) {
             ++readers;
+            partners_add(with, cur);
         }
         cur = after;
     }
@@ -12009,7 +12106,8 @@ static bool cmp_128_branch_foldable(const uint8_t *inst, size_t len,
 // faults are not resumed.
 static bool cmp_sub_foldable(const uint8_t *inst, size_t len,
                              const uint8_t *branch_targets, size_t jcc_offset,
-                             const xed_decoded_inst_t *cmp)
+                             const xed_decoded_inst_t *cmp,
+                             struct partners *with)
 {
     if (xed_decoded_inst_get_iclass(cmp) != XED_ICLASS_CMP ||
         xed_decoded_inst_number_of_memory_operands(cmp) != 0) {
@@ -12086,6 +12184,8 @@ static bool cmp_sub_foldable(const uint8_t *inst, size_t len,
                 reg_live_after_branch(inst, len, (size_t) target, r64)) {
                 return false;
             }
+            partners_add(with, jcc_offset);
+            partners_add(with, offset);
             return !((ic == XED_ICLASS_ADD || flags_between) &&
                      flags_live_after(inst, len, after, FLAG_ARITH));
         }
@@ -12445,7 +12545,8 @@ static bool repeated_jcc(const xed_decoded_inst_t *prev,
 static bool cmov_be_compare_rewritable(const uint8_t *inst, size_t len,
                                        const uint8_t *branch_targets,
                                        size_t next,
-                                       const xed_decoded_inst_t *cmp)
+                                       const xed_decoded_inst_t *cmp,
+                                       struct partners *with)
 {
     if (xed_decoded_inst_get_iclass(cmp) != XED_ICLASS_CMP) {
         return false;
@@ -12499,6 +12600,7 @@ static bool cmov_be_compare_rewritable(const uint8_t *inst, size_t len,
             if (c < 0 || map[c] < 0) {
                 return false;
             }
+            partners_add(with, offset);
             before += kind != 'j' && (c == 6 || c == 7);
             after += kind != 'j' && (map[c] == 6 || map[c] == 7);
             if (kind == 'j') {
@@ -12644,7 +12746,8 @@ static bool cmov_mov_foldable(const uint8_t *inst, size_t len,
 static bool add_cmp_redundant(const uint8_t *inst, size_t len,
                               const uint8_t *branch_targets, size_t next,
                               const xed_decoded_inst_t *first,
-                              xed_decoded_inst_t *cmp_out, size_t *cmp_offset)
+                              xed_decoded_inst_t *cmp_out, size_t *cmp_offset,
+                              struct partners *with)
 {
     xed_decoded_inst_t addbuf;
     const xed_decoded_inst_t *add = first;
@@ -12666,6 +12769,7 @@ static bool add_cmp_redundant(const uint8_t *inst, size_t len,
             return false;
         }
         add = &addbuf;
+        partners_add(with, next);
         offset = next + xed_decoded_inst_get_length(&addbuf);
     } else if (xed_decoded_inst_get_iclass(first) != XED_ICLASS_ADD) {
         return false;
@@ -12782,6 +12886,7 @@ static bool add_cmp_redundant(const uint8_t *inst, size_t len,
                 return false;
             }
             ++readers;
+            partners_add(with, offset);
             if (kind == 'j') {
                 if (xed_decoded_inst_get_branch_displacement_width(&xedd) ==
                         0) {
@@ -12866,7 +12971,8 @@ static bool add_cmp_redundant(const uint8_t *inst, size_t len,
 static bool shifted_bit_foldable(const uint8_t *inst, size_t len,
                                  const uint8_t *branch_targets,
                                  size_t shift_offset,
-                                 const xed_decoded_inst_t *mov)
+                                 const xed_decoded_inst_t *mov,
+                                 struct partners *with)
 {
     if (xed_decoded_inst_get_iclass(mov) != XED_ICLASS_MOV ||
         xed_decoded_inst_number_of_memory_operands(mov) != 0 ||
@@ -12956,6 +13062,7 @@ static bool shifted_bit_foldable(const uint8_t *inst, size_t len,
         return false;
     }
     size_t end = at + xed_decoded_inst_get_length(&op);
+    partners_run(with, inst, len, shift_offset, inverted ? 3 : 2);
     return !branch_target_in(branch_targets, shift_offset, end) &&
            !reg_live_after(inst, len, end, k64) &&
            (m64 == k64 || !reg_live_after(inst, len, end, m64)) &&
@@ -13276,6 +13383,7 @@ struct stlf_store {
     xed_reg_enum_t base;        // largest enclosing register
     int64_t lo, hi;             // [disp, disp + size)
     size_t when;                // the window's instruction count at the store
+    size_t offset;              // where the store is
 };
 
 struct stlf_window {
@@ -13321,10 +13429,11 @@ static bool stlf_drains(const xed_decoded_inst_t *x)
          xed_decoded_inst_number_of_memory_operands(x) != 0);
 }
 
-// Step the window over `x`, at a branch target when `target`. True when `x`
-// is a load the window says cannot be forwarded.
+// Step the window over `x`, at `offset` and a branch target when `target`.
+// True when `x` is a load the window says cannot be forwarded, with the
+// store it spans added to `with`.
 static bool stlf_step(struct stlf_window *w, const xed_decoded_inst_t *x,
-                      bool target)
+                      size_t offset, bool target, struct partners *with)
 {
     ++w->count;
     if (target) {
@@ -13358,6 +13467,14 @@ static bool stlf_step(struct stlf_window *w, const xed_decoded_inst_t *x,
                 stall = lo < s->lo || hi > s->hi;
                 break;
             }
+        }
+    }
+
+    // Every store the load overlaps is part of what it waits on.
+    for (int i = 0; stall && i < w->n; ++i) {
+        const struct stlf_store *s = &w->st[i];
+        if (s->base == base && s->lo < hi && lo < s->hi) {
+            partners_add(with, s->offset);
         }
     }
 
@@ -13399,6 +13516,7 @@ static bool stlf_step(struct stlf_window *w, const xed_decoded_inst_t *x,
             w->st[w->n].lo = lo;
             w->st[w->n].hi = hi;
             w->st[w->n].when = w->count;
+            w->st[w->n].offset = offset;
             ++w->n;
         }
     }
@@ -14407,7 +14525,8 @@ static bool apx_ndd_op_consumes_copy(const uint8_t *inst, size_t len,
 static bool mov_op_foldable_to_apx_ndd(const uint8_t *inst, size_t len,
                                        const uint8_t *branch_targets,
                                        size_t op_offset,
-                                       const xed_decoded_inst_t *mov)
+                                       const xed_decoded_inst_t *mov,
+                                       struct partners *with)
 {
     if (xed_decoded_inst_get_iclass(mov) != XED_ICLASS_MOV ||
         xed_decoded_inst_get_immediate_width_bits(mov) != 0) {
@@ -14478,6 +14597,7 @@ static bool mov_op_foldable_to_apx_ndd(const uint8_t *inst, size_t len,
         size_t after = cur + xed_decoded_inst_get_length(&op);
         if (apx_ndd_op_consumes_copy(inst, len, after, &op, dst, dst_enc,
                                      width, load_head)) {
+            partners_add(with, cur);
             return !branch_target_in(branch_targets, op_offset, after);
         }
         if (!apx_ndd_gap_independent(&op, dst_enc, src_enc)) {
@@ -15093,7 +15213,8 @@ static bool popcnt_false_dep(const xed_decoded_inst_t *xedd,
 
 static bool bsf_false_dep(const xed_decoded_inst_t *xedd,
                           const struct dep_history *history,
-                          const uint8_t *inst, size_t len, size_t next)
+                          const uint8_t *inst, size_t len, size_t next,
+                          struct partners *with)
 {
     xed_iclass_enum_t ic = xed_decoded_inst_get_iclass(xedd);
     if ((ic != XED_ICLASS_BSF && ic != XED_ICLASS_BSR) ||
@@ -15140,6 +15261,10 @@ static bool bsf_false_dep(const xed_decoded_inst_t *xedd,
         }
         size_t end = off + xed_decoded_inst_get_length(&x);
         xed_iclass_enum_t xc = xed_decoded_inst_get_iclass(&x);
+        if (xc == XED_ICLASS_CMOVZ || xc == XED_ICLASS_JZ ||
+            xc == XED_ICLASS_JNZ) {
+            partners_add(with, off);    // what handles the zero case
+        }
         if (xc == XED_ICLASS_CMOVZ) {
             xed_reg_enum_t cd = xed_decoded_inst_get_reg(&x, XED_OPERAND_REG0);
             if (xed_get_largest_enclosing_register(cd) != parent ||
@@ -16122,6 +16247,7 @@ static bool vecop_takes_memory_source(const xed_decoded_inst_t *consumer,
 struct const_map {
     bool known[CONST_SLOTS];
     uint64_t value[CONST_SLOTS];
+    size_t at[CONST_SLOTS];             // the MOV that loaded it
 };
 
 // The 16 architectural GPRs, or -1 for anything else.
@@ -16185,7 +16311,8 @@ enum const_verdict {
 static enum const_verdict const_remat_step(struct const_map *map,
                                            const uint8_t *branch_targets,
                                            size_t offset, size_t next,
-                                           const xed_decoded_inst_t *d)
+                                           const xed_decoded_inst_t *d,
+                                           size_t *source)
 {
     if (branch_target_in(branch_targets, offset, next)) {
         memset(map, 0, sizeof(*map));   // another path reaches here
@@ -16201,6 +16328,7 @@ static enum const_verdict const_remat_step(struct const_map *map,
             }
             if (i == slot) {
                 verdict = CONST_DEAD;   // the stronger claim wins outright
+                *source = map->at[i];
                 break;
             }
             // Zero is the shipped "suboptimal MOV zero" finding, whose XOR
@@ -16210,6 +16338,7 @@ static enum const_verdict const_remat_step(struct const_map *map,
             // the copy arm defers.
             if (value != 0) {
                 verdict = CONST_COPYABLE;
+                *source = map->at[i];
             }
         }
     }
@@ -16229,6 +16358,7 @@ static enum const_verdict const_remat_step(struct const_map *map,
     if (slot >= 0) {
         map->known[slot] = true;
         map->value[slot] = value;
+        map->at[slot] = offset;
     }
 
     switch (xed_decoded_inst_get_category(d)) {
@@ -16879,7 +17009,7 @@ static enum frame_verdict frame_step(struct frame_table *t,
                                      const uint8_t *branch_targets,
                                      bool entry, size_t offset, size_t next,
                                      const xed_decoded_inst_t *d,
-                                     size_t *dead_offset)
+                                     size_t *source)
 {
     if (entry) {
         frame_table_reset(t);
@@ -16911,6 +17041,7 @@ static enum frame_verdict frame_step(struct frame_table *t,
                 // stored from it at the full width. A 32-bit store says
                 // nothing of bits 63:32, which the load would zero.
                 verdict = FRAME_VERDICT_HELD;
+                *source = r->offset;
                 break;
             }
             if (nearest == NULL || r->offset > nearest->offset) {
@@ -16926,6 +17057,7 @@ static enum frame_verdict frame_step(struct frame_table *t,
         if (verdict == FRAME_VERDICT_NONE && nearest != NULL) {
             verdict = nearest->store ? FRAME_VERDICT_FORWARD
                                      : FRAME_VERDICT_RELOAD;
+            *source = nearest->offset;
         }
         // Stored from an XMM register: MOVD/MOVQ rD, xmm moves the same
         // bits and touches no memory. Its worth is the store-to-load round
@@ -16938,6 +17070,7 @@ static enum frame_verdict frame_step(struct frame_table *t,
             if (frame_xmm_transfer_length(x->family, data, x->data, width) <=
                 xed_decoded_inst_get_length(d)) {
                 verdict = FRAME_VERDICT_BITCAST;
+                *source = x->offset;
             }
         }
     }
@@ -16956,6 +17089,7 @@ static enum frame_verdict frame_step(struct frame_table *t,
                                       xdata, width) <=
                 xed_decoded_inst_get_length(d)) {
             verdict = FRAME_VERDICT_BITCAST;
+            *source = r->offset;
         }
     }
 
@@ -16973,13 +17107,16 @@ static enum frame_verdict frame_step(struct frame_table *t,
         bool gpr = frame_gpr_move(t, d, &store, &base, &disp, &width, &data);
         uint64_t value;
         if (r != NULL && r->unread) {
-            *dead_offset = r->offset;
+            *source = r->offset;
             verdict = FRAME_VERDICT_DEAD_STORE;
         } else if ((r != NULL && r->held && gpr && r->data == data) ||
                    (l != NULL && l->held && gpr && l->data == data) ||
                    (r != NULL && r->constant &&
                     frame_store_constant(d, swidth, &value) &&
                     r->value == value)) {
+            bool by_load = l != NULL && l->held && gpr && l->data == data &&
+                !(r != NULL && r->held && gpr && r->data == data);
+            *source = by_load ? l->offset : r->offset;
             // Putting back what is already there is a no-op on every path
             // that reaches it, so unlike the dead store this needs no
             // overwrite and survives a branch. The bytes are what is
@@ -17809,6 +17946,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
     // when it is adjacent to the current instruction.
     xed_decoded_inst_t prev;
     bool have_prev = false;
+    size_t prev_offset = 0;
 
     // Instructions decoded between the last Go stack-bound compare and this
     // one, saturating above the window (see is_go_stack_bound_check).
@@ -17928,12 +18066,14 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // spans the stores made just before it. The window steps over every
         // instruction, here ahead of any `continue`, whether or not the
         // class is enabled. See stlf_step.
-        if (stlf_step(&stlf, &xedd,
-                      branch_target_in(branch_targets, offset, offset + 1)) &&
+        struct partners stlf_store = {0};
+        if (stlf_step(&stlf, &xedd, offset,
+                      branch_target_in(branch_targets, offset, offset + 1),
+                      &stlf_store) &&
             (classes & X86LINT_CLASS_ADVISORY) != 0 &&
             reached_at(reached, offset)) {
-            emit_finding(&sink, "store-forwarding stall", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "store-forwarding stall", offset, &xedd,
+                inst + offset, &stlf_store);
             ++errors;
         }
 
@@ -17980,6 +18120,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                 flags_live_after(inst, len, next, checks[i].flag_concerns)) {
                 continue;
             }
+            // The predecessor, when only its zero-extension admits the
+            // row: then the rewrite relies on it.
+            struct partners *table_with = NULL;
+            struct partners escape_prev = partners_one(prev_offset);
             if (checks[i].reg_concern != NULL) {
                 xed_reg_enum_t reg64 = checks[i].reg_concern(&xedd);
                 // Suppress only when the disturbed upper half is read
@@ -17992,14 +18136,18 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                 // branch targeting this instruction -- arriving with unknown
                 // upper bits -- cancels it.
                 if (reg64 != XED_REG_INVALID &&
-                    reg_upper32_live_after(inst, len, next, reg64) &&
-                    !(checks[i].reg_zx_escape && have_prev &&
-                      writes_zero_extended_32(&prev, reg64) &&
-                      !branch_target_in(branch_targets, offset, offset + 1))) {
-                    continue;
+                    reg_upper32_live_after(inst, len, next, reg64)) {
+                    if (!(checks[i].reg_zx_escape && have_prev &&
+                          writes_zero_extended_32(&prev, reg64) &&
+                          !branch_target_in(branch_targets, offset,
+                                            offset + 1))) {
+                        continue;
+                    }
+                    table_with = &escape_prev;
                 }
             }
-            emit_finding(&sink, checks[i].name, offset, &xedd, inst + offset);
+            emit_finding_with(&sink, checks[i].name, offset, &xedd,
+                inst + offset, table_with);
             ++errors;
             if (checks[i].deletes_instruction) {
                 break;   // nothing below can improve on deleting it
@@ -18026,8 +18174,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             reached_at(reached, offset) &&
             undefined_flag_read(inst, len, branch_targets, next, &xedd,
                                 &flag_reader, &flag_reader_offset)) {
-            emit_finding(&sink, "undefined flag read", flag_reader_offset,
-                &flag_reader, inst + flag_reader_offset);
+            struct partners with = partners_one(offset);
+            emit_finding_with(&sink, "undefined flag read",
+                flag_reader_offset, &flag_reader, inst + flag_reader_offset,
+                &with);
             ++errors;
         }
         if (is_go_stack_bound_check(&xedd)) {
@@ -18055,11 +18205,14 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // See zeroed_test_condition_constant.
         xed_decoded_inst_t zeroed_test;
         size_t zeroed_test_offset = 0;
+        struct partners zeroed_with = partners_one(offset);
         bool zeroed_condition = zeroed_test_condition_constant(inst, len,
-            branch_targets, next, &xedd, &zeroed_test, &zeroed_test_offset);
+            branch_targets, next, &xedd, &zeroed_test, &zeroed_test_offset,
+            &zeroed_with);
         if (zeroed_condition) {
-            emit_finding(&sink, "constant condition after zeroing",
-                zeroed_test_offset, &zeroed_test, inst + zeroed_test_offset);
+            emit_finding_with(&sink, "constant condition after zeroing",
+                zeroed_test_offset, &zeroed_test, inst + zeroed_test_offset,
+                &zeroed_with);
             ++errors;
         }
 
@@ -18069,10 +18222,13 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // Reported at the compare. See movimm_condition_constant.
         xed_decoded_inst_t const_cmp;
         size_t const_cmp_offset;
+        struct partners const_with = partners_one(offset);
         if (movimm_condition_constant(inst, len, branch_targets, next, &xedd,
-                                      &const_cmp, &const_cmp_offset)) {
-            emit_finding(&sink, "constant condition after immediate",
-                const_cmp_offset, &const_cmp, inst + const_cmp_offset);
+                                      &const_cmp, &const_cmp_offset,
+                                      &const_with)) {
+            emit_finding_with(&sink, "constant condition after immediate",
+                const_cmp_offset, &const_cmp, inst + const_cmp_offset,
+                &const_with);
             ++errors;
         }
 
@@ -18082,9 +18238,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
               zeroed_test_offset == redundant_test_offset) &&
             !dead_compare_reported(inst, len, &redundant_test,
                                    redundant_test_offset)) {
-            emit_finding(&sink, "redundant TEST after flags",
+            struct partners with = partners_one(offset);
+            emit_finding_with(&sink, "redundant TEST after flags",
                 redundant_test_offset, &redundant_test,
-                inst + redundant_test_offset);
+                inst + redundant_test_offset, &with);
             ++errors;
         }
 
@@ -18097,9 +18254,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                                  &redundant_test, &redundant_test_offset) &&
             !dead_compare_reported(inst, len, &redundant_test,
                                    redundant_test_offset)) {
-            emit_finding(&sink, "redundant TEST after shift",
+            struct partners with = partners_one(offset);
+            emit_finding_with(&sink, "redundant TEST after shift",
                 redundant_test_offset, &redundant_test,
-                inst + redundant_test_offset);
+                inst + redundant_test_offset, &with);
             ++errors;
         }
 
@@ -18121,17 +18279,21 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // the compare, the instruction that moves. See compare_branch_split.
         if (offset != deleted_at &&
             compare_branch_split(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "split compare/branch pair", offset, &xedd,
-                inst + offset);
+            struct partners with = {0};
+            partners_run(&with, inst, len, next, 2);
+            emit_finding_with(&sink, "split compare/branch pair", offset,
+                &xedd, inst + offset, &with);
             ++errors;
         }
 
         // Multi-instruction peephole: SHR whose result is only compared with
         // constants that SAR would turn into imm8s. Reported at the shift.
         // See shr_compare_sar.
-        if (shr_compare_sar(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "oversized CMP after SHR", offset, &xedd,
-                inst + offset);
+        struct partners sar_with = {0};
+        if (shr_compare_sar(inst, len, branch_targets, next, &xedd,
+                            &sar_with)) {
+            emit_finding_with(&sink, "oversized CMP after SHR", offset, &xedd,
+                inst + offset, &sar_with);
             ++errors;
         }
 
@@ -18139,9 +18301,12 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // the next instruction's memory operand, leaving reg dead. Reported
         // against the lea (at `offset`), the removable instruction. See
         // lea_foldable_into_memop.
+        // The partner of every window below that is a fixed pair: the next
+        // instruction.
+        const struct partners pair = partners_one(next);
         if (lea_foldable_into_memop(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "LEA foldable into memory", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "LEA foldable into memory", offset,
+                &xedd, inst + offset, &pair);
             ++errors;
         }
 
@@ -18153,8 +18318,13 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         if (add_foldable_into_memop(inst, len, branch_targets, next, &xedd,
                                     offset, have_prev ? &prev : NULL,
                                     extensions, &memop_fold_name)) {
-            emit_finding(&sink, memop_fold_name, offset, &xedd,
-                inst + offset);
+            // The OR arm rests on its predecessor's zero-extension.
+            struct partners with = pair;
+            if (strcmp(memop_fold_name, "OR foldable into memory") == 0) {
+                partners_add(&with, prev_offset);
+            }
+            emit_finding_with(&sink, memop_fold_name, offset, &xedd,
+                inst + offset, &with);
             ++errors;
         }
 
@@ -18164,8 +18334,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // written. See add_foldable_into_lea.
         if (add_foldable_into_lea(inst, len, tprops, branch_targets, next,
                                   &xedd)) {
-            emit_finding(&sink, "ADD foldable into LEA", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "ADD foldable into LEA", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18173,8 +18343,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // next instruction's immediate, leaving reg dead. Reported against the
         // mov (at `offset`), the removable instruction. See mov_const_foldable.
         if (mov_const_foldable(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "MOV constant foldable", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "MOV constant foldable", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18185,8 +18355,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // load_foldable_into_vecop.
         if (load_foldable_into_vecop(inst, len, branch_targets, next, &xedd,
                                      NULL)) {
-            emit_finding(&sink, "load foldable into vector op", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "load foldable into vector op", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18196,25 +18366,29 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // load_foldable_into_commuted_vecop.
         if (load_foldable_into_commuted_vecop(inst, len, branch_targets, next,
                                               &xedd, NULL)) {
-            emit_finding(&sink, "load foldable into commuted vector op",
-                offset, &xedd, inst + offset);
+            emit_finding_with(&sink, "load foldable into commuted vector op", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
         // Stateful check: a constant this register, or another, already
         // holds. Reported against the mov, which the rewrite either deletes
         // or turns into a copy. See const_remat_step.
+        size_t const_source = 0;
         switch (const_remat_step(&const_map, branch_targets, offset, next,
-                                 &xedd)) {
-        case CONST_DEAD:
-            emit_finding(&sink, "redundant MOV constant", offset, &xedd,
-                inst + offset);
+                                 &xedd, &const_source)) {
+        case CONST_DEAD: {
+            struct partners with = partners_one(const_source);
+            emit_finding_with(&sink, "redundant MOV constant", offset, &xedd,
+                inst + offset, &with);
             ++errors;
             break;
+        }
         case CONST_COPYABLE:
             if ((tprops & TARGET_MOVE_ELIM) != 0) {
-                emit_finding(&sink, "rematerialized constant", offset, &xedd,
-                    inst + offset);
+                struct partners with = partners_one(const_source);
+                emit_finding_with(&sink, "rematerialized constant", offset,
+                    &xedd, inst + offset, &with);
                 ++errors;
             }
             break;
@@ -18239,32 +18413,38 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                 frame_entry = true;
             }
         }
-        size_t frame_dead = 0;
-        switch (frame_step(&frame_table, branch_targets, frame_entry, offset,
-                           next, &xedd, &frame_dead)) {
+        // The earlier access each verdict rests on: the load or store whose
+        // value is still held, or for the dead store, the store itself.
+        size_t frame_source = 0;
+        enum frame_verdict frame_verdict = frame_step(&frame_table,
+            branch_targets, frame_entry, offset, next, &xedd, &frame_source);
+        struct partners frame_with = partners_one(frame_source);
+        switch (frame_verdict) {
         case FRAME_VERDICT_RELOAD:
-            emit_finding(&sink, "redundant reload", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "redundant reload", offset, &xedd,
+                inst + offset, &frame_with);
             ++errors;
             break;
         case FRAME_VERDICT_FORWARD:
-            emit_finding(&sink, "load of a just-stored value", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "load of a just-stored value", offset,
+                &xedd, inst + offset, &frame_with);
             ++errors;
             break;
         case FRAME_VERDICT_HELD:
-            emit_finding(&sink, "load of a value the register still holds",
-                offset, &xedd, inst + offset);
+            emit_finding_with(&sink,
+                "load of a value the register still holds", offset, &xedd,
+                inst + offset, &frame_with);
             ++errors;
             break;
         case FRAME_VERDICT_BITCAST:
-            emit_finding(&sink, "bit-cast routed through a frame slot",
-                offset, &xedd, inst + offset);
+            emit_finding_with(&sink, "bit-cast routed through a frame slot",
+                offset, &xedd, inst + offset, &frame_with);
             ++errors;
             break;
         case FRAME_VERDICT_SILENT_STORE:
-            emit_finding(&sink, "store of a value the slot already holds",
-                offset, &xedd, inst + offset);
+            emit_finding_with(&sink,
+                "store of a value the slot already holds", offset, &xedd,
+                inst + offset, &frame_with);
             ++errors;
             break;
         case FRAME_VERDICT_DEAD_STORE: {
@@ -18272,10 +18452,11 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             // table recorded where it was, and it decoded then.
             xed_decoded_inst_t dead;
             decode_init(&dead);
-            if (xed_decode(&dead, inst + frame_dead, len - frame_dead) ==
+            if (xed_decode(&dead, inst + frame_source, len - frame_source) ==
                     XED_ERROR_NONE) {
-                emit_finding(&sink, "dead store to a frame slot", frame_dead,
-                    &dead, inst + frame_dead);
+                struct partners with = partners_one(offset);
+                emit_finding_with(&sink, "dead store to a frame slot",
+                    frame_source, &dead, inst + frame_source, &with);
                 ++errors;
             }
             break;
@@ -18289,8 +18470,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // the removable instruction. See neg_foldable_into_add_sub.
         if (neg_foldable_into_add_sub(inst, len, branch_targets, next, &xedd,
                                       NULL)) {
-            emit_finding(&sink, "NEG foldable into ADD/SUB", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "NEG foldable into ADD/SUB", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18303,8 +18484,9 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             xed_decoded_inst_t ext;
             decode_init(&ext);
             if (xed_decode(&ext, inst + next, len - next) == XED_ERROR_NONE) {
-                emit_finding(&sink, "redundant zero-extension", next, &ext,
-                    inst + next);
+                struct partners with = partners_one(offset);
+                emit_finding_with(&sink, "redundant zero-extension", next,
+                    &ext, inst + next, &with);
                 ++errors;
             }
         }
@@ -18316,8 +18498,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // the removable instruction. See bitscan_default_dead.
         if ((tprops & TARGET_BITSCAN_DEP_FIXED) != 0 &&
             bitscan_default_dead(inst, len, next, &xedd)) {
-            emit_finding(&sink, "redundant bit-scan default", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "redundant bit-scan default", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18327,8 +18509,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // `offset`). See load_foldable_into_vec_transfer.
         if (load_foldable_into_vec_transfer(inst, len, branch_targets, next,
                                             &xedd, NULL)) {
-            emit_finding(&sink, "load foldable into vector transfer", offset,
-                &xedd, inst + offset);
+            emit_finding_with(&sink, "load foldable into vector transfer", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18339,8 +18521,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // See cas_fetch_op_loop.
         if (cas_fetch_op_loop(inst, len, branch_targets, offset, next,
                               &xedd, NULL)) {
-            emit_finding(&sink, "CAS loop foldable into LOCK op", offset,
-                &xedd, inst + offset);
+            struct partners with = {0};
+            partners_run(&with, inst, len, next, 3);
+            emit_finding_with(&sink, "CAS loop foldable into LOCK op", offset, &xedd,
+                inst + offset, &with);
             ++errors;
         }
 
@@ -18350,8 +18534,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // load_foldable_into_extend.
         if (load_foldable_into_extend(inst, len, branch_targets, next,
                                       &xedd)) {
-            emit_finding(&sink, "load foldable into extend", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "load foldable into extend", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18361,8 +18545,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // the removable instruction. See load_foldable_into_compare.
         if (load_foldable_into_compare(inst, len, branch_targets, next,
                                        &xedd)) {
-            emit_finding(&sink, "load foldable into compare", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "load foldable into compare", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18371,8 +18555,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // take their source from memory. Reported against the load (at
         // `offset`), the removable instruction. See load_foldable_into_alu.
         if (load_foldable_into_alu(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "load foldable into ALU", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "load foldable into ALU", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18380,11 +18564,12 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // dest -- add dest, srcB, add/sub dest, imm, or inc/dec dest -- is
         // the three-operand lea dest, [srcA + addend], saving the mov.
         // Reported against the mov (at `offset`). See mov_add_foldable_to_lea.
+        struct partners mov_add_with = {0};
         bool mov_add_lea = mov_add_foldable_to_lea(inst, len, branch_targets,
-                                                   next, &xedd);
+                                                   next, &xedd, &mov_add_with);
         if (mov_add_lea) {
-            emit_finding(&sink, "MOV+ADD foldable to LEA", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "MOV+ADD foldable to LEA", offset, &xedd,
+                inst + offset, &mov_add_with);
             ++errors;
             lea_add_at = next;
         }
@@ -18393,9 +18578,11 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // A, B dying after them, is a copy the readers do not need. Reported
         // against the mov (at `offset`), the one that disappears. See
         // mov_copy_foldable.
-        if (mov_copy_foldable(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "MOV copy foldable", offset, &xedd,
-                inst + offset);
+        struct partners copy_with = {0};
+        if (mov_copy_foldable(inst, len, branch_targets, next, &xedd,
+                              &copy_with)) {
+            emit_finding_with(&sink, "MOV copy foldable", offset, &xedd,
+                inst + offset, &copy_with);
             ++errors;
         }
 
@@ -18405,8 +18592,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // shift_pair_foldable_to_extend.
         if (shift_pair_foldable_to_extend(inst, len, branch_targets, next,
                                           &xedd)) {
-            emit_finding(&sink, "shift pair foldable into extend", offset,
-                &xedd, inst + offset);
+            emit_finding_with(&sink, "shift pair foldable into extend", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18416,8 +18603,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // cmp_one_branch_foldable.
         if (offset != deleted_at &&
             cmp_one_branch_foldable(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "suboptimal CMP one", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "suboptimal CMP one", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18426,18 +18613,20 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // Reported against the cmp (at `offset`). See cmp_128_branch_foldable.
         if (offset != deleted_at &&
             cmp_128_branch_foldable(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "oversized CMP 128", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "oversized CMP 128", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
         // Multi-instruction peephole: cmp r, X ; jcc ; ... ; sub r, X
         // subtracts twice; the SUB can take the CMP's place. Reported against
         // the cmp (at `offset`). See cmp_sub_foldable.
+        struct partners cmp_sub_with = {0};
         if (offset != deleted_at &&
-            cmp_sub_foldable(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "CMP foldable into SUB", offset, &xedd,
-                inst + offset);
+            cmp_sub_foldable(inst, len, branch_targets, next, &xedd,
+                             &cmp_sub_with)) {
+            emit_finding_with(&sink, "CMP foldable into SUB", offset, &xedd,
+                inst + offset, &cmp_sub_with);
             ++errors;
         }
 
@@ -18452,8 +18641,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             sub_cmp_redundant(inst, len, branch_targets, next, &xedd,
                               &sub_cmp, &sub_cmp_offset) &&
             !dead_compare_reported(inst, len, &sub_cmp, sub_cmp_offset)) {
-            emit_finding(&sink, "redundant CMP after SUB", sub_cmp_offset,
-                &sub_cmp, inst + sub_cmp_offset);
+            struct partners with = partners_one(offset);
+            partners_add(&with, next);
+            emit_finding_with(&sink, "redundant CMP after SUB",
+                sub_cmp_offset, &sub_cmp, inst + sub_cmp_offset, &with);
             ++errors;
             deleted_at = sub_cmp_offset;
         }
@@ -18465,11 +18656,13 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // LEA would set no carry.
         xed_decoded_inst_t add_cmp;
         size_t add_cmp_offset;
+        struct partners add_cmp_with = partners_one(offset);
         if (offset != lea_add_at &&
             add_cmp_redundant(inst, len, branch_targets, next, &xedd,
-                              &add_cmp, &add_cmp_offset)) {
-            emit_finding(&sink, "redundant CMP after ADD", add_cmp_offset,
-                &add_cmp, inst + add_cmp_offset);
+                              &add_cmp, &add_cmp_offset, &add_cmp_with)) {
+            emit_finding_with(&sink, "redundant CMP after ADD",
+                add_cmp_offset, &add_cmp, inst + add_cmp_offset,
+                &add_cmp_with);
             ++errors;
             deleted_at = add_cmp_offset;
         }
@@ -18478,9 +18671,11 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // xor, not+and, andn) is bts/btc/btr x, rcx. Reported against the
         // mov (at `offset`), the first instruction that goes. See
         // shifted_bit_foldable.
-        if (shifted_bit_foldable(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "missing BTS/BTR/BTC", offset, &xedd,
-                inst + offset);
+        struct partners bit_with = {0};
+        if (shifted_bit_foldable(inst, len, branch_targets, next, &xedd,
+                                 &bit_with)) {
+            emit_finding_with(&sink, "missing BTS/BTR/BTC", offset, &xedd,
+                inst + offset, &bit_with);
             ++errors;
         }
 
@@ -18490,8 +18685,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // shr_extension_foldable.
         if (offset != deleted_at &&
             shr_extension_foldable(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "SHR+zero-extension foldable", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "SHR+zero-extension foldable", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
             deleted_at = next;
         }
@@ -18501,8 +18696,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // and_movzx_foldable.
         if (offset != deleted_at &&
             and_movzx_foldable(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "AND+MOVZX foldable", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "AND+MOVZX foldable", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
             deleted_at = next;
         }
@@ -18512,8 +18707,9 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // which goes. See repeated_jcc.
         if (offset != deleted_at && have_prev &&
             repeated_jcc(&prev, &xedd, branch_targets, offset)) {
-            emit_finding(&sink, "repeated conditional branch", offset, &xedd,
-                inst + offset);
+            struct partners with = partners_one(prev_offset);
+            emit_finding_with(&sink, "repeated conditional branch", offset, &xedd,
+                inst + offset, &with);
             ++errors;
         }
 
@@ -18521,8 +18717,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // the flags read is test b, X. Reported against the mov (at
         // `offset`), which goes. See mov_and_test_foldable.
         if (mov_and_test_foldable(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "MOV+AND foldable to TEST", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "MOV+AND foldable to TEST", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18530,11 +18726,12 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // SETBE/SETA, two uops on many cores, can be swapped (or take C+1)
         // so its readers ask B/AE instead. Reported against the cmp (at `offset`). See
         // cmov_be_compare_rewritable.
+        struct partners be_with = {0};
         if (offset != deleted_at &&
             cmov_be_compare_rewritable(inst, len, branch_targets, next,
-                                       &xedd)) {
-            emit_finding(&sink, "suboptimal BE/A compare", offset,
-                &xedd, inst + offset);
+                                       &xedd, &be_with)) {
+            emit_finding_with(&sink, "suboptimal BE/A compare", offset,
+                &xedd, inst + offset, &be_with);
             ++errors;
         }
 
@@ -18542,8 +18739,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // cmovncc a, b. Reported against the cmov (at `offset`), which
         // changes; the mov goes. See cmov_mov_foldable.
         if (cmov_mov_foldable(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "CMOV+MOV foldable", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "CMOV+MOV foldable", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18552,8 +18749,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // Reported against the setcc (at `offset`). See redundant_test_after_setcc.
         if (redundant_test_after_setcc(inst, len, branch_targets, next,
                                        &xedd)) {
-            emit_finding(&sink, "redundant TEST after SETcc", offset, &xedd,
-                inst + offset);
+            struct partners with = {0};
+            partners_run(&with, inst, len, next, 2);
+            emit_finding_with(&sink, "redundant TEST after SETcc", offset, &xedd,
+                inst + offset, &with);
             ++errors;
         }
 
@@ -18564,8 +18763,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         xed_decoded_inst_t inverting_xor;
         if (setcc_xor_one_invertible(inst, len, branch_targets, next, &xedd,
                                      &inverting_xor)) {
-            emit_finding(&sink, "suboptimal SETcc inversion", offset, &xedd,
-                inst + offset);
+            emit_finding_with(&sink, "suboptimal SETcc inversion", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18580,8 +18779,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             setcc_add_carry_foldable(inst, len, branch_targets, next, &xedd,
                                      upper_zero_here, &carry_movzx);
         if (carry_fold) {
-            emit_finding(&sink, "SETcc+ADD foldable to ADC/SBB", offset, &xedd,
-                inst + offset);
+            struct partners with = {0};
+            partners_run(&with, inst, len, next, carry_movzx != SIZE_MAX ? 2 : 1);
+            emit_finding_with(&sink, "SETcc+ADD foldable to ADC/SBB", offset, &xedd,
+                inst + offset, &with);
             ++errors;
             if (carry_movzx != SIZE_MAX) {
                 deleted_at = carry_movzx;
@@ -18609,12 +18810,13 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             if ((extensions & X86LINT_EXT_APX) != 0) {
                 // The zero-upper form replaces the pair in place, so under
                 // APX this is a verified rewrite rather than advice.
-                emit_finding(&sink, "missing APX SETZU", offset, &xedd,
-                    inst + offset);
+                emit_finding_with(&sink, "missing APX SETZU", offset, &xedd,
+                    inst + offset, &pair);
                 ++errors;
             } else if ((classes & X86LINT_CLASS_ADVISORY) != 0) {
-                emit_finding(&sink, "suboptimal SETcc zero-extension", next,
-                    &widen_movzx, inst + next);
+                struct partners with = partners_one(offset);
+                emit_finding_with(&sink, "suboptimal SETcc zero-extension",
+                    next, &widen_movzx, inst + next, &with);
                 ++errors;
             }
         }
@@ -18631,7 +18833,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
             (classes & X86LINT_CLASS_ADVISORY) != 0 &&
             mov_shl_not_and_foldable_to_bzhi(inst, len, branch_targets, next,
                                              &xedd, &not_offset)) {
-            emit_finding(&sink, "missing BZHI", offset, &xedd, inst + offset);
+            struct partners with = {0};
+            partners_run(&with, inst, len, next, 3);
+            emit_finding_with(&sink, "missing BZHI", offset, &xedd,
+                inst + offset, &with);
             ++errors;
             bzhi_not_offset = not_offset;
         }
@@ -18643,7 +18848,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         if ((extensions & X86LINT_EXT_BMI1) != 0 &&
             offset != bzhi_not_offset &&
             not_and_foldable_to_andn(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "missing ANDN", offset, &xedd, inst + offset);
+            emit_finding_with(&sink, "missing ANDN", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18653,7 +18859,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // lea_and_foldable_to_blsr.
         if ((extensions & X86LINT_EXT_BMI1) != 0 &&
             lea_and_foldable_to_blsr(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "missing BLSR", offset, &xedd, inst + offset);
+            emit_finding_with(&sink, "missing BLSR", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18664,7 +18871,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         if ((extensions & X86LINT_EXT_BMI1) != 0 &&
             lea_xor_foldable_to_blsmsk(inst, len, branch_targets, next,
                                        &xedd)) {
-            emit_finding(&sink, "missing BLSMSK", offset, &xedd, inst + offset);
+            emit_finding_with(&sink, "missing BLSMSK", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18672,10 +18880,14 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // mov rY, rX ; neg rY ; and rY, rX collapses to one blsi rY, rX.
         // Reported against the MOV (at `offset`), where the replacement
         // lands. See mov_neg_and_foldable_to_blsi.
+        struct partners ndd_with = {0};
         if ((extensions & X86LINT_EXT_BMI1) != 0 &&
             mov_neg_and_foldable_to_blsi(inst, len, branch_targets, next,
                                          &xedd)) {
-            emit_finding(&sink, "missing BLSI", offset, &xedd, inst + offset);
+            struct partners with = {0};
+            partners_run(&with, inst, len, next, 2);
+            emit_finding_with(&sink, "missing BLSI", offset, &xedd,
+                inst + offset, &with);
             ++errors;
         }
         // Multi-instruction peephole, only when the caller enabled APX:
@@ -18690,9 +18902,9 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // mov_op_foldable_to_apx_ndd.
         else if ((extensions & X86LINT_EXT_APX) != 0 &&
             mov_op_foldable_to_apx_ndd(inst, len, branch_targets, next,
-                                       &xedd)) {
-            emit_finding(&sink, "missing APX NDD", offset, &xedd,
-                inst + offset);
+                                       &xedd, &ndd_with)) {
+            emit_finding_with(&sink, "missing APX NDD", offset, &xedd,
+                inst + offset, &ndd_with);
             ++errors;
         }
 
@@ -18702,7 +18914,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // lands. See mul_foldable_to_mulx.
         if ((extensions & X86LINT_EXT_BMI2) != 0 &&
             mul_foldable_to_mulx(inst, len, branch_targets, next, &xedd)) {
-            emit_finding(&sink, "missing MULX", offset, &xedd, inst + offset);
+            emit_finding_with(&sink, "missing MULX", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18713,7 +18926,8 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         if ((extensions & X86LINT_EXT_MOVBE) != 0 &&
             mov_bswap_foldable_to_movbe(inst, len, branch_targets, next,
                                         &xedd)) {
-            emit_finding(&sink, "missing MOVBE", offset, &xedd, inst + offset);
+            emit_finding_with(&sink, "missing MOVBE", offset, &xedd,
+                inst + offset, &pair);
             ++errors;
         }
 
@@ -18736,8 +18950,9 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // instruction. See redundant_reextension.
         if (have_prev && redundant_reextension(&prev, &xedd) &&
             !branch_target_in(branch_targets, offset, offset + 1)) {
-            emit_finding(&sink, "redundant re-extension", offset, &xedd,
-                inst + offset);
+            struct partners with = partners_one(prev_offset);
+            emit_finding_with(&sink, "redundant re-extension", offset, &xedd,
+                inst + offset, &with);
             ++errors;
         }
 
@@ -18759,9 +18974,10 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         // The bit scans keep their destination on a zero source, a true
         // input on every core; where the code visibly replaces the zero
         // case, a zero idiom first removes it. See bsf_false_dep.
-        if (bsf_false_dep(&xedd, &dep_history, inst, len, next)) {
-            emit_finding(&sink, "missing BSF/BSR dependency break", offset,
-                &xedd, inst + offset);
+        struct partners bsf_with = {0};
+        if (bsf_false_dep(&xedd, &dep_history, inst, len, next, &bsf_with)) {
+            emit_finding_with(&sink, "missing BSF/BSR dependency break",
+                offset, &xedd, inst + offset, &bsf_with);
             ++errors;
         }
 
@@ -18891,6 +19107,7 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
 
         prev = xedd;
         have_prev = true;
+        prev_offset = offset;
         dep_history_push(&dep_history, &xedd);
         xmm_zero_leave(&xmm_zero, &xedd, offset, next, len);
         offset = next;

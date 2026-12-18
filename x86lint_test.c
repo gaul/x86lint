@@ -70,6 +70,45 @@ do { \
     assert(_result); \
 } while (0)
 
+// The findings of the last count_findings_full scan, with their partners,
+// for the window assertions (ASSERT_PARTNERS) to read back. Every finding
+// of every fixture passes through partners_check_cb, which also holds each
+// partner list to the contract x86lint_finding_fn states: increasing,
+// inside the buffer, and never the reported instruction itself.
+#define LOGGED_MAX 64
+static struct {
+    size_t len;             // the scanned buffer's length
+    size_t n;
+    const char *name[LOGGED_MAX];
+    uint64_t vaddr[LOGGED_MAX];
+    size_t npartners[LOGGED_MAX];
+    uint64_t partners[LOGGED_MAX][X86LINT_MAX_PARTNERS];
+} logged;
+
+static void partners_check_cb(void *ctx, const char *name, uint64_t vaddr,
+                              const xed_decoded_inst_t *xedd,
+                              const uint8_t *bytes, const uint64_t *partners,
+                              size_t npartners)
+{
+    (void) ctx;
+    (void) xedd;
+    (void) bytes;
+    assert(npartners <= X86LINT_MAX_PARTNERS);
+    for (size_t k = 0; k < npartners; ++k) {
+        assert(partners[k] < logged.len);
+        assert(partners[k] != vaddr);
+        assert(k == 0 || partners[k - 1] < partners[k]);
+    }
+    if (logged.n < LOGGED_MAX) {
+        logged.name[logged.n] = name;
+        logged.vaddr[logged.n] = vaddr;
+        logged.npartners[logged.n] = npartners;
+        memcpy(logged.partners[logged.n], partners,
+               npartners * sizeof(partners[0]));
+        ++logged.n;
+    }
+}
+
 // Runs check_instructions(inst, len) with stdout captured to a memory
 // buffer so we can count per-category findings rather than just the total.
 // Returns the number of `name at offset:` reports (i.e., findings produced
@@ -91,8 +130,10 @@ static int count_findings_full(const uint8_t *inst, size_t len,
     stdout = mem;
     // verbose=true so each finding prints its "<name> at offset:" line into
     // the captured buffer for the per-category count below.
+    logged.len = len;
+    logged.n = 0;
     int total = check_instructions(inst, len, 0, true, NULL, extensions,
-        target, classes, NULL, NULL);
+        target, classes, partners_check_cb, NULL);
     fflush(mem);
     stdout = saved;
     fclose(mem);
@@ -12636,8 +12677,11 @@ struct finding_log {
 
 static void finding_log_cb(void *ctx, const char *name, uint64_t vaddr,
                            const xed_decoded_inst_t *xedd,
-                           const uint8_t *bytes)
+                           const uint8_t *bytes, const uint64_t *partners,
+                           size_t npartners)
 {
+    (void) partners;
+    (void) npartners;
     struct finding_log *log = ctx;
     assert(log->count < sizeof(log->vaddr) / sizeof(log->vaddr[0]));
     log->vaddr[log->count] = vaddr;
@@ -12695,6 +12739,197 @@ static void finding_callback_test(void)
     // A NULL callback leaves the scan exactly as it was.
     assert(check_instructions(inst, sizeof(inst), 0x1000, false, NULL, 0,
         X86LINT_TARGET_GENERIC, X86LINT_CLASS_REWRITE, NULL, NULL) == 3);
+}
+
+// Scan `fixture` with every class enabled and assert that `name` was
+// reported once, at offset `at`, with exactly the partners listed after it
+// (offsets, increasing; none for a single-instruction finding).
+#define ASSERT_PARTNERS(fixture, name, at, ...) \
+    assert_partners(fixture, sizeof(fixture), name, at, \
+                    (const long[]){__VA_ARGS__ __VA_OPT__(,) -1}, __LINE__)
+
+static void assert_partners(const uint8_t *inst, size_t len, const char *name,
+                            uint64_t at, const long *want, int line)
+{
+    int total;
+    int count = count_findings_all_classes(inst, len, name, &total, 0);
+    if (count != 1) {
+        fprintf(stderr, "%s:%d: %d \"%s\" findings, not 1\n", __FILE__,
+                line, count, name);
+    }
+    assert(count == 1);
+    size_t k = 0;
+    while (k < logged.n && strcmp(logged.name[k], name) != 0) {
+        ++k;
+    }
+    assert(k < logged.n);
+    bool ok = logged.vaddr[k] == at;
+    size_t n = 0;
+    while (want[n] >= 0) {
+        ok = ok && n < logged.npartners[k] &&
+            logged.partners[k][n] == (uint64_t) want[n];
+        ++n;
+    }
+    ok = ok && n == logged.npartners[k];
+    if (!ok) {
+        fprintf(stderr, "%s:%d: \"%s\" at %lu with partners", __FILE__, line,
+                name, (unsigned long) logged.vaddr[k]);
+        for (size_t j = 0; j < logged.npartners[k]; ++j) {
+            fprintf(stderr, " %lu", (unsigned long) logged.partners[k][j]);
+        }
+        fprintf(stderr, "\n");
+    }
+    assert(ok);
+}
+
+// Each shape of window reports the rest of itself: the adjacent partner of
+// a pair, a fixed run, the readers a compare rewrite re-spells, the
+// earlier access a frame or constant claim rests on, the producer of a
+// finding reported further down, and the predecessor a backward check
+// leans on. A single-instruction finding has none.
+static void finding_partners_test(void)
+{
+    static const uint8_t push_imm[] = {
+        0x68, 0x01, 0x00, 0x00, 0x00,  // push 0x1
+    };
+    ASSERT_PARTNERS(push_imm, "oversized immediate", 0);
+
+    static const uint8_t lea_fold[] = {
+        0x48, 0x8D, 0x04, 0xB7,  // 0: lea rax, [rdi+rsi*4]
+        0x48, 0x8B, 0x00,        // 4: mov rax, [rax]
+    };
+    ASSERT_PARTNERS(lea_fold, "LEA foldable into memory", 0, 4);
+
+    // Reported at the extension, the producer before it.
+    static const uint8_t shr_movzx[] = {
+        0xC1, 0xEA, 0x18,  // 0: shr edx, 24
+        0x0F, 0xB6, 0xD2,  // 3: movzx edx, dl
+        0xC3,              // ret
+    };
+    ASSERT_PARTNERS(shr_movzx, "redundant zero-extension", 3, 0);
+
+    static const uint8_t cas_or[] = {
+        0x8B, 0x07,                    // 0: mov eax, [rdi]
+        0x89, 0xC1,                    // 2: L: mov ecx, eax
+        0x83, 0xC9, 0x01,              // 4: or ecx, 1
+        0xF0, 0x0F, 0xB1, 0x0F,        // 7: lock cmpxchg [rdi], ecx
+        0x75, 0xF5,                    // 11: jne L
+        0x89, 0xD0,                    // mov eax, edx
+        0x89, 0xD1,                    // mov ecx, edx
+        0xC3,                          // ret
+    };
+    ASSERT_PARTNERS(cas_or, "CAS loop foldable into LOCK op", 2, 4, 7, 11);
+
+    static const uint8_t split[] = {
+        0x39, 0xD8,  // 0: cmp eax, ebx
+        0x89, 0xF2,  // 2: mov edx, esi
+        0x74, 0x01,  // 4: jz +1
+        0xC3,        // ret
+        0xC3,        // ret
+    };
+    ASSERT_PARTNERS(split, "split compare/branch pair", 0, 2, 4);
+
+    // Both readers change their condition.
+    static const uint8_t be_two[] = {
+        0x4C, 0x39, 0xEB,                    // 0: cmp rbx, r13
+        0x49, 0x0F, 0x47, 0xDD,              // 3: cmova rbx, r13
+        0x0F, 0x97, 0xC0,                    // 7: seta al
+        0xC3,
+    };
+    ASSERT_PARTNERS(be_two, "suboptimal BE/A compare", 0, 3, 7);
+
+    static const uint8_t add_cmp[] = {
+        0x48, 0x83, 0xC0, 0x02,              // 0: add rax, 2
+        0x48, 0x83, 0xF8, 0x02,              // 4: cmp rax, 2
+        0x73, 0x02,                          // 8: jae 12
+        0x31, 0xC0,                          // 10: xor eax, eax
+        0xC3,
+    };
+    ASSERT_PARTNERS(add_cmp, "redundant CMP after ADD", 4, 0, 8);
+
+    static const uint8_t shr_sar[] = {
+        0x48, 0xC1, 0xEB, 0x2F,              // 0: shr rbx, 47
+        0x81, 0xFB, 0xFC, 0xFF, 0x01, 0x00,  // 4: cmp ebx, 0x1fffc
+        0x75, 0x06,                          // jne +6
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+        0xBB, 0x01, 0x00, 0x00, 0x00,        // mov ebx, 1
+        0xC3,                                // ret
+    };
+    ASSERT_PARTNERS(shr_sar, "oversized CMP after SHR", 0, 4);
+
+    // The reader re-spelled; the MOV that kills ecx afterwards is not.
+    static const uint8_t copy[] = {
+        0x89, 0xD1,        // 0: mov ecx, edx
+        0x85, 0xC9,        // 2: test ecx, ecx
+        0x89, 0xD1,        // 4: mov ecx, edx
+    };
+    ASSERT_PARTNERS(copy, "MOV copy foldable", 0, 2);
+
+    // Reported at the TEST: the zeroing before it, the branch it decides.
+    static const uint8_t zeroed[] = {
+        0x31, 0xC9,              // 0: xor ecx, ecx
+        0x48, 0x85, 0xC9,        // 2: test rcx, rcx
+        0x74, 0x01,              // 5: je +1
+        0xC3, 0xC3,              // ret ; ret
+    };
+    ASSERT_PARTNERS(zeroed, "constant condition after zeroing", 2, 0, 5);
+
+    static const uint8_t reload[] = {
+        0x48, 0x8B, 0x44, 0x24, 0x08,  // 0: mov rax, [rsp+8]
+        0x48, 0x89, 0xD1,              // 5: mov rcx, rdx
+        0x48, 0x8B, 0x5C, 0x24, 0x08,  // 8: mov rbx, [rsp+8]
+        0xC3,                          // ret
+    };
+    ASSERT_PARTNERS(reload, "redundant reload", 8, 0);
+
+    // Reported at the earlier store, the one that goes; the overwrite is
+    // its partner.
+    static const uint8_t dead[] = {
+        0x48, 0x89, 0x44, 0x24, 0x08,  // 0: mov [rsp+8], rax
+        0x48, 0x89, 0xD1,              // 5: mov rcx, rdx
+        0x48, 0x89, 0x5C, 0x24, 0x08,  // 8: mov [rsp+8], rbx
+        0xC3,                          // ret
+    };
+    ASSERT_PARTNERS(dead, "dead store to a frame slot", 0, 8);
+
+    static const uint8_t constant[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,  // 0: mov eax, 1
+        0x89, 0xD1,                    // 5: mov ecx, edx
+        0xB8, 0x01, 0x00, 0x00, 0x00,  // 7: mov eax, 1
+        0xC3,                          // ret
+    };
+    ASSERT_PARTNERS(constant, "redundant MOV constant", 7, 0);
+
+    static const uint8_t reext[] = {
+        0x0F, 0xB6, 0x06,        // 0: movzx eax, byte [rsi]
+        0x0F, 0xB6, 0xC0,        // 3: movzx eax, al
+        0xC3,                    // ret
+    };
+    ASSERT_PARTNERS(reext, "redundant re-extension", 3, 0);
+
+    // A table row: alone where the upper half is dead, with the
+    // predecessor where only its zero-extension admits the deletion (at
+    // the end of the buffer, or before a RET, which may return RAX).
+    static const uint8_t movself_dead[] = {
+        0x89, 0xC0,        // 0: mov eax, eax
+        0x89, 0xC8,        // 2: mov eax, ecx
+    };
+    ASSERT_PARTNERS(movself_dead, "redundant MOV reg, reg", 0);
+    static const uint8_t movself_escape[] = {
+        0x0F, 0xB6, 0xC3,  // 0: movzx eax, bl
+        0x89, 0xC0,        // 3: mov eax, eax
+    };
+    ASSERT_PARTNERS(movself_escape, "redundant MOV reg, reg", 3, 0);
+
+    // Every store the load spans.
+    static const uint8_t stall[] = {
+        0xF2, 0x0F, 0x11, 0x44, 0x24, 0xE8,  // 0: movsd [rsp-24], xmm0
+        0xF2, 0x0F, 0x11, 0x4C, 0x24, 0xF0,  // 6: movsd [rsp-16], xmm1
+        0x0F, 0x10, 0x44, 0x24, 0xE8,        // 12: movups xmm0, [rsp-24]
+        0xC3,
+    };
+    ASSERT_PARTNERS(stall, "store-forwarding stall", 12, 0, 6);
 }
 
 static void census_test(void)
@@ -14590,6 +14825,7 @@ int main(int argc, char *argv[])
     check_decode_resync_test();
     summary_functions_test();
     finding_callback_test();
+    finding_partners_test();
     census_test();
     regs_test();
     consts_test();

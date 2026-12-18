@@ -3258,7 +3258,8 @@ static const x86lint_func_range *json_func_at(const struct json_ctx *j,
 // The disassembly is formatted at that address, so branch targets read as
 // addresses the same profile can name.
 static void json_finding(void *ctx, const char *name, uint64_t vaddr,
-                         const xed_decoded_inst_t *xedd, const uint8_t *bytes)
+                         const xed_decoded_inst_t *xedd, const uint8_t *bytes,
+                         const uint64_t *partners, size_t npartners)
 {
     struct json_ctx *j = ctx;
 
@@ -3293,6 +3294,15 @@ static void json_finding(void *ctx, const char *name, uint64_t vaddr,
     }
     printf(", \"text\": ");
     json_string(disasm);
+    // The rest of a multi-instruction finding's window; absent for a
+    // single instruction, so the common line stays as it was.
+    if (npartners != 0) {
+        printf(", \"partners\": [");
+        for (size_t k = 0; k < npartners; ++k) {
+            printf("%s%lu", k == 0 ? "" : ", ", (unsigned long) partners[k]);
+        }
+        putchar(']');
+    }
     putchar('}');
 }
 

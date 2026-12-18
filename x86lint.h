@@ -903,13 +903,27 @@ bool x86lint_inline_lookup(const x86lint_inline *census, uint64_t start,
 //
 // A multi-instruction peephole matches a window but reports one instruction
 // of it, the one its rewrite removes, and that is the instruction named
-// here; the rest of the window is not reported. Two checks can therefore
-// fire at the same vaddr, and a finding can name an instruction the scan has
-// not reached yet, so findings do not arrive in strictly increasing address
-// order.
+// here. Two checks can therefore fire at the same vaddr, and a finding can
+// name an instruction the scan has not reached yet, so findings do not
+// arrive in strictly increasing address order.
+//
+// The rest of the window is `partners`: the absolute addresses of the other
+// instructions the finding's row names -- the ones its rewrite deletes,
+// moves, re-spells or folds into the reported one, and the ones whose
+// result the rewrite relies on, such as the store a redundant reload
+// repeats or the SUB whose flags make a CMP redundant -- in increasing
+// order, without vaddr itself. npartners is 0 for a single-instruction
+// finding. The instructions a liveness proof merely walks past are not
+// partners: the claim is about the window's shape, so a consumer can ask
+// whether a window lies wholly inside some region of the code (one inline
+// asm statement's expansion, say) and so whether that region alone could
+// make the rewrite. The array is valid only for the duration of the call.
+#define X86LINT_MAX_PARTNERS 20
 typedef void (*x86lint_finding_fn)(void *ctx, const char *name, uint64_t vaddr,
                                    const xed_decoded_inst_t *xedd,
-                                   const uint8_t *bytes);
+                                   const uint8_t *bytes,
+                                   const uint64_t *partners,
+                                   size_t npartners);
 
 // Instruction-set extensions the scanned code's target is known to support.
 // Checks whose suggested replacement is an instruction from one of these sets

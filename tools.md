@@ -83,12 +83,13 @@ built separately with `XED_PATH=/path/to/xed make tools` (which also builds
   macro. Labels emit no bytes: on an x86_64 defconfig kernel, 300 sampled
   objects matched plain `gcc -c` in every section and relocation.
   `asmscan.py DIR` runs `x86lint --json` over the marked objects and prints
-  each check's findings inside asm and outside it. It also prints each asm
-  statement with a finding, and in how many of its expansions the check
-  fired. A template fix must be sound in every expansion, and a finding is
-  anchored on one instruction, so a fold into the compiler's next
-  instruction shows up as an asm finding but is not a template fix. Read
-  each statement before drafting a patch. The kernel run (2026-12-17) found
+  each check's findings inside asm, on a boundary and outside. A finding
+  is in asm when its whole window -- its instruction and its `partners` --
+  lies in one statement's expansion, so the template alone could make the
+  rewrite; a boundary finding folds across the statement's edge, which the
+  template cannot. It also prints each asm statement with a finding, and in
+  how many of its expansions the check fired. A template fix must be sound
+  in every expansion, so read each statement before drafting a patch. The kernel run (2026-12-17) found
   the `mask_user_address` CMOVA as its one actionable finding.
 * `tools/split.py` splits a mixed C++/Rust binary's findings by language.
   It takes `x86lint -v` or `tools/shapescan` output and attributes each

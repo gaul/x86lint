@@ -12531,10 +12531,17 @@ static bool repeated_jcc(const xed_decoded_inst_t *prev,
 //   conditionally (INC, a shift by CL), refuses the rewrite, since a later
 //   reader would then mix the two;
 // * no direct edge enters among the readers, which would bring flags
-//   that the translated conditions misread;
+//   that the translated conditions misread. One past the last reader is
+//   harmless: the paths joining there never ran the compare, and on this
+//   one the changed flags are dead -- the kernel's poll loop re-enters
+//   just past mask_user_address's CMOVA;
 // * where the walk ends without that full write -- at the Jcc, a call, a
 //   return or the lookahead bound -- the flags are dead on every
-//   successor (flags_live_after, conservative at a call).
+//   successor (flags_live_after_ext). A call ends that walk as dead, by
+//   the ABI argument constant_condition_consumed rests on: neither the
+//   SysV nor the Win64 ABI passes flags to a callee or preserves them
+//   across one. In the kernel, mask_user_address is followed by a call
+//   at 12 of its 65 expansions.
 //
 // Desirability: the rewrite must leave fewer CMOVBE/CMOVA/SETBE/SETA among
 // the readers, so it never trades one for another (a Jcc costs the same
@@ -12580,6 +12587,7 @@ static bool cmov_be_compare_rewritable(const uint8_t *inst, size_t len,
     bool killed = false;
     int64_t jcc_target = -1;
     size_t offset = next;
+    size_t readers_end = next;
     for (int step = 0; step < MAX_LOOKAHEAD && offset < len; ++step) {
         xed_decoded_inst_t xedd;
         decode_init(&xedd);
@@ -12601,6 +12609,7 @@ static bool cmov_be_compare_rewritable(const uint8_t *inst, size_t len,
                 return false;
             }
             partners_add(with, offset);
+            readers_end = following;
             before += kind != 'j' && (c == 6 || c == 7);
             after += kind != 'j' && (map[c] == 6 || map[c] == 7);
             if (kind == 'j') {
@@ -12636,17 +12645,21 @@ static bool cmov_be_compare_rewritable(const uint8_t *inst, size_t len,
         }
         offset = following;
     }
-    if (after >= before || branch_target_in(branch_targets, next, offset)) {
+    // An edge past the last reader arrives where only this path's flags
+    // differ, and they are dead along it.
+    if (after >= before ||
+        branch_target_in(branch_targets, next, readers_end)) {
         return false;
     }
     if (killed) {
         return true;
     }
-    if (flags_live_after(inst, len, offset, FLAG_ARITH)) {
+    if (flags_live_after_ext(inst, len, offset, FLAG_ARITH, true)) {
         return false;
     }
     return jcc_target < 0 ||
-           !flags_live_after(inst, len, (size_t) jcc_target, FLAG_ARITH);
+           !flags_live_after_ext(inst, len, (size_t) jcc_target, FLAG_ARITH,
+                                 true);
 }
 
 // Multi-instruction peephole: a conditional move whose result is copied
@@ -12740,9 +12753,10 @@ static bool cmov_mov_foldable(const uint8_t *inst, size_t len,
 //   (forward) or A or BE (reverse, which become B and AE); any other
 //   reader, or an instruction that writes some flags but not all or only
 //   conditionally, refuses. Where the walk ends without that full write,
-//   the flags are dead on every successor (flags_live_after);
+//   the flags are dead on every successor (flags_live_after_ext, where a
+//   call ends the walk dead, as for cmov_be_compare_rewritable);
 // * no direct edge enters after the ADD (after the MOV for the copy) and
-//   through the readers, which would arrive without the ADD's flags.
+//   through the last reader, which would arrive without the ADD's flags.
 static bool add_cmp_redundant(const uint8_t *inst, size_t len,
                               const uint8_t *branch_targets, size_t next,
                               const xed_decoded_inst_t *first,
@@ -12865,6 +12879,7 @@ static bool add_cmp_redundant(const uint8_t *inst, size_t len,
     bool killed = false;
     int64_t jcc_target = -1;
     offset = at + xed_decoded_inst_get_length(&cmp);
+    size_t readers_end = offset;
     for (int step = 0; step < MAX_LOOKAHEAD && offset < len; ++step) {
         xed_decoded_inst_t xedd;
         decode_init(&xedd);
@@ -12887,6 +12902,7 @@ static bool add_cmp_redundant(const uint8_t *inst, size_t len,
             }
             ++readers;
             partners_add(with, offset);
+            readers_end = following;
             if (kind == 'j') {
                 if (xed_decoded_inst_get_branch_displacement_width(&xedd) ==
                         0) {
@@ -12920,13 +12936,14 @@ static bool add_cmp_redundant(const uint8_t *inst, size_t len,
         }
         offset = following;
     }
-    if (readers == 0 || branch_target_in(branch_targets, next, offset)) {
+    if (readers == 0 || branch_target_in(branch_targets, next, readers_end)) {
         return false;
     }
     if (!killed &&
-        (flags_live_after(inst, len, offset, FLAG_ARITH) ||
+        (flags_live_after_ext(inst, len, offset, FLAG_ARITH, true) ||
          (jcc_target >= 0 &&
-          flags_live_after(inst, len, (size_t) jcc_target, FLAG_ARITH)))) {
+          flags_live_after_ext(inst, len, (size_t) jcc_target, FLAG_ARITH,
+                               true)))) {
         return false;
     }
     *cmp_out = cmp;

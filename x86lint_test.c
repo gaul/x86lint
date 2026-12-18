@@ -8233,14 +8233,26 @@ static void check_cmov_be_compare_test(void)
         0xC3,
     };
     ASSERT_FINDINGS(jcc_live, name, 0);
-    // A call next leaves the flags unknown: suppress.
+    // A call next ends the walk: no ABI passes flags to a callee or keeps
+    // them across one. Fires (mask_user_address before a call).
     static const uint8_t call[] = {
         0x39, 0xC8,                          // cmp eax, ecx
         0x0F, 0x46, 0xD3,                    // cmovbe edx, ebx
         0xE8, 0x00, 0x00, 0x00, 0x00,        // call +0
         0xC3,
     };
-    ASSERT_FINDINGS(call, name, 0);
+    ASSERT_FINDINGS(call, name, 1);
+    // An edge just past the last reader joins where this path's flags are
+    // dead: fires (the kernel's poll loop re-entering after the CMOVA).
+    static const uint8_t edge_after[] = {
+        0x39, 0xC8,                          // 0: cmp eax, ecx
+        0x0F, 0x46, 0xD3,                    // 2: cmovbe edx, ebx
+        0x89, 0xF7,                          // 5: L: mov edi, esi
+        0x85, 0xFF,                          // 7: test edi, edi
+        0x75, 0xFA,                          // 9: jne L
+        0xC3,
+    };
+    ASSERT_FINDINGS(edge_after, name, 1);
 
     // An edge onto the second reader brings other flags: suppress.
     static const uint8_t edge[] = {

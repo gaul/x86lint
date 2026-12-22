@@ -540,4 +540,89 @@ KERNEL ssemov_fp_lat, movapd, 32, 0, ssemov_fp_lat, movapd
 KERNEL ssemov_fp_lat, movaps, 32, 0, ssemov_fp_lat, movaps
 KERNEL ssemov_fp_lat, none, 32, 0, ssemov_fp_lat, none
 
+/*
+ * cmovclamp: the Linux get_user() and mask_user_address() range clamp,
+ * which pins a user pointer above the limit to the limit before the load:
+ *
+ *   cmova   cmp rax, rdx ; cmova rax, rdx    (what the kernel has)
+ *   cmovb   cmp rdx, rax ; cmovb rax, rdx    (the same clamp, swapped)
+ *
+ * CMOVA and CMOVBE read CF and ZF, which Intel cores keep in separate
+ * flag groups, and are two uops there by Agner Fog's tables; CMOVB reads
+ * CF alone.
+ *
+ *   cmovclamp_lat  one chain through rax, as the address feeds the load
+ *   cmovclamp_tp   eight independent clamps, so the uop count shows
+ */
+.macro cmovclamp_pair form, r
+.ifc \form,cmova
+	cmp \r, rdx
+	cmova \r, rdx
+.else
+	cmp rdx, \r
+	cmovb \r, rdx
+.endif
+.endm
+
+.macro cmovclamp_lat form
+.rept 32
+	cmovclamp_pair \form, rax
+.endr
+.endm
+
+.macro cmovclamp_tp form
+.rept 4
+.irp r, rsi, r8, r9, r10, r11, r12, rbx, rbp
+	cmovclamp_pair \form, \r
+.endr
+.endr
+.endm
+
+KERNEL cmovclamp_lat, cmova, 32, 0, cmovclamp_lat, cmova
+KERNEL cmovclamp_lat, cmovb, 32, 0, cmovclamp_lat, cmovb
+KERNEL cmovclamp_tp, cmova, 32, 0, cmovclamp_tp, cmova
+KERNEL cmovclamp_tp, cmovb, 32, 0, cmovclamp_tp, cmovb
+
+/*
+ * narrow: whether a write to AL or AX waits for the rest of RAX, the
+ * premise of widening such writes to MOVZX (Linux copy_to_nontemporal()
+ * and __memset()). Each body is 32 copies of one instruction with no true
+ * dependency between them: where the narrow write merges into RAX, each
+ * waits for the one before and the stream runs at its latency; the
+ * zero-extending form starts fresh and runs at throughput.
+ *
+ *   narrow_load8   mov al, [rcx]    against  movzx eax, byte [rcx]
+ *   narrow_load16  mov ax, [rcx]    against  movzx eax, word [rcx]
+ *   narrow_reg8    mov al, sil      against  movzx eax, sil
+ */
+.macro narrow_body form
+.rept 32
+.ifc \form,load8
+	mov al, byte ptr [rcx]
+.endif
+.ifc \form,load8z
+	movzx eax, byte ptr [rcx]
+.endif
+.ifc \form,load16
+	mov ax, word ptr [rcx]
+.endif
+.ifc \form,load16z
+	movzx eax, word ptr [rcx]
+.endif
+.ifc \form,reg8
+	mov al, sil
+.endif
+.ifc \form,reg8z
+	movzx eax, sil
+.endif
+.endr
+.endm
+
+KERNEL narrow_load8, movb, 32, 0, narrow_body, load8
+KERNEL narrow_load8, movzbl, 32, 0, narrow_body, load8z
+KERNEL narrow_load16, movw, 32, 0, narrow_body, load16
+KERNEL narrow_load16, movzwl, 32, 0, narrow_body, load16z
+KERNEL narrow_reg8, movb, 32, 0, narrow_body, reg8
+KERNEL narrow_reg8, movzbl, 32, 0, narrow_body, reg8z
+
 	.section .note.GNU-stack,"",@progbits

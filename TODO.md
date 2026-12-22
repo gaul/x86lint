@@ -2181,13 +2181,39 @@ counts below come from it). What each one is:
   `llc` on `jret4.ll` copies a shared `ret` into three predecessors,
   cold ones included. The site shape is a `ret` that is the fall-through
   of a `Jcc` and is also the target of `xor eax, eax ; jmp` from a block
-  placed later. The hypothesis, now covering all three LLVM binaries:
-  the late TailDuplicate pass (before placement) skipped that predecessor
-  as a fall-through, and placement-time duplication only covers
-  still-unplaced predecessors. Not reproduced from hand IR; a clang-built
-  function from libLLVM is now the easier reproducer than a rustc MIR
-  dump. The rewrite has no gate and saves 1 or 4 bytes and a taken
-  branch.
+  placed later. The rewrite has no gate and saves 1 or 4 bytes and a
+  taken branch.
+  - **The cause is PGO, located 2026-12-21.** All three binaries are
+    built with profile data, and with it `MachineBlockPlacement`'s
+    `maybeTailDuplicateBlock` hands the choice of predecessors to
+    `findDuplicateCandidates`. That copies a block into a predecessor only
+    when the taken branches it saves, in profile counts, exceed
+    `-tail-dup-profile-percent-threshold` percent of the hot count times
+    the block's instruction count. A predecessor that ran rarely or never
+    in training scores 0, so even a lone `RET` stays behind a `JMP`.
+    Without profile data, `canTailDuplicateUnplacedPreds` accepts any exit
+    block and the `RET` is copied. Fedora libLLVM 23.1 has 3,951 sites,
+    e.g. `TargetLoweringBase::setJumpIsExpensive`: `je 1f ; ret ; 1: mov
+    %sil, 0x30(%rdi) ; jmp` back to the `ret`. clang 23 reproduces it from
+    C with a real `-fprofile-instr-generate`/`-use` round trip, both in a
+    hot function whose store never ran in training and in a function never
+    called; the same source without PGO copies the `RET` in both. Setting
+    the threshold to 0 recovers counts of 10 and up but not 0 or 1. The
+    non-PGO clang 20 libxul (local obj-opt) has 55 sites, cause not
+    examined. An earlier version of this row blamed the late TailDuplicate
+    pass for skipping a fall-through predecessor; the MIR entering
+    placement is identical with and without a profile, so it was not
+    that. The code is unchanged on LLVM main and no issue was found.
+  - **A two-line fix is drafted, not filed.** In
+    `findDuplicateCandidates`, an exit block of one instruction is a
+    candidate for every predecessor, and the step that holds one candidate
+    back for a fall-through is skipped for it; that step also blocked
+    never-run functions, whose zero counts never name a fall-through. On
+    LLVM main (`4bdb86cfa`) the new `X86/tail-dup-profile-ret.ll` fails
+    without it and passes with it, all 6,006 X86 CodeGen tests pass, and
+    so do the 15 other-target tests with `function_entry_count`, which are
+    the only ones it can reach. A PGO build of x86lint loses all 13 of its
+    sites and 0.23% of `x86lint.o` text, with identical output.
 * **Jump to a short epilogue** -- 10,304 sites where the epilogue is no
   longer than the jump. libxul's 4,525 (today 4,408 C++, 99 Rust) include
   2,504 that jump from the

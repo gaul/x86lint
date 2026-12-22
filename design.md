@@ -285,7 +285,81 @@ targets under IBT, so whether they carry landing pads is the one thing about
 them worth checking. armlint excludes the same family, adding Mach-O's
 `__stubs`, `__stub_helper` and `__objc_stubs`.
 
+## The report (`-v`, `--verbose`)
+
+`-v` prints each opportunity ahead of the summary: its name, its offset,
+the function and offset that hold it, its disassembly, and its encoding.
+Offsets are relative to the section being scanned, so a banner names each
+section and gives the address to add to place a finding in a disassembly.
+A binary can hold several executable sections -- a BOLT-processed library
+keeps the functions it did not move in `.bolt.org.text` beside those it
+moved into `.text` -- and without the banner their offsets are
+indistinguishable.
+
+When the binary kept its symbols, findings are also attributed to the
+function that holds them: each `-v` line gains a `(name+0xoff)` suffix
+that jumps straight to the site in a disassembler, and the summary adds a
+by-function companion table -- the top ten offenders, the tail summed into
+a residue line -- so a whole-binary count reads as "and here is where to
+start":
+
+```console
+Optimization opportunities by function:
+     356  __strcasecmp_l_sse2
+     356  __strncasecmp_l_sse2
+     252  __strcmp_sse2
+     ...
+   49334  in 32480 more functions
+```
+
+Attribution uses sized function symbols only; a finding in code reached
+through an unsized assembly label lands in an honest
+`outside every function range` row rather than the wrong neighbor.
+
+`-f NAME` (`--function NAME`) restricts the scan to the one function named
+NAME -- "lint just this function". Unlike the default restriction, `-f`
+also draws on the dynamic symbol table, so naming an exported function of
+a stripped library works; every sized symbol spelled NAME is scanned (a
+versioned export like glibc's two `memcpy`s has several sites), and the
+count line reflects only their instructions. `-f` combines with `-i` for a
+per-function census; see [ISA census](modes.md#isa-census--i---isa).
+
+## Selecting the target (`-m`)
+
+`-m bmi1`, `-m bmi2`, `-m movbe`, `-m apx` and `-m avx512` (`--assume`)
+declare that the binary's target supports those instruction-set
+extensions, enabling the checks that suggest replacing a baseline sequence
+with an instruction from that set: missing ANDN, missing BLSI, missing
+BLSMSK, missing BLSR, missing BZHI, missing SHLX/SHRX/SARX, missing MOVBE,
+missing APX NDD, missing APX SETZU and oversized VEX displacement.
+`-m avx512` means the AVX-512 subsets of x86-64-v4 (F, CD, BW, DQ and VL).
+These are opt-in because the finding is only actionable when the target
+guarantees the extension: a distro binary built for x86-64-v2 could not
+have used ANDN however clear the opportunity, and inferring availability
+from the surrounding bytes is unsound for binaries like glibc that keep
+baseline code and CPU-dispatched BMI-rich variants in the same section.
+The flags are independent, matching their CPUID feature bits: `-m bmi2`
+does not imply `-m bmi1`. The library takes the same choices as the
+`enum x86lint_extensions` bits of `check_instructions`.
+
+`-m v8` is a knowledge bit rather than an ISA bit, and is armlint's flag
+of the same name: it asserts a runtime invariant of the scanned code, that
+R14 holds V8's pointer-compression cage base, which is 4 GB aligned so its
+low 32 bits are zero. It enables OR foldable into memory, which is unsound
+for arbitrary code and stays silent without it. Pass it when scanning V8's
+JIT output or its embedded builtins; never for an ordinary binary.
+
+`-m` says whether an encoding *exists* on the target; `-t`, below, says
+whether a rewrite is *worth making* there.
+
 ## Tuning targets (`-t`)
+
+`-t generic|sandybridge|skylake|icelake|sapphirerapids|zen|silvermont`
+(`--tune`) names the microarchitecture the code is tuned for. Several of
+x86lint's rewrites are not worth making everywhere. The default,
+`generic`, assumes every documented penalty applies at once, so it reports
+the rewrites that pay on every core and withholds the ones that only
+sometimes do.
 
 These behaviours move with it, and they move in both directions:
 

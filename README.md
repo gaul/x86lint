@@ -1,23 +1,28 @@
 # x86lint
 
-x86lint examines x86-64 machine code to find suboptimal encodings and sequences.
-For example, `add eax, 1` can encode with either an 8- or 32-bit immediate:
+x86lint examines x86-64 machine code to find suboptimal encodings and
+sequences. For example, `add ecx, 16` has two encodings:
 
-```
-83C0 01
-81C0 01000000
+```asm
+81 c1 10 00 00 00    add ecx, 16    ; 32-bit immediate
+83 c1 10             add ecx, 16    ; 8-bit immediate, sign-extended
 ```
 
-Using the former can result in smaller and faster code.  x86lint can help
-compiler writers generate better code and documents the complexity of x86.
+Any immediate from -128 to 127 fits the second, which computes the same
+result and flags in three fewer bytes.
+
+x86lint helps compiler writers and assembly authors generate tighter code,
+and documents corners of the x86-64 instruction set.
 
 ## Implemented analyses
 
 Each row links to its full description -- the encoding or sequence it
 matches, what the rewrite saves, and the soundness argument that licenses
-it -- in [analyses.md](analyses.md). Candidate checks not yet implemented,
-with the corpus populations that argue for or against each, live in
-[TODO.md](TODO.md).
+it -- in [analyses.md](analyses.md). How often the common checks fire, per
+million instructions across five binaries from three compilers, is in
+[TODO.md](TODO.md#which-checks-are-compiler-habits). Candidate checks not yet
+implemented, with the corpus populations that argue for or against each, live
+there too.
 
 <details>
 <summary>All 100+ analyses (click to expand)</summary>
@@ -165,78 +170,94 @@ beside it; [modes.md](modes.md) describes them.
 
 ## Compilation
 
-First install the Intel x86 encoder decoder:
+x86lint depends on the Intel x86 encoder decoder (XED), which builds with
+its companion mbuild. Clone the two side by side:
 
-```
+```sh
 git clone https://github.com/intelxed/xed.git xed
 git clone https://github.com/intelxed/mbuild.git mbuild
 cd xed
 ./mfile.py install --install-dir=kits/xed-install
 ```
 
-Next build x86lint:
+The driver also links liblzma, to read MiniDebugInfo. On Fedora:
 
+```sh
+dnf install xz-devel
 ```
+
+On Debian/Ubuntu:
+
+```sh
+apt install liblzma-dev
+```
+
+Build, with `XED_PATH` naming the xed checkout above; every target but
+`clean` needs it, and reads `kits/xed-install` and `obj/libxed.a` under it:
+
+```sh
 git clone https://github.com/gaul/x86lint.git x86lint
 cd x86lint
 XED_PATH=/path/to/xed make all
 ```
 
-The driver links liblzma (`xz-devel` on Fedora, `liblzma-dev` on Debian) to
-read MiniDebugInfo. `XED_PATH=/path/to/xed make check` runs the unit suite, the driver tests and
-the report snapshots; on an x86-64 host `make rwfuzz-test` also runs each
-finding's rewrite natively against the original. [Tests](design.md#tests)
-describes both.
+`XED_PATH=/path/to/xed make check` runs the unit suite, the driver tests
+and the report snapshots; on an x86-64 host `make rwfuzz-test` also runs
+each finding's rewrite natively against the original.
+[Tests](design.md#tests) describes both.
 
 ## Usage
 
 x86lint is intended to be part of compiler test suites, which should
-`#include "x86lint.h"` and link `libx86lint.a`. Pass the just-emitted machine
-code to `check_instructions`; its return value is the number of opportunities
-found, which a test can assert is zero:
+`#include "x86lint.h"` and link `libx86lint.a`. Pass the just-emitted
+machine code to `check_instructions`; its return value is the number of
+opportunities found, which a test can assert is zero:
 
 ```c
-#include "x86lint.h"
+#include <inttypes.h>
+#include <stdio.h>
+#include "x86lint.h"   // also includes XED's xed-interface.h
+
+static void print(void *ctx, const char *name, uint64_t vaddr,
+                  const xed_decoded_inst_t *xedd, const uint8_t *bytes,
+                  const uint64_t *partners, size_t npartners)
+{
+    (void)ctx;
+    (void)xedd;       // the decoded instruction the finding names
+    (void)bytes;      // its encoding
+    (void)partners;   // addresses of the rest of the finding's window
+    printf("%#" PRIx64 ": %s (+%zu instructions)\n", vaddr, name, npartners);
+}
 
 // inst/len: the x86-64 bytes to check (e.g. a function the compiler just
-// emitted). Returns the opportunity count (0 == clean). An undecodable byte
-// is skipped and the scan resyncs rather than failing, since executable input
-// can interleave data with code.
-int lint(const uint8_t *inst, size_t len)
+// emitted); vaddr is the address they load at. Returns the opportunity
+// count (0 == clean). An undecodable byte is skipped and the scan resyncs
+// rather than failing, since executable input can interleave data with code.
+int lint(const uint8_t *inst, size_t len, uint64_t vaddr)
 {
     xed_tables_init();
-    return check_instructions(inst, len, /*vaddr=*/0, /*verbose=*/false,
-                              /*summary=*/NULL, /*extensions=*/0,
-                              /*on_finding=*/NULL, /*ctx=*/NULL);
+    return check_instructions(
+        inst, len, vaddr, /*verbose=*/false,
+        /*summary=*/NULL,     // or an x86lint_summary, for a by-type tally
+        /*extensions=*/0,     // or X86LINT_EXT_BMI1 etc. (-m)
+        X86LINT_TARGET_GENERIC,                 // (-t)
+        X86LINT_CLASS_REWRITE,                  // (-a)
+        print, /*ctx=*/NULL);
 }
 ```
 
-The optional `summary` accumulates a by-type tally across one or more runs
-(`x86lint_summary_create` / `_print` / `_destroy`; pass `NULL` to skip it),
-and `verbose` controls whether each opportunity is printed as it is found.
-`x86lint_summary_skipped` reports how many undecodable bytes were skipped, so
-incomplete coverage of a data-laden section is not mistaken for a clean scan.
-`extensions` is a bitwise OR of `enum x86lint_extensions` values
-(`X86LINT_EXT_BMI1`, `X86LINT_EXT_BMI2`) declaring which instruction-set
-extensions the code's target supports; checks that suggest an instruction
-from one of those sets run only when its bit is enabled, and 0 keeps the scan
-to baseline x86-64.
+The callback is optional -- pass `NULL` to only count -- and is called
+once per opportunity with the finding's name, the absolute address of the
+instruction it names, that instruction's decoded form and bytes, and the
+addresses of the rest of a multi-instruction finding's window. That is the
+form needed to join findings against anything else keyed by address, such
+as an execution profile. An `x86lint_summary` tallies the findings by type
+and function across runs, and `x86lint_summary_skipped` reports the bytes
+skipped as undecodable, so partial coverage of a data-laden section is not
+mistaken for a clean scan. The extension, target and class arguments are
+the library's `-m`, `-t` and `-a`; `x86lint.h` documents each argument.
 
-The optional `on_finding` callback is called once per opportunity, with `ctx`
-as its first argument, the finding's name, the absolute address of the
-offending instruction (the `vaddr` argument plus the finding's offset), and
-that instruction's decoded form and raw encoding, and the absolute
-addresses of the rest of a multi-instruction finding's window (none for a
-single instruction). Where the summary answers
-"how many of each kind", the callback answers "which instruction, at what
-address" -- the form needed to join findings against anything else keyed by
-address, such as an execution profile that weights each opportunity by how
-often the instruction it names actually runs. It is independent of both
-`summary` and `verbose`, so a consumer wanting only the per-finding stream
-passes `NULL` for the summary and `false` for verbose. The driver's `--json`
-mode is built on it.
-
-x86lint can also read arbitrary 64-bit ELF executables directly:
+The `x86lint` command reads 64-bit ELF files directly:
 
 ```console
 $ ./x86lint /bin/ls                            # the lint scan
@@ -246,11 +267,11 @@ $ ./x86lint --constants /usr/lib64/libc.so.6   # the constant census
 
 Every option has a long name and a one-letter alias, and `x86lint --help`
 prints the table. The letters shared with armlint (`-v`, `-A`, `-f`, `-i`,
-`-c`, `-m`, `-a` and `--json`) mean the same thing in both tools, and so do
-their long names. A value follows its option as the next argument or joined
-with `=` (`--function=main`).
+`-r`, `-c`, `-m`, `-a` and `--json`) mean the same thing in both tools, and
+so do their long names. A value follows its option as the next argument or
+joined with `=` (`--function=main`).
 
-| option | effect |
+| Option | Effect |
 | --- | --- |
 | `-v`, `--verbose` | print each finding with its disassembly |
 | `-A`, `--all-bytes` | scan every byte, not only the sized functions |
@@ -268,117 +289,76 @@ with `=` (`--function=main`).
 | `--json` | the findings and verdicts as JSON on stdout |
 | `-m EXT`, `--assume EXT` | the target has EXT: `bmi1`, `bmi2`, `movbe`, `apx` or `avx512`; `v8` asserts V8's register conventions |
 | `-t TARGET`, `--tune TARGET` | `generic`, `sandybridge`, `skylake`, `icelake`, `sapphirerapids`, `zen` or `silvermont` |
-| `-a KIND`, `--enable KIND` | also report the `advisory`, `security` or `all` finding classes |
+| `-a KIND`, `--enable KIND` | also report the `advisory`, `security`, `correctness` or `all` finding classes |
 | `-h`, `--help` | print this table |
 
 By default the scan covers the binary's sized function symbols, from
 `.symtab` or from the MiniDebugInfo Fedora leaves in `.gnu_debugdata`; a
-binary with neither is scanned whole. Instructions a relocation will rewrite,
-jump tables a JIT wrote into its code, and the linker's `.plt` sections are
-always left out. `-A` scans every byte.
+binary with neither is scanned whole. Instructions a relocation will
+rewrite, jump tables a JIT wrote into its code, and the linker's `.plt`
+sections are always left out. `-A` scans every byte.
 [What the driver scans](design.md#what-the-driver-scans) gives the reasons.
 
-By default x86lint prints only a summary -- the opportunities grouped by type
-and sorted by prevalence -- followed by a total and the number of
-instructions scanned:
+By default x86lint prints a summary: the opportunities by type, most
+frequent first, then by function when the binary kept its symbols, then a
+total and the instruction count:
 
 ```console
-$ ./x86lint /bin/ls
+$ ./x86lint /bin/ls        # Fedora 45's coreutils 9.11
 Optimization opportunities by type:
-     169  oversized ADD/SUB one
-     105  oversized immediate
-       8  oversized branch displacement
+     188  oversized ADD/SUB one
+     150  suboptimal SSE MOV opcode
+      18  suboptimal BE/A compare
+      17  suboptimal SSE zero idiom
+      12  split compare/branch pair
+     ...
 
-282 optimization opportunities in 22705 instructions
+Optimization opportunities by function:
+      67  main
+      58  __strftime_internal.isra.0
+      42  human_readable
+     ...
+     131  in 49 more functions
+
+1569 undecodable bytes skipped (data in code section?)
+
+scan restricted to 199 function symbols (-A scans every byte)
+406 optimization opportunities in 22062 instructions
 ```
 
-Pass `-v` to also print each opportunity -- its one-line disassembly plus the
-offending encoding -- ahead of the summary:
+Pass `-v` to also print each opportunity -- its disassembly, the function
+and offset that hold it, and its encoding -- ahead of the summary:
 
 ```console
 $ ./x86lint -v /bin/ls
-== section 5 .text: vaddr 0x2100, 1077514 bytes ==
-oversized immediate at offset: 0x14: push 0x0
-  68 00 00 00 00
+== section 17 .init: vaddr 0xa000, 27 bytes ==
+== section 20 .text: vaddr 0xad80, 95954 bytes ==
+LEA foldable into memory at offset: 0x1e1 (error+0x9f): lea rax, ptr [rip+0x1a320]
+  48 8d 05 20 a3 01 00
 ...
 ```
 
-Offsets are relative to the section being scanned, so the banner names each
-one and gives the address to add to place a finding in a disassembly. A
-binary can hold several executable sections -- a BOLT-processed library keeps
-the functions it did not move in `.bolt.org.text` beside those it moved into
-`.text` -- and without the banner their offsets are indistinguishable.
+Offsets are relative to the section the banner names. `-f NAME` restricts
+the scan to the function named NAME, drawing on the dynamic symbol table
+too, so an exported function of a stripped library can be named.
+[The report](design.md#the-report--v---verbose) describes the banners,
+the attribution and `-f`.
 
-When the binary kept its symbols, findings are also attributed to the
-function that holds them: each `-v` line gains a `(name+0xoff)` suffix
-that jumps straight to the site in a disassembler, and the summary adds
-a by-function companion table -- the top ten offenders, the tail summed
-into a residue line -- so a whole-binary count reads as "and here is
-where to start":
-
-```console
-Optimization opportunities by function:
-     356  __strcasecmp_l_sse2
-     356  __strncasecmp_l_sse2
-     252  __strcmp_sse2
-     ...
-   49334  in 32480 more functions
-```
-
-Attribution uses sized function symbols only; a finding in code reached
-through an unsized assembly label lands in an honest
-`outside every function range` row rather than the wrong neighbor.
-
-Pass `-f NAME` (`--function NAME`) to restrict the scan to the one function
-named NAME -- "lint just this function". Unlike the default restriction, `-f`
-also draws on the dynamic symbol table, so naming an exported function of a
-stripped library works; every sized symbol spelled NAME is scanned (a
-versioned export like glibc's two `memcpy`s has several sites), and the
-count line reflects only their instructions. `-f` combines with `-i`
-for a per-function census; see [ISA census](modes.md#isa-census--i---isa).
-
-Pass `-m bmi1`, `-m bmi2`, `-m movbe`, `-m apx` and/or `-m avx512`
-(`--assume`) to declare that the binary's target supports those
-instruction-set extensions, enabling the checks that suggest replacing a
-baseline sequence with an instruction from that set (missing ANDN, missing
-BLSI, missing BLSMSK, missing BLSR, missing BZHI, missing SHLX/SHRX/SARX,
-missing MOVBE, missing APX NDD, missing APX SETZU, oversized VEX
-displacement). `-m avx512` means the AVX-512 subsets of x86-64-v4 (F, CD,
-BW, DQ and VL). These are
-opt-in because the finding is only actionable when the target guarantees the
-extension: a distro binary built for x86-64-v2 could not have used ANDN however
-clear the opportunity, and inferring availability from the surrounding bytes is
-unsound for binaries like glibc that keep baseline code and CPU-dispatched
-BMI-rich variants in the same section. The flags are independent, matching
-their CPUID feature bits: `-m bmi2` does not imply `-m bmi1`.
-
-`-m v8` is a knowledge bit rather than an ISA bit, and is armlint's flag
-of the same name: it asserts a runtime invariant of the scanned code,
-that R14 holds V8's pointer-compression cage base, which is 4 GB aligned
-so its low 32 bits are zero. It enables OR foldable into memory, which is
-unsound for arbitrary code and stays silent without it. Pass it when
-scanning V8's JIT output or its embedded builtins; never for an ordinary
-binary.
-
-Pass `-t generic|sandybridge|skylake|icelake|sapphirerapids|zen|silvermont` (`--tune`) to name
-the microarchitecture the code is tuned for. This is a different axis from
-`-m`: that says whether an encoding *exists* on the target, where `-t` says
-whether a rewrite is *worth making* there, and several of x86lint's are not
-worth it everywhere. The default, `generic`, assumes every documented penalty
-applies at once, so it reports the rewrites that pay on every core and
-withholds the ones that only sometimes do.
-[Tuning targets](design.md#tuning-targets--t) lists the rewrites it decides.
-
-Pass `-a advisory`, `-a security`, `-a correctness` or `-a all` (`--enable`)
-to report the finding classes the default scan withholds. The default reports
-only verified rewrites. An **advisory** finding is a real improvement whose
-fix the tool cannot verify; a **security** finding is a review item, such as a
-NOTRACK call or an unprobed stack allocation, rather than a rewrite; a
-**correctness** finding says the code looks wrong rather than long: a read
-of a flag the previous writer left undefined, or an unwind table that
-disagrees with the code at a call.
+`-m` declares an instruction-set extension the target has, enabling the
+checks whose rewrite needs it; without `-m` the scan keeps to baseline
+x86-64, since a distro binary built for x86-64-v2 could not have used ANDN
+however clear the opportunity. `-m v8` instead asserts V8's register
+conventions, and is only for scanning V8's code.
+[Selecting the target](design.md#selecting-the-target--m) lists the checks
+each enables. `-t` names the microarchitecture the code is tuned for, which
+decides the rewrites worth making on some cores and not others; the
+default, `generic`, reports only the ones that pay everywhere.
+[Tuning targets](design.md#tuning-targets--t) lists them. `-a` adds the
+finding classes the default scan withholds: **advisory** improvements the
+tool cannot verify, **security** review items, and **correctness** findings,
+where the code looks wrong rather than long.
 [Finding classes](design.md#finding-classes--a) says which checks are in
-each and why.
+each.
 
 Pass `--json` to replace the human report with the findings as a JSON
 document, one object per line inside a `findings` array:
@@ -387,12 +367,13 @@ document, one object per line inside a `findings` array:
 $ ./x86lint --json /bin/ls
 {"file": "/bin/ls",
   "findings": [
-    {"vaddr": 8468, "check": "oversized immediate", "section": ".text", "length": 5, "bytes": "6800000000", "text": "push 0x0"},
+    {"vaddr": 44897, "check": "LEA foldable into memory", "section": ".text", "function": "error", "function_offset": 159, "length": 7, "bytes": "488d0520a30100", "text": "lea rax, ptr [rip+0x1a320]", "partners": [44904]},
     ...
   ],
-  "instructions": 22705,
-  "skipped": 0,
-  "opportunities": 282
+  "restriction": {"symbols": 199},
+  "instructions": 22062,
+  "skipped": 1569,
+  "opportunities": 406
 }
 ```
 
@@ -406,13 +387,14 @@ type -- the corpus question a distribution survey asks. Under `--json` the
 documents are the elements of one array, a file that could not be read
 leaving no element. The exit status is the worst any file earned.
 
-The exit status follows the grep convention -- 0 for a clean scan, 1 when any
-opportunity is found, 2 on a tool failure (unreadable or malformed input) --
-so x86lint can gate a compiler test suite and CI can tell a dirty scan from a
-broken run. `-e` findings set the exit status like any other; the `-i`, `-r`,
-`-c` and `-n` censuses never set it, the `-j` audit sets it only under `-t skylake`
-(the one target that has the erratum), the `-s` audit only for a mitigation
-left incomplete, and the `-p` audit never.
+The exit status follows the grep convention -- 0 for a clean scan, 1 when
+any opportunity is found, 2 on a tool failure (a bad invocation, an
+unknown `-m` or `-t` name, an unreadable or malformed file) -- so x86lint
+can gate a compiler test suite and CI can tell a dirty scan from a broken
+run. `-e` and `-z` findings set the exit status like any other; the `-i`,
+`-r`, `-c`, `-o` and `-n` censuses and the `-p` audit never set it, the
+`-j` audit sets it only under `-t skylake` (the one target that has the
+erratum), and the `-s` audit only for a mitigation left incomplete.
 
 ## Design
 
@@ -429,8 +411,15 @@ worse than a missed one, so every check errs toward false negatives.
   uncertainty resolves toward live.
 * A finding may delete or replace a memory access only to a frame slot,
   which no other thread or device can observe.
+* A rewrite that needs an instruction-set extension is reported only under
+  the `-m` that says the target has it.
+* Findings are opportunities, not guaranteed speedups: each check's entry in
+  [analyses.md](analyses.md) says what its rewrite saves, and `-t` decides
+  the rewrites whose worth depends on the core.
 * `make check` compares the instruction facts these gates rely on with XED's
-  own records for every iform it knows.
+  own records for every iform it knows, and `make rwfuzz-test` runs the
+  rewrite of every row it has a rewriter for against the original, on
+  random programs.
 
 [design.md](design.md) gives the full argument, the driver's exclusions and
 the test layers.
@@ -471,11 +460,11 @@ Commits that credit x86lint, by project:
 
 * [Analyzing AArch64 and x86-64 machine code with armlint and x86lint](https://gaul.org/talks/analyzing-aarch64-and-x86-64-machine-code.pdf) - LLVM Developers' Meeting talk
 * [armlint](https://github.com/gaul/armlint) - AArch64 equivalent of x86lint
-* [riscvlint](https://github.com/gaul/armlint) - RISC-V equivalent of x86lint
-* [Agner Fog optimization guide](https://www.agner.org/optimize/)
-* [Intel instruction set reference](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-instruction-set-reference-manual-325383.pdf)
-* [Intel optimization manual](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-optimization-manual.pdf)
-* [uops.info](https://uops.info/) — machine-measured latency/throughput/port data per instruction and microarchitecture
+* [riscvlint](https://github.com/gaul/riscvlint) - RISC-V equivalent of x86lint
+* [Agner Fog optimization guide](https://www.agner.org/optimize/) - microarchitecture guide and instruction tables for Intel and AMD cores
+* [Intel instruction set reference](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-instruction-set-reference-manual-325383.pdf) - per-instruction encodings and semantics
+* [Intel optimization manual](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-optimization-manual.pdf) - per-microarchitecture tuning notes
+* [uops.info](https://uops.info/) - machine-measured latency, throughput and port data per instruction and microarchitecture
 * [Intel x86 encoder decoder](https://github.com/intelxed/xed) - library to parse instructions
 
 ## License

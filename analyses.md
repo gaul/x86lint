@@ -1370,6 +1370,42 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   upper half proven zero for the 32-bit forms, and a per-core answer on the
   merge cost
 
+## oversized TEST memory immediate
+
+*A rewrite on a frame slot. On any other memory it is advisory class:
+reported only under `-a advisory` or `-a all`.*
+
+* `F7442408 00010000` (TEST dword [RSP+8], 0x100) instead of `F6442409 01`
+  (TEST byte [RSP+9], 1) -- `TEST` has no sign-extended imm8 form, so a
+  mask that lies within one byte of a memory operand is shorter as a byte
+  `TEST` of that byte. Three bytes at 32 bits, three or four at 64, two at
+  16 bits, which also loses the length-changing prefix; less where moving
+  the displacement by k pushes it out of a disp8, and not reported where
+  that leaves nothing. The register half is
+  [oversized TEST immediate](#oversized-test-immediate)
+* ZF is the same, and CF and OF are zero at any width. PF is not when the
+  byte is not the lowest (the wide result's low byte is zero), and SF is
+  not when the mask has its byte's top bit and that is not the operand's,
+  so the finding is gated on those being dead, looking through the JZ/JNZ
+  that almost always follows. A low-byte mask below 0x80 needs no gate
+* The byte read lies inside the wide one, so it cannot fault where the
+  wide one does not, and it forwards from any store that covers it.
+  RIP-relative operands and 32-bit addresses are left alone
+* What the bytes cannot show is whether the width of the read is meant: a
+  device register, or a field another thread updates. A frame slot (RSP,
+  or RBP once the prologue has made it the frame pointer, no index) is
+  neither, and is reported as a rewrite; everything else is advice, the
+  same line "oversized TEST immediate" holds by refusing memory outright
+* Measured on 2026-12-23 over what one arm64 Mac held, not the Fedora
+  corpus (see TODO.md, "Immediate narrowing and known bits"): 173 in clang
+  builds of V8's d8 (149) and SpiderMonkey's shell (24), 58 of them frame
+  slots the default scan reports; 6 in glibc and none in the other GCC
+  binaries; 1 in Rust's coreutils; none in Go, which emits `TESTB` itself.
+  V8's JIT has 89 over JetStream 3, all advisory, 83 of them `TEST dword
+  [m], 0x1000000`. Another 375 sites in the two clang binaries have a mask
+  spanning bytes and 80 have PF or SF live
+* rwfuzz has no rewriter for it yet
+
 ## oversized VEX displacement (only with `-m avx512`)
 
 * `C5F810B080000000` (VMOVUPS XMM6, [RAX+0x80]) instead of `62F17C08107008`

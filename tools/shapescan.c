@@ -3673,73 +3673,26 @@ static bool c_test_bit7(const uint8_t *inst, size_t len,
 }
 
 // TEST m, imm16/32 whose mask lies within byte k of the operand: TEST byte
-// [m+k], imm8. The byte read is inside the wide one, so no new fault, and a
-// byte load forwards from any store that covers it. PF differs for k > 0
-// (the wide result's low byte is zero) and SF when the mask has its byte's
-// top bit and that is not the operand's. The access width changes, which a
-// device register or a volatile would notice and a binary cannot show;
-// frame_only keeps to the slots where the shipped rule says it cannot
-// matter. The displacement moves by k and may leave its disp8.
+// [m+k], imm8. Now shipped as "oversized TEST memory immediate", and
+// measured through its matcher and gate; frame_only keeps to the slots the
+// check reports as a rewrite, by the address alone (the check also wants
+// RBP known to be the frame pointer), and the rest are its advice.
 static bool test_mem_byte(const uint8_t *inst, size_t len, size_t next,
                           const xed_decoded_inst_t *d, const char **why,
                           bool frame_only)
 {
-    if (xed_decoded_inst_get_iclass(d) != XED_ICLASS_TEST || !has_imm(d) ||
-        xed_decoded_inst_number_of_memory_operands(d) != 1 ||
-        xed_decoded_inst_get_immediate_width_bits(d) < 16) {
+    uint32_t concerns;
+    if (!test_mem_byte_narrowable(d, &concerns, why)) {
         return false;
-    }
-    unsigned width = xed_decoded_inst_get_operand_width(d);
-    uint64_t eff = eff_imm(d);
-    if (eff == 0) {
-        return false;
-    }
-    unsigned k = 0;
-    while (((eff >> (8 * k)) & 0xff) == 0) {
-        ++k;
-    }
-    if ((eff >> (8 * k)) > 0xff) {
-        REFUSE("the mask spans more than one byte");
-    }
-    xed_reg_enum_t base = xed_decoded_inst_get_base_reg(d, 0);
-    xed_reg_enum_t index = xed_decoded_inst_get_index_reg(d, 0);
-    int saved = (int) xed_decoded_inst_get_immediate_width_bits(d) / 8 - 1;
-    if (width == 16) {
-        ++saved;                        // the operand-size prefix
-    }
-    if (width == 64 &&
-        (base == XED_REG_INVALID || base == XED_REG_RIP ||
-         legacy_gpr(base)) &&
-        (index == XED_REG_INVALID || legacy_gpr(index))) {
-        ++saved;                        // REX.W was the REX prefix's only bit
-    }
-    if (base != XED_REG_INVALID && base != XED_REG_RIP) {
-        int64_t disp = xed_decoded_inst_get_memory_displacement(d, 0) + k;
-        int had = (int) xed_decoded_inst_get_memory_displacement_width_bits(
-            d, 0) / 8;
-        int needs = disp >= -128 && disp <= 127 ? 1 : 4;
-        if (disp == 0 && fam(base) != XED_REG_RBP &&
-            fam(base) != XED_REG_R13) {
-            needs = 0;
-        }
-        if (needs > had) {
-            saved -= needs - had;
-        }
-    }
-    if (saved <= 0) {
-        REFUSE("the displacement grows by as much as the immediate shrinks");
-    }
-    uint32_t concerns = k > 0 ? FLAG_PF : 0;
-    if (((eff >> (8 * k)) & 0x80) != 0 && 8 * (k + 1) != width) {
-        concerns |= FLAG_SF;
     }
     if (concerns != 0 &&
         !flags_dead_past_jcc(inst, len, next, concerns, false)) {
         REFUSE("PF or SF is live afterward");
     }
+    xed_reg_enum_t base = xed_decoded_inst_get_base_reg(d, 0);
     if (frame_only &&
         ((base != XED_REG_RSP && base != XED_REG_RBP) ||
-         index != XED_REG_INVALID ||
+         xed_decoded_inst_get_index_reg(d, 0) != XED_REG_INVALID ||
          xed_decoded_inst_get_seg_reg(d, 0) != XED_REG_INVALID)) {
         REFUSE("not a frame slot");
     }
@@ -3986,9 +3939,9 @@ static const struct candidate candidates[] = {
     // narrowings, and the two TEST forms that need none.
     { "imm: TEST r, imm with bit 7 in a low-byte mask", "TEST r8, imm8",
       c_test_bit7, NULL },
-    { "imm: TEST m, imm with a one-byte mask", "TEST byte [m+k], imm8",
+    { "oversized TEST memory immediate", "TEST byte [m+k], imm8",
       c_test_mem_byte, NULL },
-    { "imm: TEST m, imm with a one-byte mask, frame slots",
+    { "oversized TEST memory immediate, frame slots",
       "TEST byte [m+k], imm8", c_test_mem_byte_frame, NULL },
     { "oversized AND mask", "the imm8 the don't-care bits allow",
       c_and_dontcare, NULL },

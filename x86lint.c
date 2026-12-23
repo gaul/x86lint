@@ -193,7 +193,9 @@ bool check_oversized_immediate(const xed_decoded_inst_t *xedd)
 // test_high_byte_concerns.
 //
 // Memory operands are skipped: narrowing changes the access width, which
-// is observable on MMIO (cf. check_add_sub_zero). The 64-bit form's imm32
+// is observable on MMIO (cf. check_add_sub_zero). They are
+// test_mem_byte_narrowable's, a rewrite on a frame slot and advice
+// elsewhere. The 64-bit form's imm32
 // sign-extends, so a negative mask has high bits set and fails the
 // low-seven-bits test naturally.
 bool check_oversized_test_immediate(const xed_decoded_inst_t *xedd)
@@ -18237,6 +18239,111 @@ static bool and_mask_oversized(const uint8_t *inst, size_t len,
     return true;
 }
 
+// TEST of memory against an imm16/32 whose mask lies within one byte of the
+// operand, which a byte TEST of that byte answers:
+//   test dword [rsp+8], 0x100         f7 44 24 08 00010000  (8 bytes)
+//     -> test byte [rsp+9], 1         f6 44 24 09 01        (5 bytes)
+//   test dword [rdi+0xc], 0x1000000   f7 47 0c 00000001     (7 bytes)
+//     -> test byte [rdi+0xf], 1       f6 47 0f 01           (4 bytes)
+//   test word [rbp-4], 0x40           66 f7 45 fc 4000      (6 bytes)
+//     -> test byte [rbp-4], 0x40      f6 45 fc 40           (4 bytes)
+// TEST has no sign-extended imm8 form, so the wide one carries its whole
+// immediate. The register half is "oversized TEST immediate", which has
+// only the low byte, and AH's, to narrow to; memory has every byte.
+//
+// With k the mask's byte:
+//
+// * ZF is the same: the mask confines the result to byte k, which is what
+//   the byte form reads. CF and OF are cleared at any width.
+// * PF is the parity of the result's low byte: byte k's in the byte form,
+//   and a zero byte's in the wide one unless k is 0. SF is the result's top
+//   bit: bit 7 of byte k in the byte form, and zero in the wide one unless
+//   byte k is the operand's top byte. *concerns is those of the two that
+//   differ, which the caller must find dead.
+// * The byte read lies inside the wide one, so it faults nowhere the wide
+//   one would not, and a byte load forwards from any store covering it.
+// * The address is the same sum plus k, in an address size of 64 bits, so
+//   that nothing wraps differently, and a displacement that still fits its
+//   32 bits. RIP-relative operands are left alone: the displacement there
+//   also moves with the instruction's length, and the encoding is as short.
+// * The form must come out shorter: the immediate loses one to three bytes,
+//   a 16-bit operand its prefix and a 64-bit one its REX where W was the
+//   only bit, and the displacement may grow from none or disp8.
+//
+// What a binary cannot show is whether the width of the access matters: a
+// device register, or a field another thread writes, is read four bytes at
+// a time on purpose. A frame slot is neither, so the caller reports those
+// and offers the rest as advice (cf. check_oversized_test_immediate, which
+// refuses every memory operand for this reason).
+static bool test_mem_byte_narrowable(const xed_decoded_inst_t *xedd,
+                                     uint32_t *concerns, const char **why)
+{
+    if (xed_decoded_inst_get_iclass(xedd) != XED_ICLASS_TEST ||
+        !xed_operand_values_has_immediate(
+            xed_decoded_inst_operands_const(xedd)) ||
+        xed_decoded_inst_number_of_memory_operands(xedd) != 1 ||
+        xed_decoded_inst_get_immediate_width_bits(xedd) < 16) {
+        return false;
+    }
+    unsigned width = xed_decoded_inst_get_operand_width(xedd);
+    uint64_t opmask = (width >= 64) ? UINT64_MAX
+                                    : (((uint64_t) 1 << width) - 1);
+    uint64_t eff = (uint64_t) (int64_t)
+        xed_decoded_inst_get_signed_immediate(xedd) & opmask;
+    if (eff == 0) {
+        return false;                   // a constant condition, not a mask
+    }
+    unsigned k = 0;
+    while (((eff >> (8 * k)) & 0xff) == 0) {
+        ++k;
+    }
+    if ((eff >> (8 * k)) > 0xff) {
+        REFUSE("the mask spans more than one byte");
+    }
+    xed_reg_enum_t base = xed_decoded_inst_get_base_reg(xedd, 0);
+    xed_reg_enum_t index = xed_decoded_inst_get_index_reg(xedd, 0);
+    if (base == XED_REG_RIP) {
+        REFUSE("the operand is RIP-relative");
+    }
+    if (xed_decoded_inst_get_memop_address_width(xedd, 0) != 64) {
+        REFUSE("the address is not 64 bits wide");
+    }
+    int64_t disp = xed_decoded_inst_get_memory_displacement(xedd, 0) + k;
+    if (disp > INT32_MAX) {
+        REFUSE("the displacement leaves its 32 bits");
+    }
+    int saved = (int) xed_decoded_inst_get_immediate_width_bits(xedd) / 8 - 1;
+    if (width == 16) {
+        ++saved;                        // the operand-size prefix
+    }
+    if (width == 64 &&
+        (base == XED_REG_INVALID ||
+         (base >= XED_REG_RAX && base <= XED_REG_RDI)) &&
+        (index == XED_REG_INVALID ||
+         (index >= XED_REG_RAX && index <= XED_REG_RDI))) {
+        ++saved;                        // REX.W was the REX prefix's only bit
+    }
+    if (base != XED_REG_INVALID) {
+        int had = (int) xed_decoded_inst_get_memory_displacement_width_bits(
+            xedd, 0) / 8;
+        int needs = disp >= -128 && disp <= 127 ? 1 : 4;
+        if (disp == 0 && base != XED_REG_RBP && base != XED_REG_R13) {
+            needs = 0;
+        }
+        if (needs > had) {
+            saved -= needs - had;
+        }
+    }
+    if (saved <= 0) {
+        REFUSE("the displacement grows by as much as the immediate shrinks");
+    }
+    *concerns = k > 0 ? FLAG_PF : 0;
+    if (((eff >> (8 * k)) & 0x80) != 0 && 8 * (k + 1) != width) {
+        *concerns |= FLAG_SF;
+    }
+    return true;
+}
+
 
 // A VEX operation whose two sources may trade places without changing a bit
 // of the result. Deliberately a list rather than a property XED could answer,
@@ -19379,6 +19486,32 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
         }
         case FRAME_VERDICT_NONE:
             break;
+        }
+
+        // TEST of memory against a mask within one byte, which a byte TEST
+        // of that byte answers. Not a table row: its gate has to see
+        // through the Jcc that reads the TEST, and what it claims depends
+        // on where the operand is. A frame slot is this function's own
+        // memory, so the narrower read is a rewrite; anywhere else the
+        // width may be meant, and the finding is advice. The frame table
+        // is the one frame_step just brought up to this instruction. See
+        // test_mem_byte_narrowable.
+        uint32_t byte_test;
+        if (test_mem_byte_narrowable(&xedd, &byte_test, NULL) &&
+            (byte_test == 0 ||
+             flags_dead_past_jcc(inst, len, next, byte_test, false))) {
+            xed_reg_enum_t slot_base;
+            int64_t slot_disp;
+            unsigned slot_width;
+            bool slot_read, slot_write;
+            if (frame_access(&frame_table, &xedd, &slot_base, &slot_disp,
+                             &slot_width, &slot_read, &slot_write) ==
+                    FRAME_SLOT ||
+                (classes & X86LINT_CLASS_ADVISORY) != 0) {
+                emit_finding(&sink, "oversized TEST memory immediate",
+                    offset, &xedd, inst + offset);
+                ++errors;
+            }
         }
 
         // Multi-instruction peephole: neg then an add of the negated value

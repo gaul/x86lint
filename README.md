@@ -90,6 +90,7 @@ there too.
 | [oversized LEA width](analyses.md#oversized-lea-width) | drop the REX.W, while bits 63:32 are dead |
 | [oversized MOV encoding](analyses.md#oversized-mov-encoding) | the `B8+r` immediate-to-register form |
 | [oversized TEST immediate](analyses.md#oversized-test-immediate) | `TEST AL, imm8`, or `TEST AH, imm8` for a mask within bits 15:8 |
+| [oversized TEST memory immediate](analyses.md#oversized-test-memory-immediate) | `TEST byte [m+k], imm8` for a mask within byte k; advisory outside a frame slot |
 | [oversized VEX displacement (only with `-m avx512`)](analyses.md#oversized-vex-displacement-only-with--m-avx512) | the EVEX encoding, whose disp8\*N carries the displacement in one byte |
 | [oversized VEX encoding](analyses.md#oversized-vex-encoding) | the two-byte VEX prefix |
 | [oversized XCHG encoding](analyses.md#oversized-xchg-encoding) | the one-byte `90+r` accumulator form |

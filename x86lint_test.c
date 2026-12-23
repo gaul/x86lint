@@ -5672,6 +5672,161 @@ static void check_and_mask_oversized_test(void)
     ASSERT_FINDINGS_AMONG(noop, "oversized AND mask", 0, 1);
 }
 
+// TEST of memory against a mask within one byte of the operand, which a
+// byte TEST of that byte answers. A frame slot is a rewrite, anything else
+// advice. See test_mem_byte_narrowable.
+static void check_test_mem_byte_test(void)
+{
+    static const char *name = "oversized TEST memory immediate";
+
+    // Byte 1 of an RSP slot: PF differs, and both successors of the JZ
+    // overwrite the flags before anything reads them.
+    static const uint8_t slot_jz[] = {
+        0xF7, 0x44, 0x24, 0x08, 0x00, 0x01, 0x00, 0x00,  // test dword [rsp+8], 0x100
+        0x74, 0x03,                                      // jz +3
+        0x31, 0xC9,                                      // xor ecx, ecx
+        0xC3,                                            // ret
+        0x31, 0xC0,                                      // xor eax, eax
+        0xC3,                                            // ret
+    };
+    ASSERT_FINDINGS(slot_jz, name, 1);
+
+    // Byte 0 without bit 7 sets every flag alike: no gate at all.
+    static const uint8_t slot_low_jp[] = {
+        0xF7, 0x44, 0x24, 0x08, 0x40, 0x00, 0x00, 0x00,  // test dword [rsp+8], 0x40
+        0x7A, 0x03,                                      // jp +3
+        0x31, 0xC9,                                      // xor ecx, ecx
+        0xC3,                                            // ret
+        0x31, 0xC0,                                      // xor eax, eax
+        0xC3,                                            // ret
+    };
+    ASSERT_FINDINGS(slot_low_jp, name, 1);
+
+    // The operand's top byte keeps SF where it was; PF is still dead.
+    static const uint8_t slot_top_js[] = {
+        0xF7, 0x44, 0x24, 0x08, 0x00, 0x00, 0x00, 0x80,  // test dword [rsp+8], 0x80000000
+        0x78, 0x03,                                      // js +3
+        0x31, 0xC9,                                      // xor ecx, ecx
+        0xC3,                                            // ret
+        0x31, 0xC0,                                      // xor eax, eax
+        0xC3,                                            // ret
+    };
+    ASSERT_FINDINGS(slot_top_js, name, 1);
+
+    // A 16-bit operand loses its prefix as well.
+    static const uint8_t slot16[] = {
+        0x66, 0xF7, 0x44, 0x24, 0x08, 0x40, 0x00,  // test word [rsp+8], 0x40
+        0x74, 0x03,                                // jz +3
+        0x31, 0xC9,                                // xor ecx, ecx
+        0xC3,                                      // ret
+        0x31, 0xC0,                                // xor eax, eax
+        0xC3,                                      // ret
+    };
+    ASSERT_FINDINGS(slot16, name, 1);
+
+    // RBP is a frame pointer once the prologue has made it one.
+    static const uint8_t rbp_slot[] = {
+        0x55,                                      // push rbp
+        0x48, 0x89, 0xE5,                          // mov rbp, rsp
+        0xF7, 0x45, 0xFC, 0x00, 0x01, 0x00, 0x00,  // test dword [rbp-4], 0x100
+        0x74, 0x03,                                // jz +3
+        0x31, 0xC9,                                // xor ecx, ecx
+        0x5D,                                      // pop rbp
+        0x31, 0xC0,                                // xor eax, eax
+        0x5D,                                      // pop rbp
+        0xC3,                                      // ret
+    };
+    ASSERT_FINDINGS(rbp_slot, name, 1);
+
+    // Outside the frame the width of the read may be meant: advice only.
+    static const uint8_t heap_jz[] = {
+        0xF7, 0x47, 0x0C, 0x00, 0x00, 0x00, 0x01,  // test dword [rdi+0xc], 0x1000000
+        0x74, 0x03,                                // jz +3
+        0x31, 0xC9,                                // xor ecx, ecx
+        0xC3,                                      // ret
+        0x31, 0xC0,                                // xor eax, eax
+        0xC3,                                      // ret
+    };
+    ASSERT_FINDINGS(heap_jz, name, 0);
+    ASSERT_FINDINGS_CLASSES(heap_jz, name, 1);
+
+    // PF read on the taken side: byte 1's parity is not a zero byte's.
+    static const uint8_t pf_live[] = {
+        0xF7, 0x44, 0x24, 0x08, 0x00, 0x01, 0x00, 0x00,  // test dword [rsp+8], 0x100
+        0x74, 0x03,                                      // jz +3
+        0x31, 0xC9,                                      // xor ecx, ecx
+        0xC3,                                            // ret
+        0x0F, 0x9A, 0xC0,                                // setp al
+        0xC3,                                            // ret
+    };
+    ASSERT_FINDINGS_CLASSES(pf_live, name, 0);
+
+    // Bit 7 of byte 0 would become SF, which the JS reads.
+    static const uint8_t sf_live[] = {
+        0xF7, 0x44, 0x24, 0x08, 0x80, 0x00, 0x00, 0x00,  // test dword [rsp+8], 0x80
+        0x78, 0x03,                                      // js +3
+        0x31, 0xC9,                                      // xor ecx, ecx
+        0xC3,                                            // ret
+        0x31, 0xC0,                                      // xor eax, eax
+        0xC3,                                            // ret
+    };
+    ASSERT_FINDINGS_CLASSES(sf_live, name, 0);
+
+    // A mask across two bytes has no byte to move to.
+    static const uint8_t two_bytes[] = {
+        0xF7, 0x44, 0x24, 0x08, 0x80, 0x01, 0x00, 0x00,  // test dword [rsp+8], 0x180
+        0x74, 0x03,                                      // jz +3
+        0x31, 0xC9,                                      // xor ecx, ecx
+        0xC3,                                            // ret
+        0x31, 0xC0,                                      // xor eax, eax
+        0xC3,                                            // ret
+    };
+    ASSERT_FINDINGS_CLASSES(two_bytes, name, 0);
+
+    // A 64-bit operand's imm32 sign-extends: bit 31 fills the upper half.
+    static const uint8_t sign_extended[] = {
+        0x48, 0xF7, 0x44, 0x24, 0x08, 0x00, 0x00, 0x00, 0x80,  // test qword [rsp+8], -0x80000000
+        0x74, 0x03,                                            // jz +3
+        0x31, 0xC9,                                            // xor ecx, ecx
+        0xC3,                                                  // ret
+        0x31, 0xC0,                                            // xor eax, eax
+        0xC3,                                                  // ret
+    };
+    ASSERT_FINDINGS_CLASSES(sign_extended, name, 0);
+
+    // RIP-relative and 32-bit addresses are left alone.
+    static const uint8_t rip_relative[] = {
+        0xF7, 0x05, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,  // test dword [rip+0x10], 0x100
+        0x74, 0x03,                                                  // jz +3
+        0x31, 0xC9,                                                  // xor ecx, ecx
+        0xC3,                                                        // ret
+        0x31, 0xC0,                                                  // xor eax, eax
+        0xC3,                                                        // ret
+    };
+    ASSERT_FINDINGS_CLASSES(rip_relative, name, 0);
+    static const uint8_t addr32[] = {
+        0x67, 0xF7, 0x47, 0x0C, 0x00, 0x01, 0x00, 0x00,  // test dword [edi+0xc], 0x100
+        0x74, 0x03,                                      // jz +3
+        0x31, 0xC9,                                      // xor ecx, ecx
+        0xC3,                                            // ret
+        0x31, 0xC0,                                      // xor eax, eax
+        0xC3,                                            // ret
+    };
+    ASSERT_FINDINGS_CLASSES(addr32, name, 0);
+
+    // The immediate loses three bytes and the displacement, pushed out of
+    // its disp8, gains three.
+    static const uint8_t disp_grows[] = {
+        0xF7, 0x47, 0x7F, 0x00, 0x01, 0x00, 0x00,  // test dword [rdi+0x7f], 0x100
+        0x74, 0x03,                                // jz +3
+        0x31, 0xC9,                                // xor ecx, ecx
+        0xC3,                                      // ret
+        0x31, 0xC0,                                // xor eax, eax
+        0xC3,                                      // ret
+    };
+    ASSERT_FINDINGS_CLASSES(disp_grows, name, 0);
+}
+
 // A defensive zero-source constant in front of a TZCNT or LZCNT, which
 // define that answer themselves. Target-gated: the same MOV is the
 // false-dependency break on the cores that still need one. See
@@ -14986,6 +15141,7 @@ int main(int argc, char *argv[])
     check_frame_bitcast_test();
     check_small_sound_test();
     check_and_mask_oversized_test();
+    check_test_mem_byte_test();
     check_bitscan_default_test();
     check_branch_to_next_test();
     check_vecop_fold_test();

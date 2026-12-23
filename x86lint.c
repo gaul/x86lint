@@ -18082,6 +18082,161 @@ static bool redundant_zero_extension(const uint8_t *inst, size_t len,
     return true;
 }
 
+// The bits of its destination's 64-bit register an instruction leaves zero,
+// as a mask, and that register in *reg64; 0 when it is not a recognized
+// producer. zero_guarantee's producers and MOVZX, as a mask rather than a
+// range because an AND's zeros need not be contiguous. An 8- or 16-bit write
+// says nothing of the bits above it; a 32-bit one zeroes 63:32.
+static uint64_t known_zero_after(const xed_decoded_inst_t *d,
+                                 xed_reg_enum_t *reg64)
+{
+    xed_reg_enum_t r = xed_decoded_inst_get_reg(d, XED_OPERAND_REG0);
+    if (xed_reg_class(r) != XED_REG_CLASS_GPR ||
+        (r >= XED_REG_AH && r <= XED_REG_BH)) {
+        return 0;
+    }
+    unsigned rw = xed_get_register_width_bits64(r);
+    uint64_t wm = rw >= 64 ? UINT64_MAX : (((uint64_t) 1 << rw) - 1);
+    bool reg_only = xed_decoded_inst_number_of_memory_operands(d) == 0;
+    bool has_imm = xed_operand_values_has_immediate(
+        xed_decoded_inst_operands_const(d));
+    uint64_t maybe;                     // the written bits that may be set
+    switch (xed_decoded_inst_get_iclass(d)) {
+    case XED_ICLASS_MOVZX: {
+        unsigned sw = reg_only
+            ? xed_get_register_width_bits64(
+                  xed_decoded_inst_get_reg(d, XED_OPERAND_REG1))
+            : 8 * xed_decoded_inst_get_memory_operand_length(d, 0);
+        if (sw != 8 && sw != 16) {
+            return 0;
+        }
+        maybe = ((uint64_t) 1 << sw) - 1;
+        break;
+    }
+    case XED_ICLASS_AND:
+        if (!reg_only || !has_imm ||
+            xed_decoded_inst_get_operand_width(d) != rw) {
+            return 0;
+        }
+        // The immediate sign-extended to the operand width, as for
+        // zero_guarantee.
+        maybe = (uint64_t) (int64_t)
+            xed_decoded_inst_get_signed_immediate(d) & wm;
+        break;
+    case XED_ICLASS_SHR: {
+        if (!reg_only || !has_imm) {
+            return 0;
+        }
+        unsigned n = (unsigned) xed_decoded_inst_get_unsigned_immediate(d) &
+            (rw == 64 ? 63u : 31u);
+        if (n == 0) {
+            return 0;
+        }
+        maybe = n >= rw ? 0 : wm >> n;
+        break;
+    }
+    default:
+        if (xed_decoded_inst_get_category(d) != XED_CATEGORY_SETCC ||
+            !reg_only) {
+            return 0;
+        }
+        maybe = 1;                      // 0 or 1, within the byte register
+        break;
+    }
+    uint64_t zero = wm & ~maybe;
+    if (rw == 32) {
+        zero |= ~(uint64_t) 0xffffffff;
+    }
+    *reg64 = xed_get_largest_enclosing_register(r);
+    return zero;
+}
+
+// An AND whose immediate needs four bytes only for bits the register cannot
+// have set:
+//   movzx eax, word [rdi] ; and eax, 0xfffe     25 fe ff 00 00
+//   movzx eax, word [rdi] ; and eax, -2         83 e0 fe
+// Bits 31:16 are zero after the MOVZX, so the mask's bits there are
+// don't-cares, and setting them makes the mask a sign-extended imm8. (Or
+// clearing them, where what is left is below 0x80.) The result is the same
+// value, so every flag is too and nothing has to be dead, which is what
+// this has over the byte-register narrowing of "oversized AND/OR/XOR
+// immediate". The head is the producer; up to eight instructions that
+// neither write the register nor leave the straight line may sit between.
+// On a hit *consumer is the AND's offset.
+//
+// A mask the known zeros make all ones is not reported: that AND is
+// redundant, the finding of "redundant zero-extension" and "suboptimal AND
+// immediate". Neither is a mask the byte register would carry, nor one
+// that fits an imm8 as it stands ("oversized immediates").
+static bool and_mask_oversized(const uint8_t *inst, size_t len,
+                               const uint8_t *branch_targets, size_t next,
+                               const xed_decoded_inst_t *producer,
+                               size_t *consumer, const char **why)
+{
+    xed_reg_enum_t r = XED_REG_INVALID;
+    uint64_t zero = known_zero_after(producer, &r);
+    if (zero == 0) {
+        return false;
+    }
+    xed_decoded_inst_t x;
+    size_t off = next, after = next;
+    bool found = false;
+    for (int step = 0; step < 8 && off < len; ++step) {
+        decode_init(&x);
+        if (xed_decode(&x, inst + off, len - off) != XED_ERROR_NONE) {
+            return false;
+        }
+        after = off + xed_decoded_inst_get_length(&x);
+        xed_reg_enum_t c = xed_decoded_inst_get_reg(&x, XED_OPERAND_REG0);
+        if (xed_decoded_inst_get_iclass(&x) == XED_ICLASS_AND &&
+            xed_decoded_inst_number_of_memory_operands(&x) == 0 &&
+            xed_operand_values_has_immediate(
+                xed_decoded_inst_operands_const(&x)) &&
+            xed_reg_class(c) == XED_REG_CLASS_GPR &&
+            xed_get_largest_enclosing_register(c) == r) {
+            found = !(c >= XED_REG_AH && c <= XED_REG_BH) &&
+                xed_decoded_inst_get_operand_width(&x) ==
+                    xed_get_register_width_bits64(c);
+            break;
+        }
+        xed_category_enum_t cat = xed_decoded_inst_get_category(&x);
+        if (cat == XED_CATEGORY_CALL || cat == XED_CATEGORY_UNCOND_BR ||
+            cat == XED_CATEGORY_COND_BR || cat == XED_CATEGORY_RET ||
+            cat == XED_CATEGORY_SYSCALL || cat == XED_CATEGORY_SYSRET ||
+            cat == XED_CATEGORY_INTERRUPT || inst_writes_reg64(&x, r)) {
+            return false;
+        }
+        off = after;
+    }
+    if (!found || xed_decoded_inst_get_immediate_width_bits(&x) < 16) {
+        return false;
+    }
+    unsigned cw = xed_decoded_inst_get_operand_width(&x);
+    uint64_t cm = cw >= 64 ? UINT64_MAX : (((uint64_t) 1 << cw) - 1);
+    uint64_t imm = (uint64_t) (int64_t)
+        xed_decoded_inst_get_signed_immediate(&x) & cm;
+    uint64_t ones = (imm | zero) & cm;
+    int64_t sones = (int64_t) (ones << (64 - cw)) >> (64 - cw);
+    if (ones == cm || !check_oversized_immediate(&x) ||
+        !check_oversized_logic_immediate(&x)) {
+        return false;                   // another check's finding
+    }
+    if ((imm & ~zero) >= 0x80 && (sones < -128 || sones > 127)) {
+        REFUSE("no choice of the don't-care bits fits an imm8");
+    }
+    // AND AX, imm16 has a one-byte-shorter accumulator form, which the
+    // imm8 form only ties.
+    if (cw == 16 &&
+        xed_decoded_inst_get_iform_enum(&x) == XED_IFORM_AND_OrAX_IMMz) {
+        REFUSE("the accumulator form is as short");
+    }
+    if (branch_target_in(branch_targets, next, after)) {
+        REFUSE("an edge enters between the producer and the AND");
+    }
+    *consumer = off;
+    return true;
+}
+
 
 // A VEX operation whose two sources may trade places without changing a bit
 // of the result. Deliberately a list rather than a property XED could answer,
@@ -19248,6 +19403,24 @@ int check_instructions(const uint8_t *inst, size_t len, uint64_t vaddr,
                 struct partners with = partners_one(offset);
                 emit_finding_with(&sink, "redundant zero-extension", next,
                     &ext, inst + next, &with);
+                ++errors;
+            }
+        }
+
+        // Multi-instruction peephole: an AND whose imm32 an imm8 would
+        // replace, the bits between them being zero already. Reported
+        // against the AND, the instruction that shrinks. See
+        // and_mask_oversized.
+        size_t masked;
+        if (and_mask_oversized(inst, len, branch_targets, next, &xedd,
+                               &masked, NULL)) {
+            xed_decoded_inst_t and_inst;
+            decode_init(&and_inst);
+            if (xed_decode(&and_inst, inst + masked, len - masked) ==
+                    XED_ERROR_NONE) {
+                struct partners with = partners_one(offset);
+                emit_finding_with(&sink, "oversized AND mask", masked,
+                    &and_inst, inst + masked, &with);
                 ++errors;
             }
         }

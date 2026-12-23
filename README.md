@@ -79,6 +79,7 @@ there too.
 | [OR foldable into memory (only with `-m v8`)](analyses.md#or-foldable-into-memory-only-with--m-v8) | fold V8's decompressed pointer into the consumer's addressing mode |
 | [oversized ADD/SUB 128](analyses.md#oversized-addsub-128) | the imm8 form of the opposite operation |
 | [oversized ADD/SUB one](analyses.md#oversized-addsub-one) | `INC`/`DEC`, while CF is dead |
+| [oversized AND mask](analyses.md#oversized-and-mask) | the imm8 mask, where the bits it adds are already zero after a `MOVZX`, `AND`, `SHR` or `SETcc` |
 | [oversized AND/OR/XOR immediate](analyses.md#oversized-andorxor-immediate) | the byte register, or the word register with an imm8 |
 | [oversized branch displacement](analyses.md#oversized-branch-displacement) | the rel8 form |
 | [oversized CMP 128](analyses.md#oversized-cmp-128) | `CMP x, 127` with the non-strict branch (or -128 with the strict one) |

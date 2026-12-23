@@ -5575,6 +5575,103 @@ static void check_small_sound_test(void)
     ASSERT_FINDINGS(and_narrow, "redundant zero-extension", 1);
 }
 
+// An AND whose imm32 is wide only for bits the register is known not to
+// have: setting them gives a sign-extended imm8 and the same result. See
+// and_mask_oversized.
+static void check_and_mask_oversized_test(void)
+{
+    // Bits 31:16 are zero after the load, so 0xfffe may as well be -2.
+    static const uint8_t movzx_and[] = {
+        0x0F, 0xB7, 0x07,              // movzx eax, word [rdi]
+        0x25, 0xFE, 0xFF, 0x00, 0x00,  // and eax, 0xfffe
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(movzx_and, "oversized AND mask", 1);
+
+    // An instruction that leaves the register alone may sit between.
+    static const uint8_t byte_gap[] = {
+        0x0F, 0xB6, 0x0F,                    // movzx ecx, byte [rdi]
+        0x89, 0xF2,                          // mov edx, esi
+        0x81, 0xE1, 0xFC, 0x00, 0x00, 0x00,  // and ecx, 0xfc
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(byte_gap, "oversized AND mask", 1);
+
+    // A shift's zeros are at the top: 0xff0 is -16 below bit 12.
+    static const uint8_t shr_and[] = {
+        0xC1, 0xEB, 0x14,                    // shr ebx, 20
+        0x81, 0xE3, 0xF0, 0x0F, 0x00, 0x00,  // and ebx, 0xff0
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(shr_and, "oversized AND mask", 1);
+
+    // The 32-bit load zeroes bits 63:32 as well, so a 64-bit AND qualifies.
+    static const uint8_t and64[] = {
+        0x0F, 0xB7, 0x07,                    // movzx eax, word [rdi]
+        0x48, 0x25, 0xF0, 0xFF, 0x00, 0x00,  // and rax, 0xfff0
+        0xC3,                                // ret
+    };
+    ASSERT_FINDINGS(and64, "oversized AND mask", 1);
+
+    // A 16-bit AND's imm8 form saves a byte off the 81 /4 encoding, and
+    // nothing off the accumulator's.
+    static const uint8_t and16[] = {
+        0x0F, 0xB6, 0xCB,              // movzx ecx, bl
+        0x66, 0x81, 0xE1, 0xF0, 0x0F,  // and cx, 0x0ff0
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(and16, "oversized AND mask", 1);
+    static const uint8_t and16_ax[] = {
+        0x0F, 0xB6, 0xC3,        // movzx eax, bl
+        0x66, 0x25, 0xF0, 0x0F,  // and ax, 0x0ff0
+        0xC3,                    // ret
+    };
+    ASSERT_FINDINGS(and16_ax, "oversized AND mask", 0);
+
+    // The mask clears bit 15, which the load may have set.
+    static const uint8_t clears_live_bit[] = {
+        0x0F, 0xB7, 0x07,              // movzx eax, word [rdi]
+        0x25, 0xFE, 0x7F, 0x00, 0x00,  // and eax, 0x7ffe
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(clears_live_bit, "oversized AND mask", 0);
+
+    // A 16-bit write says nothing of bits 31:16.
+    static const uint8_t narrow_producer[] = {
+        0x66, 0x0F, 0xB6, 0xC3,        // movzx ax, bl
+        0x25, 0xFE, 0xFF, 0x00, 0x00,  // and eax, 0xfffe
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(narrow_producer, "oversized AND mask", 0);
+
+    // The register is rewritten in between.
+    static const uint8_t rewritten[] = {
+        0x0F, 0xB7, 0x07,              // movzx eax, word [rdi]
+        0x89, 0xF0,                    // mov eax, esi
+        0x25, 0xFE, 0xFF, 0x00, 0x00,  // and eax, 0xfffe
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(rewritten, "oversized AND mask", 0);
+
+    // A path that skips the load reaches the AND.
+    static const uint8_t entered[] = {
+        0xEB, 0x03,                    // jmp +3
+        0x0F, 0xB7, 0x07,              // movzx eax, word [rdi]
+        0x25, 0xFE, 0xFF, 0x00, 0x00,  // and eax, 0xfffe
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS(entered, "oversized AND mask", 0);
+
+    // The known zeros make the mask all ones: the AND is redundant, which
+    // is "suboptimal AND immediate"'s and "redundant zero-extension"'s.
+    static const uint8_t noop[] = {
+        0x0F, 0xB6, 0x07,              // movzx eax, byte [rdi]
+        0x25, 0xFF, 0x00, 0x00, 0x00,  // and eax, 0xff
+        0xC3,                          // ret
+    };
+    ASSERT_FINDINGS_AMONG(noop, "oversized AND mask", 0, 1);
+}
+
 // A defensive zero-source constant in front of a TZCNT or LZCNT, which
 // define that answer themselves. Target-gated: the same MOV is the
 // false-dependency break on the cores that still need one. See
@@ -12820,6 +12917,14 @@ static void finding_partners_test(void)
     };
     ASSERT_PARTNERS(shr_movzx, "redundant zero-extension", 3, 0);
 
+    // Reported at the AND, the load before it.
+    static const uint8_t movzx_and[] = {
+        0x0F, 0xB7, 0x07,              // 0: movzx eax, word [rdi]
+        0x25, 0xFE, 0xFF, 0x00, 0x00,  // 3: and eax, 0xfffe
+        0xC3,                          // ret
+    };
+    ASSERT_PARTNERS(movzx_and, "oversized AND mask", 3, 0);
+
     static const uint8_t cas_or[] = {
         0x8B, 0x07,                    // 0: mov eax, [rdi]
         0x89, 0xC1,                    // 2: L: mov ecx, eax
@@ -14880,6 +14985,7 @@ int main(int argc, char *argv[])
     check_frame_silent_store_test();
     check_frame_bitcast_test();
     check_small_sound_test();
+    check_and_mask_oversized_test();
     check_bitscan_default_test();
     check_branch_to_next_test();
     check_vecop_fold_test();

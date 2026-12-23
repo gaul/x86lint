@@ -1189,6 +1189,38 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   before its next write, so no reader spans the two halves and no merge is
   inserted. The gate that makes the rewrite correct is what makes it free
 
+## oversized AND mask
+
+* `0FB707 25FEFF0000` (MOVZX EAX, word [RDI]; AND EAX, 0xFFFE) instead of
+  `0FB707 83E0FE` (AND EAX, -2) -- the load left bits 31:16 zero, so the
+  mask's bits there are don't-cares, and setting them makes it a
+  sign-extended imm8. Clearing them serves where what is left is below
+  0x80. Three bytes, two from the accumulator's short form, one from a
+  16-bit `AND`, which also loses its length-changing prefix; `AND AX,
+  imm16` ties and is not reported
+* The result is the same value, so every flag is too, and nothing has to be
+  dead: that is what this has over "oversized AND/OR/XOR immediate", whose
+  byte-register form changes ZF, SF and the upper bits
+* The zeros come from the producer's destination, as a mask: `MOVZX` from 8
+  or 16 bits, an immediate `AND`, an immediate `SHR`, and `SETcc`. An 8- or
+  16-bit write says nothing of the bits above it (`MOVZX AX, BL` leaves
+  bits 31:16 alone), and a 32-bit one zeroes 63:32, so a 64-bit `AND`
+  qualifies after a 32-bit producer. Up to eight instructions may sit
+  between the two, none writing the register at any width or leaving the
+  straight line, and no edge may enter after the producer
+* A mask the known zeros make all ones is left alone: that `AND` is
+  redundant, which is "redundant zero-extension" and "suboptimal AND
+  immediate". So is one the byte register would carry, and one that
+  already fits an imm8
+* Measured on 2026-12-23 over what one arm64 Mac held, not the Fedora
+  corpus. A clang build of V8's d8, 789 in 8.2M instructions, 745 of them
+  `MOVZX r32, word [m]` then `AND r32, 0xFFFE` or `0xFFC0`, the instance-type
+  range checks; a clang build of SpiderMonkey's shell, none. V8's own JIT
+  on JetStream 3, 136 in 15.3M, mostly `MOVZX r32, byte [m]; AND r32, 0xFC`.
+  Go 1.27's compiler 16, `go` 3, pebble 3. GCC, from Ubuntu: libjvm 15,
+  libcrypto 5, libc 1, and none in bash, perl or libstdc++. Rust's
+  coreutils none
+
 ## oversized AND/OR/XOR immediate
 
 * `48 81CE C8000000` (OR RSI, 0xC8) instead of `40 80CE C8` (OR SIL, 0xC8)

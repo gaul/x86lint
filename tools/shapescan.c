@@ -611,7 +611,9 @@ static void remat_constant_any(const uint8_t *inst, size_t len,
             continue;
         }
         size_t next = offset + xed_decoded_inst_get_length(&xedd);
-        switch (const_remat_step(&map, targets, offset, next, &xedd)) {
+        size_t source;
+        switch (const_remat_step(&map, targets, offset, next, &xedd,
+                                 &source)) {
         case CONST_DEAD:
             ++t->shape;
             tally_refusal(t, "the destination already holds it");
@@ -3631,6 +3633,227 @@ static bool c_bsr_dep(const uint8_t *inst, size_t len, const uint8_t *targets,
     REFUSE("nothing shows the zero case replaced");
 }
 
+// === 2026-12-23: immediates a narrower form would carry ===
+//
+// Sizing for whether a known-bits analysis earns its place. A TEST's
+// narrowing turns on its mask alone, so the first two candidates need no
+// analysis at all, only gates the shipped "oversized TEST immediate" does
+// not take: SF dead for a mask with bit 7, and a memory operand addressed a
+// byte at a time. The last is what known-zero bits would add to TEST: a bit
+// the operand cannot have set tests nothing and can leave the mask. The AND
+// half of that shipped as "oversized AND mask".
+
+static bool high_byte_reg(xed_reg_enum_t r)
+{
+    return r >= XED_REG_AH && r <= XED_REG_BH;
+}
+
+// TEST r, imm16/32 whose mask lies in the low byte and has bit 7: TEST r8,
+// imm8. ZF and PF are the same; SF is the result's bit 7 at byte width and
+// zero at the wide one, so it must be dead. Masks without bit 7 are the
+// shipped check's.
+static bool c_test_bit7(const uint8_t *inst, size_t len,
+                        const uint8_t *targets, size_t offset, size_t next,
+                        const xed_decoded_inst_t *d, const char **why)
+{
+    (void) targets;
+    (void) offset;
+    if (xed_decoded_inst_get_iclass(d) != XED_ICLASS_TEST || !reg_only(d) ||
+        !has_imm(d) || xed_decoded_inst_get_immediate_width_bits(d) < 16) {
+        return false;
+    }
+    uint64_t eff = eff_imm(d);
+    if ((eff & ~(uint64_t) 0xff) != 0 || (eff & 0x80) == 0) {
+        return false;
+    }
+    if (!flags_dead_past_jcc(inst, len, next, FLAG_SF, false)) {
+        REFUSE("SF is live afterward");
+    }
+    return true;
+}
+
+// TEST m, imm16/32 whose mask lies within byte k of the operand: TEST byte
+// [m+k], imm8. The byte read is inside the wide one, so no new fault, and a
+// byte load forwards from any store that covers it. PF differs for k > 0
+// (the wide result's low byte is zero) and SF when the mask has its byte's
+// top bit and that is not the operand's. The access width changes, which a
+// device register or a volatile would notice and a binary cannot show;
+// frame_only keeps to the slots where the shipped rule says it cannot
+// matter. The displacement moves by k and may leave its disp8.
+static bool test_mem_byte(const uint8_t *inst, size_t len, size_t next,
+                          const xed_decoded_inst_t *d, const char **why,
+                          bool frame_only)
+{
+    if (xed_decoded_inst_get_iclass(d) != XED_ICLASS_TEST || !has_imm(d) ||
+        xed_decoded_inst_number_of_memory_operands(d) != 1 ||
+        xed_decoded_inst_get_immediate_width_bits(d) < 16) {
+        return false;
+    }
+    unsigned width = xed_decoded_inst_get_operand_width(d);
+    uint64_t eff = eff_imm(d);
+    if (eff == 0) {
+        return false;
+    }
+    unsigned k = 0;
+    while (((eff >> (8 * k)) & 0xff) == 0) {
+        ++k;
+    }
+    if ((eff >> (8 * k)) > 0xff) {
+        REFUSE("the mask spans more than one byte");
+    }
+    xed_reg_enum_t base = xed_decoded_inst_get_base_reg(d, 0);
+    xed_reg_enum_t index = xed_decoded_inst_get_index_reg(d, 0);
+    int saved = (int) xed_decoded_inst_get_immediate_width_bits(d) / 8 - 1;
+    if (width == 16) {
+        ++saved;                        // the operand-size prefix
+    }
+    if (width == 64 &&
+        (base == XED_REG_INVALID || base == XED_REG_RIP ||
+         legacy_gpr(base)) &&
+        (index == XED_REG_INVALID || legacy_gpr(index))) {
+        ++saved;                        // REX.W was the REX prefix's only bit
+    }
+    if (base != XED_REG_INVALID && base != XED_REG_RIP) {
+        int64_t disp = xed_decoded_inst_get_memory_displacement(d, 0) + k;
+        int had = (int) xed_decoded_inst_get_memory_displacement_width_bits(
+            d, 0) / 8;
+        int needs = disp >= -128 && disp <= 127 ? 1 : 4;
+        if (disp == 0 && fam(base) != XED_REG_RBP &&
+            fam(base) != XED_REG_R13) {
+            needs = 0;
+        }
+        if (needs > had) {
+            saved -= needs - had;
+        }
+    }
+    if (saved <= 0) {
+        REFUSE("the displacement grows by as much as the immediate shrinks");
+    }
+    uint32_t concerns = k > 0 ? FLAG_PF : 0;
+    if (((eff >> (8 * k)) & 0x80) != 0 && 8 * (k + 1) != width) {
+        concerns |= FLAG_SF;
+    }
+    if (concerns != 0 &&
+        !flags_dead_past_jcc(inst, len, next, concerns, false)) {
+        REFUSE("PF or SF is live afterward");
+    }
+    if (frame_only &&
+        ((base != XED_REG_RSP && base != XED_REG_RBP) ||
+         index != XED_REG_INVALID ||
+         xed_decoded_inst_get_seg_reg(d, 0) != XED_REG_INVALID)) {
+        REFUSE("not a frame slot");
+    }
+    return true;
+}
+
+static bool c_test_mem_byte(const uint8_t *inst, size_t len,
+                            const uint8_t *targets, size_t offset,
+                            size_t next, const xed_decoded_inst_t *d,
+                            const char **why)
+{
+    (void) targets;
+    (void) offset;
+    return test_mem_byte(inst, len, next, d, why, false);
+}
+
+static bool c_test_mem_byte_frame(const uint8_t *inst, size_t len,
+                                  const uint8_t *targets, size_t offset,
+                                  size_t next, const xed_decoded_inst_t *d,
+                                  const char **why)
+{
+    (void) targets;
+    (void) offset;
+    return test_mem_byte(inst, len, next, d, why, true);
+}
+
+// The first `want` (AND or TEST) with an immediate on the register d left
+// known-zero bits in (known_zero_after, the shipped check's), within eight
+// instructions that neither write it nor
+// leave the straight line. *after is the consumer's end.
+static bool known_zero_consumer(const uint8_t *inst, size_t len, size_t next,
+                                const xed_decoded_inst_t *d,
+                                xed_iclass_enum_t want,
+                                xed_decoded_inst_t *x, size_t *after,
+                                uint64_t *zero)
+{
+    xed_reg_enum_t r = XED_REG_INVALID;
+    *zero = known_zero_after(d, &r);
+    if (*zero == 0) {
+        return false;
+    }
+    size_t off = next;
+    for (int step = 0; step < 8 && off < len; ++step) {
+        if (!decode_at(inst, len, off, x)) {
+            return false;
+        }
+        *after = off + xed_decoded_inst_get_length(x);
+        xed_reg_enum_t c = xed_decoded_inst_get_reg(x, XED_OPERAND_REG0);
+        if (xed_decoded_inst_get_iclass(x) == want && reg_only(x) &&
+            has_imm(x) && xed_reg_class(c) == XED_REG_CLASS_GPR &&
+            fam(c) == r) {
+            return !high_byte_reg(c);
+        }
+        xed_category_enum_t cat = xed_decoded_inst_get_category(x);
+        if (cat == XED_CATEGORY_CALL || cat == XED_CATEGORY_UNCOND_BR ||
+            cat == XED_CATEGORY_COND_BR || cat == XED_CATEGORY_RET ||
+            cat == XED_CATEGORY_SYSCALL || cat == XED_CATEGORY_INTERRUPT ||
+            inst_writes_reg64(x, r)) {
+            return false;
+        }
+        off = *after;
+    }
+    return false;
+}
+
+// Now shipped as "oversized AND mask"; measured through the check itself.
+static bool c_and_dontcare(const uint8_t *inst, size_t len,
+                           const uint8_t *targets, size_t offset, size_t next,
+                           const xed_decoded_inst_t *d, const char **why)
+{
+    (void) offset;
+    size_t consumer;
+    return and_mask_oversized(inst, len, targets, next, d, &consumer, why);
+}
+
+// Producer ; ... ; TEST r, imm16/32 with a mask beyond the low seven bits.
+// The mask bits known zero test nothing and can go; what is left may fit
+// TEST r8, imm8 (with SF dead when it has bit 7), or be nothing, a constant
+// condition.
+static bool c_test_dontcare(const uint8_t *inst, size_t len,
+                            const uint8_t *targets, size_t offset,
+                            size_t next, const xed_decoded_inst_t *d,
+                            const char **why)
+{
+    (void) offset;
+    xed_decoded_inst_t x;
+    size_t after = 0;
+    uint64_t zero;
+    if (!known_zero_consumer(inst, len, next, d, XED_ICLASS_TEST, &x, &after,
+                             &zero) ||
+        xed_decoded_inst_get_immediate_width_bits(&x) < 16) {
+        return false;
+    }
+    uint64_t imm = eff_imm(&x);
+    if (imm < 0x80) {
+        return false;                   // the shipped check's
+    }
+    uint64_t left = imm & ~zero;
+    if (left == imm) {
+        REFUSE("no mask bit is known zero");
+    }
+    if (branch_target_in(targets, next, after)) {
+        REFUSE("an edge enters between the producer and the TEST");
+    }
+    if (left > 0xff) {
+        REFUSE("the mask left still spans more than a byte");
+    }
+    if ((left & 0x80) != 0 &&
+        !flags_dead_past_jcc(inst, len, after, FLAG_SF, false)) {
+        REFUSE("SF is live afterward");
+    }
+    return true;
+}
+
 static const struct candidate candidates[] = {
     { "CAS loop foldable into LOCK op", "LOCK OR/AND/XOR",
       w_cas, NULL },
@@ -3758,6 +3981,20 @@ static const struct candidate candidates[] = {
       "ANDPS/ORPS/XORPS with a constant", c_float_gpr_bitop, NULL },
     { "GCC17: BSR/BSF with a stale destination (PR128662)",
       "XOR dst, dst first", c_bsr_dep, NULL },
+
+    // 2026-12-23: what a known-bits analysis would add to the immediate
+    // narrowings, and the two TEST forms that need none.
+    { "imm: TEST r, imm with bit 7 in a low-byte mask", "TEST r8, imm8",
+      c_test_bit7, NULL },
+    { "imm: TEST m, imm with a one-byte mask", "TEST byte [m+k], imm8",
+      c_test_mem_byte, NULL },
+    { "imm: TEST m, imm with a one-byte mask, frame slots",
+      "TEST byte [m+k], imm8", c_test_mem_byte_frame, NULL },
+    { "oversized AND mask", "the imm8 the don't-care bits allow",
+      c_and_dontcare, NULL },
+    { "imm: known-zero producer; TEST r, imm16/32",
+      "TEST r8, imm8 of the bits left, or a constant", c_test_dontcare,
+      NULL },
 };
 
 #define NCAND (sizeof(candidates) / sizeof(candidates[0]))

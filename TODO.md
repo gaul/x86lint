@@ -3126,6 +3126,26 @@ SETcc's register is the destination) need the compare swapped, unsound
 after an FP compare, for one instruction at best. Not built. The rest of
 the 68 leave no local shape, so the test diffs since the branch are spent.
 
+## Immediate narrowing and known bits (2026-12-23)
+
+The question was whether a known-bits analysis would find immediates that
+fit a narrower form. For `TEST` it would not: narrowing a `TEST` turns on
+its mask alone, and the one thing known zeros add -- dropping mask bits the
+operand cannot have set -- found nothing. For `AND` it would, and that half
+shipped as "oversized AND mask". Sized in `tools/shapescan` (`-c imm`), on
+what one arm64 Mac held rather than the Fedora corpus: clang builds of V8's
+d8 and SpiderMonkey's shell (Mach-O text, scanned whole), Go 1.27's
+`compile` and `go`, an Ubuntu image's GCC libjvm, libcrypto, libstdc++,
+libc, bash and perl with its Rust coreutils and Go pebble, and V8's JIT
+output over JetStream 3 (30,612 code objects, 15.3M instructions).
+
+| Shape | Rewrite | clang | GCC | Rust | Go | V8 JIT | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ~~known-zero producer; `AND r, imm16/32`~~ | ~~the imm8 the don't-care bits allow~~ | 789 | 21 | 0 | 22 | 136 | **Done: "oversized AND mask".** All of clang's are d8's, 745 of them `MOVZX r32, word [m]; AND r32, 0xFFFE` or `0xFFC0` |
+| known-zero producer; `TEST r, imm16/32` | `TEST r8, imm8` of the mask bits left | 0 | 0 | 0 | 0 | 0 | **Closed.** 671 producer-and-`TEST` pairs outside the JIT, and in 663 no mask bit is known zero; compilers shrink a `TEST`'s mask themselves. The JIT's 6,054 leave a mask wider than a byte |
+| `TEST m, imm16/32`, mask within one byte | `TEST byte [m+k], imm8` | 173 | 6 | 1 | 0 | 89 | Open, a clang habit: 628 sites in d8 and the shell, 375 with a mask spanning bytes and 80 with PF or SF live. 85 of the 173 are frame slots, the only ones the access-width rule admits; the rest would be advisory. 83 of the JIT's are `TEST dword [m], 0x1000000` |
+| `TEST r, imm16/32`, low-byte mask with bit 7 | `TEST r8, imm8`, SF dead | 0 | 1 | 0 | 37 | 0 | Open, a Go habit, and small: `TEST DX, 0x80` also carries a length-changing prefix. 12 more have SF live |
+
 ## Candidate lenses (2026-11-05)
 
 The whole-binary analyses proposed on 2026-11-05 in the spirit of `-r`,

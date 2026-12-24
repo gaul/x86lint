@@ -1220,6 +1220,9 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   Go 1.27's compiler 16, `go` 3, pebble 3. GCC, from Ubuntu: libjvm 15,
   libcrypto 5, libc 1, and none in bash, perl or libstdc++. Rust's
   coreutils none
+* rwfuzz plants each producer in front of an `AND`, finds the zeros from
+  the nearest earlier write of the register, and checks that the rewrite
+  assembles to the imm8 form's length
 
 ## oversized AND/OR/XOR immediate
 
@@ -1404,7 +1407,9 @@ reported only under `-a advisory` or `-a all`.*
   V8's JIT has 89 over JetStream 3, all advisory, 83 of them `TEST dword
   [m], 0x1000000`. Another 375 sites in the two clang binaries have a mask
   spanning bytes and 80 have PF or SF live
-* rwfuzz has no rewriter for it yet
+* rwfuzz plants the shape on frame slots, with masks that span bytes and
+  consumers that read PF or SF among them, and runs the byte `TEST` against
+  the original
 
 ## oversized VEX displacement (only with `-m avx512`)
 

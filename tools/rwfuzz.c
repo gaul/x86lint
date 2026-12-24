@@ -1172,7 +1172,101 @@ static void plant_flags(struct gen *g)
     char a[48];
     int r = body_reg(g), s = body_reg(g);
     int w = rand_width(g);
-    switch (rnd(&g->rng, 31)) {
+    switch (rnd(&g->rng, 33)) {
+    case 32: { // TEST m, imm with the mask in one byte, mostly of a slot
+        // Now and then a mask that spans two bytes, the scratch buffer
+        // (advisory there, so not run) and a consumer that reads PF or SF,
+        // each of which must be refused where the byte TEST would differ.
+        int tw = chance(&g->rng, 60) ? 32 : chance(&g->rng, 60) ? 64 : 16;
+        int k = (int) rnd(&g->rng, tw == 16 ? 2 : 4);
+        uint64_t b = chance(&g->rng, 50) ? 1ull << rnd(&g->rng, 8)
+                                         : 1 + rnd(&g->rng, 255);
+        if (chance(&g->rng, 10)) {
+            b |= 0x100;
+        }
+        uint64_t mask = (b << (8 * k)) & width_mask(tw == 64 ? 32 : tw);
+        if (mask == 0) {
+            mask = 0x100;
+        }
+        if (chance(&g->rng, 90)) {
+            frame_slot(g, tw, a, sizeof(a), NULL);
+        } else {
+            scratch_slot(g, tw, a, sizeof(a));
+        }
+        // A 64-bit TEST sign-extends its imm32, so bit 31 reaches the
+        // bytes above: spelled signed, and refused.
+        ADD("test %s, %" PRId64, a, sign_extend(mask, tw == 64 ? 32 : tw));
+        if (chance(&g->rng, 60)) {
+            // JE/JNE (now and then another condition) over one
+            // instruction, both arms meeting at one that writes every
+            // flag: PF and SF are dead past the branch.
+            int l = new_label(g->p), t = body_reg(g);
+            ADD("j%s @%d", chance(&g->rng, 85)
+                    ? (chance(&g->rng, 50) ? "e" : "ne") : rand_cc(g), l);
+            ADD("mov %s, %d", gpr(t, 32), (int) rnd(&g->rng, 300));
+            ADD("add %s, %s", gpr(t, 64), gpr(r, 64))->label = (short) l;
+            seal_last(g, 3);
+            return;
+        }
+        break;
+    }
+    case 31: { // a producer of known zeros ; ... ; AND r, imm32
+        // The mask is the AND's own bits below the producer's zeros and
+        // junk above, so an imm8 serves when the kept bits sit below 0x80
+        // or reach all the way up. Now and then a 16-bit MOVZX, whose
+        // zeros stop at bit 15, a write of the register between, or a
+        // mask with a hole, each of which must be refused.
+        int n;              // the producer leaves bits n and up zero
+        switch (rnd(&g->rng, 5)) {
+        case 0:
+            any_mem(g, 16, a, sizeof(a));
+            ADD("movzx %s, %s", gpr(r, chance(&g->rng, 10) ? 16 : 32), a);
+            n = 16;
+            break;
+        case 1:
+            ADD("movzx %s, %s", gpr(r, chance(&g->rng, 10) ? 16 : 32),
+                gpr(s, 8));
+            n = 8;
+            break;
+        case 2:
+            n = 4 + (int) rnd(&g->rng, 20);
+            ADD("and %s, %" PRIu64, gpr(r, 32), (uint64_t) ((1ull << n) - 1));
+            break;
+        case 3:
+            n = 4 + (int) rnd(&g->rng, 24);
+            ADD("shr %s, %d", gpr(r, 32), 32 - n);
+            break;
+        default:
+            ADD("set%s %s", rand_cc(g), gpr(r, 8));
+            ADD("movzx %s, %s", gpr(r, 32), gpr(r, 8));
+            n = 8;
+            break;
+        }
+        for (int gap = (int) rnd(&g->rng, 3); gap > 0; --gap) {
+            int t = chance(&g->rng, 90) ? body_reg_other(g, r) : r;
+            if (chance(&g->rng, 50)) {
+                ADD("mov %s, %d", gpr(t, chance(&g->rng, 80) ? 32 : 8),
+                    (int) rnd(&g->rng, 200));
+            } else {
+                ADD("lea %s, [%s+%s]", gpr(t, 64), gpr(t, 64),
+                    gpr(body_reg(g), 64));
+            }
+        }
+        // The kept bits: everything from some bit below n up to n, less
+        // a hole now and then; then junk above n.
+        uint64_t field = (1ull << n) - 1;
+        uint64_t imm = field & ~((1ull << rnd(&g->rng, (unsigned) n)) - 1);
+        if (chance(&g->rng, 15)) {
+            imm &= ~(1ull << rnd(&g->rng, (unsigned) n));
+        }
+        if (chance(&g->rng, 30)) {
+            imm |= rng_next(&g->rng) & 0x7fffffffull & ~field;
+        }
+        int aw = chance(&g->rng, 75) ? 32 : chance(&g->rng, 60) ? 64 : 16;
+        ADD("and %s, %" PRId64, gpr(r, aw),
+            sign_extend(imm, aw == 64 ? 32 : aw));
+        break;
+    }
     case 30: { // SETB/SETAE ; [MOVZX] ; ADD/SUB of the 0 or 1
         // Three ways to make the register read 0 or 1: a MOVZX between, a
         // zeroing before the compare, a byte ADD. Now and then another
@@ -4164,6 +4258,123 @@ static bool rw_test_imm8(const struct view *v, int i, struct prog *out,
     return true;
 }
 
+// test [m], imm with the mask inside byte k -> test byte [m+k], imm >> 8k.
+// Any memory, not only a frame slot: which memory is the check's to say.
+static bool rw_test_mem_byte(const struct view *v, int i, struct prog *out,
+                             char *why, size_t whylen)
+{
+    struct ins in;
+    ins_parse(itext(v, i), &in);
+    struct mem m;
+    int64_t x;
+    if (strcmp(in.mn, "test") != 0 || in.nop != 2 ||
+        !mem_parse(in.op[0], &m) || m.bits < 16 || m.bits > 64 ||
+        !imm_parse(in.op[1], &x)) {
+        FAIL("not TEST m16/m32/m64, imm");
+    }
+    // The immediate as the operation sees it: sign-extended to the width.
+    uint64_t eff = (uint64_t) x & width_mask(m.bits);
+    if (eff == 0) {
+        FAIL("the mask is zero");
+    }
+    int k = 0;
+    while (((eff >> (8 * k)) & 0xff) == 0) {
+        ++k;
+    }
+    if ((eff >> (8 * k)) > 0xff) {
+        FAIL("mask %#" PRIx64 " spans more than one byte", eff);
+    }
+    m.disp += k;
+    char t[64];
+    mem_format(&m, 8, t, sizeof(t));
+    item_set(&out->it[i], "test %s, %" PRIu64, t, eff >> (8 * k));
+    return true;
+}
+
+// The bits of GPR `num` item j leaves zero, read off its text: MOVZX from 8
+// or 16 bits, AND and SHR by an immediate, SETcc. A write below 32 bits
+// says nothing of the bits above it; a 32-bit one zeroes 63:32.
+static bool zeros_after(const struct view *v, int j, int num, uint64_t *zero)
+{
+    struct ins p;
+    ins_parse(itext(v, j), &p);
+    int d, dbits;
+    int64_t x;
+    if (p.nop < 1 || !reg_op(p.op[0], &d, &dbits) || d != num) {
+        return false;
+    }
+    uint64_t wm = width_mask(dbits), maybe;
+    if (strcmp(p.mn, "movzx") == 0 && p.nop == 2) {
+        int s, sbits;
+        struct mem m;
+        if (!reg_op(p.op[1], &s, &sbits)) {
+            if (!mem_parse(p.op[1], &m)) {
+                return false;
+            }
+            sbits = m.bits;
+        }
+        if (sbits != 8 && sbits != 16) {
+            return false;
+        }
+        maybe = width_mask(sbits);
+    } else if (strcmp(p.mn, "and") == 0 && p.nop == 2 &&
+               imm_parse(p.op[1], &x)) {
+        maybe = (uint64_t) x & wm;
+    } else if (strcmp(p.mn, "shr") == 0 && p.nop == 2 &&
+               imm_parse(p.op[1], &x)) {
+        int n = (int) (x & (dbits == 64 ? 63 : 31));
+        if (n == 0) {
+            return false;
+        }
+        maybe = n >= dbits ? 0 : wm >> n;
+    } else if (strncmp(p.mn, "set", 3) == 0 && p.nop == 1 && dbits == 8) {
+        maybe = 1;
+    } else {
+        return false;
+    }
+    *zero = wm & ~maybe;
+    if (dbits == 32) {
+        *zero |= ~0xffffffffull;
+    }
+    return true;
+}
+
+// and reg, imm32 below the nearest earlier write of reg, which left bits
+// zero: those bits of the mask are don't-cares, cleared when what is left
+// is below 0x80 and set when that makes a sign-extended imm8. The result
+// must come out in the imm8 form's length.
+static bool rw_and_mask(const struct view *v, int i, struct prog *out,
+                        char *why, size_t whylen)
+{
+    int num, bits;
+    uint64_t imm;
+    if (!reg_imm(v, i, "and", &num, &bits, &imm) || bits < 16) {
+        FAIL("not AND r16/r32/r64, imm");
+    }
+    int j = prev_insn(v, i);
+    while (j >= 0 && !writes_gpr(v, j, num)) {
+        j = prev_insn(v, j);
+    }
+    uint64_t zero;
+    if (j < 0 || !zeros_after(v, j, num, &zero)) {
+        FAIL("`%s` leaves no known zeros in %s", j < 0 ? "" : itext(v, j),
+             gpr(num, 64));
+    }
+    uint64_t kept = imm & ~zero;
+    int64_t all = sign_extend((imm | zero) & width_mask(bits), bits);
+    if (kept < 0x80) {
+        item_set(&out->it[i], "and %s, %" PRIu64, gpr(num, bits), kept);
+    } else if (all >= -128 && all <= 127) {
+        item_set(&out->it[i], "and %s, %" PRId64, gpr(num, bits), all);
+    } else {
+        FAIL("no choice of the don't-care bits fits an imm8");
+    }
+    // 83 /4 ib, behind 66 at 16 bits and REX at 64 or for R8-R15.
+    out->expect_item = i;
+    out->expect_len = 3 + (bits == 16) + (bits == 64 || num >= 8);
+    return true;
+}
+
 // --- SETcc pairs ---
 
 static bool rw_setcc_test(const struct view *v, int i, struct prog *out,
@@ -6256,6 +6467,8 @@ static const struct kind KINDS[] = {
     {"oversized MOV encoding", rw_imm_short, MODE_ENCODE},
     {"oversized immediate", rw_imm_short, MODE_ENCODE},
     {"oversized TEST immediate", rw_test_imm8, MODE_FLAGS},
+    {"oversized TEST memory immediate", rw_test_mem_byte, MODE_FLAGS},
+    {"oversized AND mask", rw_and_mask, MODE_FLAGS},
     {"suboptimal AND immediate", rw_and_imm_movzx, MODE_FLAGS},
     {"redundant AND immediate", rw_and_minus_one, MODE_FLAGS},
     {"suboptimal AND zero", rw_and_zero, MODE_FLAGS},

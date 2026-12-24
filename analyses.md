@@ -1212,14 +1212,19 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   redundant, which is "redundant zero-extension" and "suboptimal AND
   immediate". So is one the byte register would carry, and one that
   already fits an imm8
-* Measured on 2026-12-23 over what one arm64 Mac held, not the Fedora
-  corpus. A clang build of V8's d8, 789 in 8.2M instructions, 745 of them
-  `MOVZX r32, word [m]` then `AND r32, 0xFFFE` or `0xFFC0`, the instance-type
-  range checks; a clang build of SpiderMonkey's shell, none. V8's own JIT
-  on JetStream 3, 136 in 15.3M, mostly `MOVZX r32, byte [m]; AND r32, 0xFC`.
-  Go 1.27's compiler 16, `go` 3, pebble 3. GCC, from Ubuntu: libjvm 15,
-  libcrypto 5, libc 1, and none in bash, perl or libstdc++. Rust's
-  coreutils none
+* Measured on 2026-12-23 over a Fedora 45 sample (TODO.md, "Immediate
+  narrowing and known bits", says what is in it): 1,773 in 148 of 7,778
+  files and 708M instructions. Chromium has 751, Mesa's libgallium 113,
+  libnettle 64, QtWebEngine 56, OpenJDK's libmlib_image 47, SVT-AV1 45,
+  and postgres, libnode and Qt6Pdf 35 each; libjvm has 15, Go's compiler
+  16, and Rust's coreutils and cargo none. Of 147,778 producer-and-`AND`
+  pairs, 145,497 have no choice of the don't-care bits that fits an imm8
+  and 516 have an edge entering between the two
+* Outside Fedora: a clang build of V8's d8, 789 in 8.2M instructions, 745
+  of them `MOVZX r32, word [m]` then `AND r32, 0xFFFE` or `0xFFC0`, the
+  instance-type range checks; a clang build of SpiderMonkey's shell,
+  none. V8's own JIT on JetStream 3, 136 in 15.3M, mostly `MOVZX r32,
+  byte [m]; AND r32, 0xFC`
 * rwfuzz plants each producer in front of an `AND`, finds the zeros from
   the nearest earlier write of the register, and checks that the rewrite
   assembles to the imm8 form's length
@@ -1399,14 +1404,22 @@ reported only under `-a advisory` or `-a all`.*
   or RBP once the prologue has made it the frame pointer, no index) is
   neither, and is reported as a rewrite; everything else is advice, the
   same line "oversized TEST immediate" holds by refusing memory outright
-* Measured on 2026-12-23 over what one arm64 Mac held, not the Fedora
-  corpus (see TODO.md, "Immediate narrowing and known bits"): 173 in clang
-  builds of V8's d8 (149) and SpiderMonkey's shell (24), 58 of them frame
-  slots the default scan reports; 6 in glibc and none in the other GCC
-  binaries; 1 in Rust's coreutils; none in Go, which emits `TESTB` itself.
-  V8's JIT has 89 over JetStream 3, all advisory, 83 of them `TEST dword
-  [m], 0x1000000`. Another 375 sites in the two clang binaries have a mask
-  spanning bytes and 80 have PF or SF live
+* Measured on 2026-12-23 over a Fedora 45 sample (TODO.md, "Immediate
+  narrowing and known bits", says what is in it): the default scan reports
+  1,242 frame slots in 51 of 7,778 files and 708M instructions. Chromium
+  has 278, perl's `re.so` 195, the libxul of Thunderbird and of Firefox
+  128 and 115, QtWebEngine 75, dav1d and each of the two libmozavcodec 68,
+  each WebKitGTK 37, and Rust's coreutils and cargo 11 and 8
+* With the advisory sites, sized in `tools/shapescan` over the same
+  files: 25,260 in 113 files, 16,501 of them in QtWebEngine, 4,346 in the
+  two libxul, 877 in libnode and 727 in Qt6Pdf. It is not one compiler's
+  habit: perl's `re.so` has 470 and libX11 62, `TEST qword [rdi+0xf8],
+  0x10` among them. Go has none, since it emits `TESTB` itself. Of 48,904
+  sites, 20,916 have a mask spanning bytes, 2,188 have PF or SF live and
+  540 are RIP-relative
+* Outside Fedora: 173 in clang builds of V8's d8 (149) and SpiderMonkey's
+  shell (24), 58 of them frame slots. V8's JIT has 89 over JetStream 3,
+  all advisory, 83 of them `TEST dword [m], 0x1000000`
 * rwfuzz plants the shape on frame slots, with masks that span bytes and
   consumers that read PF or SF among them, and runs the byte `TEST` against
   the original

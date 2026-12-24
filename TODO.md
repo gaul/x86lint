@@ -3133,19 +3133,40 @@ fit a narrower form. For `TEST` it would not: narrowing a `TEST` turns on
 its mask alone, and the one thing known zeros add -- dropping mask bits the
 operand cannot have set -- found nothing. For `AND` it would, and that half
 shipped as "oversized AND mask". The memory `TEST`, which needs no known
-bits, shipped as "oversized TEST memory immediate". Sized in `tools/shapescan` (`-c imm`), on
-what one arm64 Mac held rather than the Fedora corpus: clang builds of V8's
-d8 and SpiderMonkey's shell (Mach-O text, scanned whole), Go 1.27's
-`compile` and `go`, an Ubuntu image's GCC libjvm, libcrypto, libstdc++,
-libc, bash and perl with its Rust coreutils and Go pebble, and V8's JIT
-output over JetStream 3 (30,612 code objects, 15.3M instructions).
+bits, shipped as "oversized TEST memory immediate".
 
-| Shape | Rewrite | clang | GCC | Rust | Go | V8 JIT | Verdict |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| ~~known-zero producer; `AND r, imm16/32`~~ | ~~the imm8 the don't-care bits allow~~ | 789 | 21 | 0 | 22 | 136 | **Done: "oversized AND mask".** All of clang's are d8's, 745 of them `MOVZX r32, word [m]; AND r32, 0xFFFE` or `0xFFC0` |
-| known-zero producer; `TEST r, imm16/32` | `TEST r8, imm8` of the mask bits left | 0 | 0 | 0 | 0 | 0 | **Closed.** 671 producer-and-`TEST` pairs outside the JIT, and in 663 no mask bit is known zero; compilers shrink a `TEST`'s mask themselves. The JIT's 6,054 leave a mask wider than a byte |
-| ~~`TEST m, imm16/32`, mask within one byte~~ | ~~`TEST byte [m+k], imm8`~~ | 173 | 6 | 1 | 0 | 89 | **Done: "oversized TEST memory immediate".** A clang habit: 628 sites in d8 and the shell, 375 with a mask spanning bytes and 80 with PF or SF live. A rewrite on the 58 frame slots where RBP's role is known (85 by address alone), advisory on the rest, the JIT's among them: 83 of those are `TEST dword [m], 0x1000000` |
-| `TEST r, imm16/32`, low-byte mask with bit 7 | `TEST r8, imm8`, SF dead | 0 | 1 | 0 | 37 | 0 | Open, a Go habit, and small: `TEST DX, 0x80` also carries a length-changing prefix. 12 more have SF live |
+Sized twice in `tools/shapescan`. First with `-c imm` on what one arm64
+Mac held: clang builds of V8's d8 and SpiderMonkey's shell (Mach-O text,
+scanned whole), Go 1.27's `compile` and `go`, an Ubuntu image's GCC libjvm,
+libcrypto, libstdc++, libc, bash and perl with its Rust coreutils and Go
+pebble, and V8's JIT output over JetStream 3 (30,612 code objects, 15.3M
+instructions). Those are the clang, GCC, Rust, Go and V8 JIT columns, and
+the eight Ubuntu binaries behind the GCC one turned out to understate both
+shipped checks by a wide margin.
+
+Then the two shipped checks on a Fedora 45 x86-64 sample, the Fedora
+column: `dnf download --resolve` in a `fedora:45` container of firefox,
+thunderbird, chromium, libreoffice, qt6-qtwebengine, webkitgtk6.0, gcc,
+clang, llvm-libs, golang, rust, cargo, java-25-openjdk-headless, nodejs,
+python3, perl, ruby, glibc, openssl, systemd, kernel-core, gtk4, mesa,
+ffmpeg-free, gimp, inkscape, blender, krita, emacs, vim, git, coreutils,
+uutils-coreutils, bash, binutils, gdb, valgrind, qemu, sqlite,
+postgresql-server, mariadb-server, gnome-shell, mutter, kf6-kio and
+plasma-workspace, 1,470 packages with what they pull in, 7,778 x86-64 ELF
+files. It is not the 7,403-file corpus other sections quote, whose package
+list is not recorded, but it is the same release and about the same size.
+The Fedora counts are the driver's default scan, 708M instructions in
+sized functions; shapescan (`-c oversized`) reaches 991M over the same
+files, and its counts are the ones the Verdict column gives as sites.
+Most of these files carry no compiler string, so the column is not split
+by compiler. The two open or closed rows were not rerun there.
+
+| Shape | Rewrite | clang | GCC | Rust | Go | V8 JIT | Fedora | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ~~known-zero producer; `AND r, imm16/32`~~ | ~~the imm8 the don't-care bits allow~~ | 789 | 21 | 0 | 22 | 136 | 1,773 | **Done: "oversized AND mask".** All of clang's are d8's, 745 of them `MOVZX r32, word [m]; AND r32, 0xFFFE` or `0xFFC0`. Fedora: 148 files, Chromium 751, libgallium 113, libnettle 64; 147,778 producer-and-`AND` pairs, 145,497 with no imm8 the don't-care bits allow |
+| known-zero producer; `TEST r, imm16/32` | `TEST r8, imm8` of the mask bits left | 0 | 0 | 0 | 0 | 0 | -- | **Closed.** 671 producer-and-`TEST` pairs outside the JIT, and in 663 no mask bit is known zero; compilers shrink a `TEST`'s mask themselves. The JIT's 6,054 leave a mask wider than a byte |
+| ~~`TEST m, imm16/32`, mask within one byte~~ | ~~`TEST byte [m+k], imm8`~~ | 173 | 6 | 1 | 0 | 89 | 1,242 | **Done: "oversized TEST memory immediate".** Not one compiler's habit, as the first sample suggested: perl's `re.so` has 195 on frame slots and libX11 62 advisory. In the first sample, 628 sites in d8 and the shell, 375 with a mask spanning bytes and 80 with PF or SF live; a rewrite on the 58 frame slots where RBP's role is known (85 by address alone), advisory on the rest, the JIT's among them: 83 of those are `TEST dword [m], 0x1000000`. Fedora: 51 files, Chromium 278, `re.so` 195, the two libxul 243; with the advisory sites 25,260 in 113 files, 16,501 of them QtWebEngine's, out of 48,904 sites, 20,916 with a mask spanning bytes and 2,188 with PF or SF live |
+| `TEST r, imm16/32`, low-byte mask with bit 7 | `TEST r8, imm8`, SF dead | 0 | 1 | 0 | 37 | 0 | -- | Open, a Go habit, and small: `TEST DX, 0x80` also carries a length-changing prefix. 12 more have SF live |
 
 ## Candidate lenses (2026-11-05)
 

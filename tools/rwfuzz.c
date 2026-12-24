@@ -1219,8 +1219,9 @@ static void plant_flags(struct gen *g)
         int n;              // the producer leaves bits n and up zero
         switch (rnd(&g->rng, 5)) {
         case 0:
+            // Into r32 alone: clang's assembler has no MOVZX r16, m16.
             any_mem(g, 16, a, sizeof(a));
-            ADD("movzx %s, %s", gpr(r, chance(&g->rng, 10) ? 16 : 32), a);
+            ADD("movzx %s, %s", gpr(r, 32), a);
             n = 16;
             break;
         case 1:

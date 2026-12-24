@@ -12,7 +12,9 @@
 #
 #   RWFUZZ_PROGRAMS   programs for `all` (default 10000)
 #   RWFUZZ_SEED       seed (default 0: the same programs every run)
-#   RWFUZZ_MIN_KINDS  the floor on the kinds `all` runs (default 75)
+#   RWFUZZ_MIN_KINDS  the floor on the kinds `all` runs (default 95: the 102
+#                     the default programs reach, less the seven BMI1, BMI2
+#                     and MOVBE rows a host without those does not run)
 #   RWFUZZ_CC         the compiler driver rwfuzz assembles with (default cc)
 #   RWFUZZ_JOBS       worker processes (default 1); the output is the same
 #                     for any number
@@ -36,7 +38,7 @@ fi
 
 PROGRAMS=${RWFUZZ_PROGRAMS:-10000}
 SEED=${RWFUZZ_SEED:-0}
-MIN_KINDS=${RWFUZZ_MIN_KINDS:-75}
+MIN_KINDS=${RWFUZZ_MIN_KINDS:-95}
 JOBS=${RWFUZZ_JOBS:-1}
 SHORT=$((PROGRAMS / 10 > 0 ? PROGRAMS / 10 : 1))
 MODES=$("$RWFUZZ" 2>&1 | sed -n 's/^modes: //p' || true)

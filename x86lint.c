@@ -22005,13 +22005,13 @@ static size_t zext_region(x86lint_zext *z, const uint8_t *code, size_t len,
                           uint64_t vaddr)
 {
     size_t cap = 64, n = 0;
+    size_t pos = 0;                     // read at out, so set ahead of any goto
     uint32_t *off = malloc(cap * sizeof(*off));
     xed_decoded_inst_t *dec = malloc(cap * sizeof(*dec));
     uint8_t *lead = calloc(cap, 1);     // 1 leader, 2 leader entered unknown
     if (off == NULL || dec == NULL || lead == NULL) {
         goto out;
     }
-    size_t pos = 0;
     bool after_bad = true;              // the region's entry is unknown
     bool after_branch = false;
     while (pos < len && pos < ZEXT_REGION_MAX) {

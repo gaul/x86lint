@@ -92,7 +92,8 @@ bool corpus_conditional_write(const xed_decoded_inst_t *xedd);
 // function's start; overlapping ranges (aliased symbols) are merged so no
 // byte is scanned twice. A binary whose .symtab was stripped but that kept
 // MiniDebugInfo -- the xz-compressed symbol tables Fedora leaves in
-// .gnu_debugdata -- gets its ranges and names from there. `scan_all` forces
+// .gnu_debugdata -- gets its ranges and names from there and from .dynsym,
+// whose symbols MiniDebugInfo leaves out. `scan_all` forces
 // whole-section ranges, which is also what a binary with neither gets.
 //
 // Returns 0 on success and -1 on failure, after printing the reason.

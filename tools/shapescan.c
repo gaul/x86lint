@@ -3986,7 +3986,9 @@ static void scan_section(const corpus_section *sec, void *vctx)
     if (buf == NULL) {
         return;
     }
-    memset(buf, 0xCC, sec->size);       // INT3, as the driver's mask uses
+    // 0x06, as the driver's mask uses: it decodes as nothing in 64-bit
+    // mode, so a masked byte is neither an instruction nor counted as one.
+    memset(buf, 0x06, sec->size);
     for (size_t r = 0; r < sec->nranges; ++r) {
         memcpy(buf + sec->ranges[r].start, sec->code + sec->ranges[r].start,
             sec->ranges[r].end - sec->ranges[r].start);

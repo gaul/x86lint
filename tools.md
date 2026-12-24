@@ -137,7 +137,10 @@ compiler had emitted it; `-A` scans every byte (`framescan` has no `-A`:
 without function boundaries there is no frame). A binary whose `.symtab`
 was stripped but that kept MiniDebugInfo -- the xz-compressed symbol tables
 Fedora leaves in `.gnu_debugdata` for gdb -- gets its ranges and names from
-there, which is what makes a distro library a per-function corpus; the tools
+there and from `.dynsym`, since MiniDebugInfo leaves out the exported
+functions `.dynsym` already holds (until 2026-12-23 the tools read it alone
+and scanned no exported function of a stripped library), which is what
+makes a distro library a per-function corpus; the tools
 link liblzma (`xz-devel`) for it, as the linter does. Two functions that abut with
 no padding between them are two ranges: until 2026-11 the loader merged them,
 which the pair and distance tools barely noticed and a per-function tool

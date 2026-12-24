@@ -295,14 +295,17 @@ static uint8_t *load_minidebug(const uint8_t *base, size_t size,
 // SHT_SYMTAB qualifies: .dynsym survives stripping but lists exports alone,
 // and scanning just those would mine almost no code while reporting success.
 // `base` is a validated ELF image: the mapped file, or its MiniDebugInfo.
+// `sh_type` picks the table, SHT_SYMTAB or SHT_DYNSYM, and its functions
+// are appended to whatever *out already holds.
 static int load_func_syms(const uint8_t *base, size_t file_size,
-                          uint64_t shnum, struct func_sym **out, size_t *nout)
+                          uint64_t shnum, uint32_t sh_type,
+                          struct func_sym **out, size_t *nout)
 {
     const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *) base;
     const Elf64_Shdr *shdrs = (const Elf64_Shdr *) (base + ehdr->e_shoff);
     for (uint64_t i = 0; i < shnum; ++i) {
         const Elf64_Shdr *shdr = &shdrs[i];
-        if (shdr->sh_type != SHT_SYMTAB ||
+        if (shdr->sh_type != sh_type ||
             shdr->sh_entsize != sizeof(Elf64_Sym)) {
             continue;
         }
@@ -331,11 +334,13 @@ static int load_func_syms(const uint8_t *base, size_t file_size,
                 strtab_size = str->sh_size;
             }
         }
-        struct func_sym *funcs = malloc(nsyms * sizeof(*funcs));
+        struct func_sym *funcs = realloc(*out,
+            (*nout + nsyms) * sizeof(*funcs));
         if (funcs == NULL) {
             return -1;
         }
-        size_t nfuncs = 0;
+        *out = funcs;
+        size_t nfuncs = *nout;
         for (size_t s = 0; s < nsyms; ++s) {
             unsigned type = ELF64_ST_TYPE(syms[s].st_info);
             if ((type != STT_FUNC && type != STT_GNU_IFUNC) ||
@@ -352,9 +357,9 @@ static int load_func_syms(const uint8_t *base, size_t file_size,
         // A table stripped of symbol types must not exclude every byte.
         if (nfuncs == 0) {
             free(funcs);
+            *out = NULL;
             return 0;
         }
-        *out = funcs;
         *nout = nfuncs;
         return 0;
     }
@@ -439,7 +444,8 @@ int corpus_scan_file(const char *path, bool scan_all, corpus_section_fn fn,
     // symbol table its MiniDebugInfo kept, which a stripped distro library is
     // the whole reason for.
     if (!scan_all) {
-        if (load_func_syms(base, map_len, shnum, &funcs, &nfuncs) != 0) {
+        if (load_func_syms(base, map_len, shnum, SHT_SYMTAB, &funcs,
+                           &nfuncs) != 0) {
             fprintf(stderr, "%s: malformed symbol table\n", path);
             goto out;
         }
@@ -449,10 +455,19 @@ int corpus_scan_file(const char *path, bool scan_all, corpus_section_fn fn,
             uint64_t inner_shnum = 0;
             if (inner != NULL &&
                 (elf_shnum(inner, inner_len, &inner_shnum) != 0 ||
-                 load_func_syms(inner, inner_len, inner_shnum, &funcs,
-                                &nfuncs) != 0)) {
+                 load_func_syms(inner, inner_len, inner_shnum, SHT_SYMTAB,
+                                &funcs, &nfuncs) != 0)) {
                 fprintf(stderr, "%s: malformed .gnu_debugdata symbol table\n",
                         path);
+                goto out;
+            }
+            // MiniDebugInfo leaves out every symbol .dynsym already holds,
+            // so with it the table is the two together, as in main.c;
+            // alone it would drop every exported function from the scan.
+            if (funcs != NULL &&
+                load_func_syms(base, map_len, shnum, SHT_DYNSYM, &funcs,
+                               &nfuncs) != 0) {
+                fprintf(stderr, "%s: malformed .dynsym\n", path);
                 goto out;
             }
         }

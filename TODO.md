@@ -3156,16 +3156,21 @@ plasma-workspace, 1,470 packages with what they pull in, 7,778 x86-64 ELF
 files. It is not the 7,403-file corpus other sections quote, whose package
 list is not recorded, but it is the same release and about the same size.
 The Fedora counts are the driver's default scan, 708M instructions in
-sized functions; shapescan (`-c oversized`) reaches 991M over the same
-files, and its counts are the ones the Verdict column gives as sites.
+sized functions; the Verdict column's sites and refusals are shapescan's
+(`-c oversized`) over the same files and the same instructions. They were
+first taken from a shapescan that read MiniDebugInfo without `.dynsym`,
+and so skipped every exported function of a stripped library, while
+counting each masked byte as an instruction, which hid it behind a total
+of 991M; with both fixed its `AND` count is the driver's in all 148
+files, and the figures here are from that run.
 Most of these files carry no compiler string, so the column is not split
 by compiler. The two open or closed rows were not rerun there.
 
 | Shape | Rewrite | clang | GCC | Rust | Go | V8 JIT | Fedora | Verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ~~known-zero producer; `AND r, imm16/32`~~ | ~~the imm8 the don't-care bits allow~~ | 789 | 21 | 0 | 22 | 136 | 1,773 | **Done: "oversized AND mask".** All of clang's are d8's, 745 of them `MOVZX r32, word [m]; AND r32, 0xFFFE` or `0xFFC0`. Fedora: 148 files, Chromium 751, libgallium 113, libnettle 64; 147,778 producer-and-`AND` pairs, 145,497 with no imm8 the don't-care bits allow |
+| ~~known-zero producer; `AND r, imm16/32`~~ | ~~the imm8 the don't-care bits allow~~ | 789 | 21 | 0 | 22 | 136 | 1,773 | **Done: "oversized AND mask".** All of clang's are d8's, 745 of them `MOVZX r32, word [m]; AND r32, 0xFFFE` or `0xFFC0`. Fedora: 148 files, Chromium 751, libgallium 113, libnettle 64; 153,993 producer-and-`AND` pairs, 151,634 with no imm8 the don't-care bits allow |
 | known-zero producer; `TEST r, imm16/32` | `TEST r8, imm8` of the mask bits left | 0 | 0 | 0 | 0 | 0 | -- | **Closed.** 671 producer-and-`TEST` pairs outside the JIT, and in 663 no mask bit is known zero; compilers shrink a `TEST`'s mask themselves. The JIT's 6,054 leave a mask wider than a byte |
-| ~~`TEST m, imm16/32`, mask within one byte~~ | ~~`TEST byte [m+k], imm8`~~ | 173 | 6 | 1 | 0 | 89 | 1,242 | **Done: "oversized TEST memory immediate".** Not one compiler's habit, as the first sample suggested: perl's `re.so` has 195 on frame slots and libX11 62 advisory. In the first sample, 628 sites in d8 and the shell, 375 with a mask spanning bytes and 80 with PF or SF live; a rewrite on the 58 frame slots where RBP's role is known (85 by address alone), advisory on the rest, the JIT's among them: 83 of those are `TEST dword [m], 0x1000000`. Fedora: 51 files, Chromium 278, `re.so` 195, the two libxul 243; with the advisory sites 25,260 in 113 files, 16,501 of them QtWebEngine's, out of 48,904 sites, 20,916 with a mask spanning bytes and 2,188 with PF or SF live |
+| ~~`TEST m, imm16/32`, mask within one byte~~ | ~~`TEST byte [m+k], imm8`~~ | 173 | 6 | 1 | 0 | 89 | 1,242 | **Done: "oversized TEST memory immediate".** Not one compiler's habit, as the first sample suggested: perl's `re.so` has 195 on frame slots and libX11 87 advisory. In the first sample, 628 sites in d8 and the shell, 375 with a mask spanning bytes and 80 with PF or SF live; a rewrite on the 58 frame slots where RBP's role is known (85 by address alone), advisory on the rest, the JIT's among them: 83 of those are `TEST dword [m], 0x1000000`. Fedora: 51 files, Chromium 278, `re.so` 195, the two libxul 243; with the advisory sites 26,387 in 117 files, 16,501 of them QtWebEngine's, out of 51,756 sites, 22,521 with a mask spanning bytes and 2,294 with PF or SF live |
 | `TEST r, imm16/32`, low-byte mask with bit 7 | `TEST r8, imm8`, SF dead | 0 | 1 | 0 | 37 | 0 | -- | Open, a Go habit, and small: `TEST DX, 0x80` also carries a length-changing prefix. 12 more have SF live |
 
 ## Candidate lenses (2026-11-05)

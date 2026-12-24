@@ -1217,9 +1217,9 @@ than proves, that nothing reads them; `tools/rwfuzz` found the residue.*
   files and 708M instructions. Chromium has 751, Mesa's libgallium 113,
   libnettle 64, QtWebEngine 56, OpenJDK's libmlib_image 47, SVT-AV1 45,
   and postgres, libnode and Qt6Pdf 35 each; libjvm has 15, Go's compiler
-  16, and Rust's coreutils and cargo none. Of 147,778 producer-and-`AND`
-  pairs, 145,497 have no choice of the don't-care bits that fits an imm8
-  and 516 have an edge entering between the two
+  16, and Rust's coreutils and cargo none. Of 153,993 producer-and-`AND`
+  pairs, 151,634 have no choice of the don't-care bits that fits an imm8
+  and 553 have an edge entering between the two
 * Outside Fedora: a clang build of V8's d8, 789 in 8.2M instructions, 745
   of them `MOVZX r32, word [m]` then `AND r32, 0xFFFE` or `0xFFC0`, the
   instance-type range checks; a clang build of SpiderMonkey's shell,
@@ -1411,12 +1411,12 @@ reported only under `-a advisory` or `-a all`.*
   128 and 115, QtWebEngine 75, dav1d and each of the two libmozavcodec 68,
   each WebKitGTK 37, and Rust's coreutils and cargo 11 and 8
 * With the advisory sites, sized in `tools/shapescan` over the same
-  files: 25,260 in 113 files, 16,501 of them in QtWebEngine, 4,346 in the
-  two libxul, 877 in libnode and 727 in Qt6Pdf. It is not one compiler's
-  habit: perl's `re.so` has 470 and libX11 62, `TEST qword [rdi+0xf8],
-  0x10` among them. Go has none, since it emits `TESTB` itself. Of 48,904
-  sites, 20,916 have a mask spanning bytes, 2,188 have PF or SF live and
-  540 are RIP-relative
+  files: 26,387 in 117 files, 16,501 of them in QtWebEngine, 4,346 in the
+  two libxul, 1,657 in libnode and 727 in Qt6Pdf. It is not one compiler's
+  habit: perl's `re.so` has 470 and libX11 87, `TEST qword [rdi+0xf8],
+  0x10` among them. Go has none, since it emits `TESTB` itself. Of 51,756
+  sites, 22,521 have a mask spanning bytes, 2,294 have PF or SF live and
+  554 are RIP-relative
 * Outside Fedora: 173 in clang builds of V8's d8 (149) and SpiderMonkey's
   shell (24), 58 of them frame slots. V8's JIT has 89 over JetStream 3,
   all advisory, 83 of them `TEST dword [m], 0x1000000`
